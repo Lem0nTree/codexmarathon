@@ -101,12 +101,12 @@ async fn discovery_and_calls_reuse_board_schemas_identity_and_bounded_results() 
             .await
             .unwrap();
         let mut expected =
-            CallToolResult::structured(native_read.code_mode_result(&payload.payload));
+            CallToolResult::structured(native_read.code_mode_result(&payload.payload).into_json());
         // The negotiated legacy wire format omits the newer resultType discriminator.
         expected.result_type = None;
         assert_eq!(read, expected);
         let value = read.structured_content.unwrap();
-        assert!(value.to_string().len() <= 8_000);
+        assert!(value.to_string().len() <= MAX_TOOL_RESPONSE_BYTES);
         let content: PostContent = serde_json::from_value(value).unwrap();
         assert!(content.next_offset_chars < content.n_chars);
         assert_eq!(

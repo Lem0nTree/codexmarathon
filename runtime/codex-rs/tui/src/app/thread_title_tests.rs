@@ -15,6 +15,7 @@ use crate::app_event_sender::AppEventSender;
 use crate::app_server_session::ResumeModelSettings;
 use crate::chatwidget::tests::helpers::normalize_snapshot_paths;
 use crate::chatwidget::tests::helpers::render_bottom_popup;
+use crate::temporary_structured_request::TemporaryThreadKind;
 use crate::test_support::PathBufExt;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ItemCompletedNotification;
@@ -92,13 +93,23 @@ fn bounds_the_entire_title_prompt_for_dense_unicode() {
     }
 }
 
-#[tokio::test]
-async fn cloud_conversations_save_the_first_message_if_generation_is_unavailable()
+#[tokio::test(start_paused = true)]
+async fn cloud_admission_names_the_thread_even_if_the_first_item_is_still_in_flight()
 -> color_eyre::Result<()> {
+    check_saved_cloud_title(/*on_admission*/ true).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn cloud_completion_names_from_history_outside_the_viewport() -> color_eyre::Result<()> {
+    check_saved_cloud_title(/*on_admission*/ false).await
+}
+
+async fn check_saved_cloud_title(on_admission: bool) -> color_eyre::Result<()> {
     use codex_app_server_client::CloudOperation;
+    use codex_app_server_client::CloudUserMessageReceipt;
     use codex_app_server_protocol::ClientRequest;
 
-    let mut app = make_test_app().await;
+    let (mut app, mut events, mut ops) = crate::app::tests::make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
     let (client, mut commands, _server_events) =
         codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
@@ -108,35 +119,87 @@ async fn cloud_conversations_save_the_first_message_if_generation_is_unavailable
         crate::app_server_session::ThreadParamsMode::Cloud,
     );
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    let (tx, mut events) = unbounded_channel();
-    app.app_event_tx = AppEventSender::new(tx);
-    app.active_thread_id = Some(thread_id);
-    app.chat_widget
-        .handle_thread_session(crate::app::tests::test_thread_session(
-            thread_id,
-            app.config.cwd.to_path_buf(),
-        ));
+    let session = crate::app::tests::test_thread_session(thread_id, app.config.cwd.to_path_buf());
+    app.enqueue_primary_thread_session(session, vec![]).await?;
     app.chat_widget
         .setup_terminal_title(vec![crate::bottom_pane::TerminalTitleItem::ThreadName]);
 
-    app.handle_active_thread_event(
-        &mut tui,
-        &mut app_server,
-        ThreadBufferedEvent::Notification(Box::new(ServerNotification::ItemCompleted(
-            ItemCompletedNotification::new(
-                thread_id.to_string(),
-                "first-turn".to_string(),
-                title_user_message("first-message", "Fix the **login** timeout"),
-                /*started_at_ms*/ None,
-                /*completed_at_ms*/ 0,
-            ),
-        ))),
-    )
-    .await?;
-    insta::assert_snapshot!(
-        app.chat_widget.last_terminal_title.as_deref().unwrap_or_default(),
-        @"Fix the login timeout"
-    );
+    let follow_up = "Check that status";
+    if on_admission {
+        app.chat_widget.apply_external_edit(follow_up.into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let op = std::iter::from_fn(|| ops.try_recv().ok())
+            .find(|op| matches!(op, AppCommand::UserTurn { .. }))
+            .expect("submit prompt");
+        let admit = async {
+            let command = commands.recv().await.expect("submit prompt");
+            let turn = crate::app::tests::test_turn("second-turn", TurnStatus::InProgress, vec![]);
+            let receipt = serde_json::to_value(CloudUserMessageReceipt::Started(turn)).unwrap();
+            command.response.send(Ok(Ok(receipt))).unwrap();
+        };
+        let (submitted, ()) =
+            tokio::join!(app.submit_thread_op(&mut app_server, thread_id, op), admit);
+        submitted?;
+    } else {
+        app.ensure_thread_channel(thread_id)
+            .history_may_be_incomplete = true;
+        app.handle_active_thread_event(
+            &mut tui,
+            &mut app_server,
+            ThreadBufferedEvent::Notification(Box::new(ServerNotification::ItemCompleted(
+                ItemCompletedNotification::new(
+                    thread_id.to_string(),
+                    "second-turn".into(),
+                    title_user_message("follow-up", follow_up),
+                    /*started_at_ms*/ None,
+                    /*completed_at_ms*/ 0,
+                ),
+            ))),
+        )
+        .await?;
+    }
+
+    // Never show the follow-up as a provisional title, even if Cloud is slow.
+    assert_eq!(app.chat_widget.thread_name(), None);
+    if on_admission {
+        let other = ThreadId::new();
+        app.bind_thread_view(Some(other));
+        app.configure_test_thread(other);
+    }
+
+    let first = serde_json::json!({
+        "turnId": "first-turn",
+        "item": {"type": "userMessage", "id": "first-message", "content": [
+            {"type": "image", "url": "data:image/png;base64,AA=="},
+            {"type": "text", "text": "Fix the **login** timeout"},
+        ]},
+    });
+    for (cursor, data, next) in [
+        (None, vec![], None),
+        (None, vec![], Some("next")),
+        (Some("next"), vec![first], None),
+    ] {
+        let read = commands.recv().await.expect("read stored prompts");
+        let CloudOperation::Request(request) = read.operation else {
+            panic!("expected history read")
+        };
+        let ClientRequest::ThreadItemsList { params, .. } = *request else {
+            panic!("expected item page")
+        };
+        let mut expected = crate::app_server_session::thread_items_page_params(
+            thread_id,
+            /*turn_id*/ None,
+            cursor.map(str::to_owned),
+            if cursor.is_none() { 1 } else { 16 },
+        );
+        expected.sort_direction = Some(codex_app_server_protocol::SortDirection::Asc);
+        assert_eq!(params, expected);
+        read.response
+            .send(Ok(Ok(
+                serde_json::json!({"data": data, "nextCursor": next}),
+            )))
+            .unwrap();
+    }
     let read = commands.recv().await.expect("read the saved Cloud title");
     assert!(matches!(
         read.operation,
@@ -155,12 +218,14 @@ async fn cloud_conversations_save_the_first_message_if_generation_is_unavailable
         .send(Ok(Ok(serde_json::json!({"thread": thread}))))
         .unwrap();
     let rename = commands.recv().await.expect("save the Cloud title");
-    assert!(matches!(
-        rename.operation,
-        CloudOperation::Request(request)
-            if matches!(request.as_ref(), ClientRequest::ThreadSetName { params, .. }
-                if params.thread_id == thread_id.to_string() && params.name == "Fix the login timeout")
-    ));
+    let CloudOperation::Request(request) = rename.operation else {
+        panic!("expected title write")
+    };
+    let ClientRequest::ThreadSetName { params, .. } = *request else {
+        panic!("expected title write")
+    };
+    assert_eq!(params.thread_id, thread_id.to_string());
+    assert_eq!(params.name, "Fix the login timeout");
     app.cloud_title_shutdown.send(()).unwrap();
     assert!(app.cloud_title_shutdown.closed().now_or_never().is_none());
     rename.response.send(Ok(Ok(serde_json::json!({})))).unwrap();
@@ -173,7 +238,17 @@ async fn cloud_conversations_save_the_first_message_if_generation_is_unavailable
         }
     }
 
-    assert!(app.pending_thread_titles.is_empty());
+    assert!(app.threads.pending_thread_titles.is_empty());
+    app.chat_widget
+        .on_thread_name_updated(thread_id, Some(params.name));
+    if on_admission {
+        assert_eq!(app.chat_widget.thread_name(), None);
+    } else {
+        insta::assert_snapshot!(
+            app.chat_widget.last_terminal_title.as_deref().unwrap_or_default(),
+            @"Fix the login timeout"
+        );
+    }
     assert!(commands.try_recv().is_err());
     Ok(())
 }
@@ -200,7 +275,7 @@ async fn automatic_thread_title_respects_origin_metadata_after_switching() -> co
             .await?;
         app.enqueue_primary_thread_session(started.session, started.turns)
             .await?;
-        app.pending_thread_titles.insert(
+        app.threads.pending_thread_titles.insert(
             (thread_id, ThreadTitleDestination::Automatic),
             CancellationToken::new(),
         );
@@ -238,6 +313,7 @@ async fn automatic_thread_title_respects_origin_metadata_after_switching() -> co
             &mut tui,
             &mut app_server,
             AppEvent::GeneratedThreadTitle {
+                backend_id: crate::backend_id::BackendId::new(),
                 cancellation: CancellationToken::new(),
                 thread_id,
                 temporary_thread_id: Some(ThreadId::new()),
@@ -259,7 +335,7 @@ async fn automatic_thread_title_respects_origin_metadata_after_switching() -> co
             (app.chat_widget.thread_id(), app.chat_widget.thread_name()),
             displayed_thread
         );
-        assert!(app.pending_thread_titles.is_empty());
+        assert!(app.threads.pending_thread_titles.is_empty());
         let resumed = app_server
             .resume_thread(
                 &app.local_settings,
@@ -388,6 +464,7 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
         .turns
         .push(Turn {
             id: "existing-turn".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items: vec![ThreadItem::untimed(title_user_message(
                 "user-message",
@@ -517,7 +594,7 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
                     | TitleScenario::Suggestion => unreachable!(),
                 };
                 app.handle_event(&mut tui, &mut app_server, event).await?;
-                assert!(app.pending_thread_titles.is_empty());
+                assert!(app.threads.pending_thread_titles.is_empty());
                 let popup = render_bottom_popup(&app.chat_widget, /*width*/ 120);
                 assert!(popup.contains("Keep this title"));
                 if matches!(scenario, TitleScenario::ManualRename) {
@@ -533,7 +610,7 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
             app.drain_active_thread_events(&mut tui).await?;
         }
         if generated
-            && (!cancel || interrupted)
+            && (!cancel || (interrupted && app.threads.renames.is_empty()))
             && (!matches!(scenario, TitleScenario::Automatic)
                 || app.chat_widget.thread_name().as_deref() == Some("Fix login timeout"))
         {
@@ -560,7 +637,7 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
                 .name,
             Some(expected_name.to_string())
         );
-        assert!(app.pending_thread_titles.is_empty());
+        assert!(app.threads.pending_thread_titles.is_empty());
     } else {
         let popup = render_bottom_popup(&app.chat_widget, /*width*/ 80);
         assert!(popup.contains("Fix login timeout"));
@@ -573,8 +650,8 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
             None
         );
     }
-    assert!(app.temporary_structured_requests.is_empty());
-    assert!(app.pending_thread_titles.is_empty());
+    assert!(app.threads.temporary_structured_requests.is_empty());
+    assert!(app.threads.pending_thread_titles.is_empty());
 
     let request = response.single_request();
     assert!(
@@ -591,16 +668,26 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
 #[tokio::test]
 async fn canceled_thread_title_ignores_late_start_and_completion() -> color_eyre::Result<()> {
     let mut app = make_test_app().await;
+    let (tx, mut events) = unbounded_channel();
+    app.app_event_tx = AppEventSender::new(tx);
     let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let started = app_server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
+    let name_update =
+        |name: &str| crate::app::thread_rename::name_update(thread_id, Some(name.into()));
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.drain_active_thread_events(&mut tui).await?;
+    app.enqueue_thread_notification(thread_id, name_update("Earlier title"))
+        .await?;
+    assert_eq!(app.chat_widget.thread_name().unwrap(), "Earlier title");
     let hidden = app_server.start_thread(&app.config).await?;
     let temporary_thread_id = hidden.session.thread_id;
     let cancellation = CancellationToken::new();
     let destination = ThreadTitleDestination::Automatic;
-    app.pending_thread_titles
+    app.threads
+        .pending_thread_titles
         .insert((thread_id, destination), cancellation.clone());
 
     let writer = app_server.automatic_thread_name_writer(thread_id, /*expected_name*/ None);
@@ -614,18 +701,27 @@ async fn canceled_thread_title_ignores_late_start_and_completion() -> color_eyre
         &AppCommand::set_thread_name("Keep this title".to_string()),
     )
     .await?;
+    app.drain_active_thread_events(&mut tui).await?;
+    assert_eq!(app.chat_widget.thread_name().unwrap(), "Keep this title");
     automatic
         .now_or_never()
         .expect("canceled metadata read must finish");
     assert!(cancellation.is_cancelled());
-    assert!(app.pending_thread_titles.is_empty());
+    assert!(app.threads.pending_thread_titles.is_empty());
+
+    let snapshot = app.snapshot_for_replay(thread_id).await.unwrap();
+    app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
+    insta::assert_snapshot!(app.chat_widget.thread_name().unwrap(), @"Keep this title");
 
     // A canceled producer must not clear a replacement request or launch its hidden turn.
     let replacement = CancellationToken::new();
-    app.pending_thread_titles
+    app.threads
+        .pending_thread_titles
         .insert((thread_id, destination), replacement.clone());
+    let origin_handle = app_server.request_handle();
     app.on_thread_title_started(
         &mut app_server,
+        origin_handle,
         thread_id,
         destination,
         "prompt".to_string(),
@@ -635,12 +731,20 @@ async fn canceled_thread_title_ignores_late_start_and_completion() -> color_eyre
         Ok(temporary_thread_id.to_string()),
         cancellation.clone(),
     );
-    assert!(app.temporary_structured_requests.is_empty());
-    let mut tui = crate::tui::test_support::make_test_tui()?;
+    assert!(app.threads.temporary_structured_requests.is_empty());
+    app.handle_app_server_event(
+        &app_server,
+        AppServerEvent::ServerNotification(Box::new(name_update("Keep this title"))),
+    )
+    .await;
+    let snapshot = app.snapshot_for_replay(thread_id).await.unwrap();
+    let title = snapshot.session.unwrap().thread_name;
+    assert_eq!(title.as_deref(), Some("Keep this title"));
     app.handle_event(
         &mut tui,
         &mut app_server,
         AppEvent::GeneratedThreadTitle {
+            backend_id: crate::backend_id::BackendId::new(),
             cancellation,
             thread_id,
             temporary_thread_id: Some(temporary_thread_id),
@@ -650,10 +754,16 @@ async fn canceled_thread_title_ignores_late_start_and_completion() -> color_eyre
     )
     .await?;
     assert!(
-        app.pending_thread_titles
+        app.threads
+            .pending_thread_titles
             .contains_key(&(thread_id, destination))
     );
     assert!(!replacement.is_cancelled());
+    let saved = crate::app::agents_overview::tests::next_rename_result(&mut events).await;
+    app.handle_event(&mut tui, &mut app_server, saved).await?;
+    let snapshot = app.snapshot_for_replay(thread_id).await.unwrap();
+    app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
+    assert_eq!(app.chat_widget.thread_name().unwrap(), "Keep this title");
     assert_eq!(
         app_server
             .thread_read(thread_id, /*include_turns*/ false)
@@ -984,7 +1094,7 @@ async fn failed_thread_title_requests_are_removed() -> color_eyre::Result<()> {
     let suggestion = ThreadTitleDestination::RenameSuggestion {
         request_id: uuid::Uuid::new_v4(),
     };
-    app.pending_thread_titles.extend([
+    app.threads.pending_thread_titles.extend([
         (
             (thread_id, ThreadTitleDestination::Automatic),
             CancellationToken::new(),
@@ -992,8 +1102,10 @@ async fn failed_thread_title_requests_are_removed() -> color_eyre::Result<()> {
         ((thread_id, suggestion), CancellationToken::new()),
     ]);
 
+    let origin_handle = app_server.request_handle();
     app.on_thread_title_started(
         &mut app_server,
+        origin_handle,
         thread_id,
         ThreadTitleDestination::Automatic,
         "prompt".to_string(),
@@ -1003,8 +1115,10 @@ async fn failed_thread_title_requests_are_removed() -> color_eyre::Result<()> {
         Err("startup failed".to_string()),
         CancellationToken::new(),
     );
+    let origin_handle = app_server.request_handle();
     app.on_thread_title_started(
         &mut app_server,
+        origin_handle,
         thread_id,
         suggestion,
         "prompt".to_string(),
@@ -1014,10 +1128,10 @@ async fn failed_thread_title_requests_are_removed() -> color_eyre::Result<()> {
         Ok("invalid-thread-id".to_string()),
         CancellationToken::new(),
     );
-    assert!(app.pending_thread_titles.is_empty());
+    assert!(app.threads.pending_thread_titles.is_empty());
 
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    app.pending_thread_titles.insert(
+    app.threads.pending_thread_titles.insert(
         (thread_id, ThreadTitleDestination::Automatic),
         CancellationToken::new(),
     );
@@ -1025,6 +1139,7 @@ async fn failed_thread_title_requests_are_removed() -> color_eyre::Result<()> {
         &mut tui,
         &mut app_server,
         AppEvent::GeneratedThreadTitle {
+            backend_id: crate::backend_id::BackendId::new(),
             cancellation: CancellationToken::new(),
             thread_id,
             temporary_thread_id: Some(ThreadId::new()),
@@ -1033,7 +1148,38 @@ async fn failed_thread_title_requests_are_removed() -> color_eyre::Result<()> {
         },
     )
     .await?;
-    assert!(app.pending_thread_titles.is_empty());
+    assert!(app.threads.pending_thread_titles.is_empty());
     app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_helper_conflict_preserves_existing_owner() -> color_eyre::Result<()> {
+    let mut app = make_test_app().await;
+    let mut source = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let hidden = source.start_thread(&app.config).await?;
+    let helper = hidden.session.thread_id;
+    let foreign = crate::backend_id::BackendId::new();
+    assert!(app.backend_registry.observe(foreign, helper));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    app.threads
+        .temporary_structured_requests
+        .insert(helper, (TemporaryThreadKind::Title, sender));
+    let origin = source.request_handle();
+    app.on_thread_title_started(
+        &mut source,
+        origin,
+        ThreadId::new(),
+        ThreadTitleDestination::Automatic,
+        "private source prompt".into(),
+        /*expected_name*/ None,
+        /*fallback_title*/ None,
+        /*effort*/ None,
+        Ok(helper.to_string()),
+        CancellationToken::new(),
+    );
+    assert_eq!(app.backend_registry.owner(helper), Some(foreign));
+    assert!(!receiver.is_closed());
+    assert!(receiver.try_recv().is_err());
     Ok(())
 }

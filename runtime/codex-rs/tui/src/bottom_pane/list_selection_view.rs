@@ -28,6 +28,9 @@ use crate::key_hint::KeyBinding;
 use crate::key_hint::KeyBindingListExt;
 use crate::key_hint::ShortcutHint;
 use crate::key_hint::is_plain_text_key_event;
+use crate::keymap::KeymapContext;
+use crate::keymap::KeymapContextSet;
+use crate::keymap::ListAction;
 use crate::keymap::ListKeymap;
 use crate::render::Insets;
 use crate::render::RectExt as _;
@@ -238,6 +241,8 @@ pub(crate) struct SelectionViewParams {
     /// Optional non-text key that can toggle a row while printable keys edit the search query.
     pub search_toggle_key: Option<KeyBinding>,
     pub search_mode: SearchMode,
+    /// Opt into an editable filter with the caller's editor bindings and Vim mode.
+    pub search_editor: Option<Box<super::TextArea>>,
     /// Use ordinal digits in the gutter; when false, use only each row's explicit shortcut.
     pub auto_number_shortcuts: bool,
     pub search_placeholder: Option<String>,
@@ -306,6 +311,7 @@ impl Default for SelectionViewParams {
             is_searchable: false,
             search_toggle_key: None,
             search_mode: SearchMode::default(),
+            search_editor: None,
             auto_number_shortcuts: true,
             search_placeholder: None,
             col_width_mode: ColumnWidthMode::AutoVisible,
@@ -363,6 +369,7 @@ pub(crate) struct ListSelectionView {
     is_searchable: bool,
     search_toggle_key: Option<KeyBinding>,
     search_mode: SearchMode,
+    search_editor: Option<Box<super::TextArea>>,
     search_active: bool,
     auto_number_shortcuts: bool,
     search_query: String,
@@ -520,6 +527,7 @@ impl ListSelectionView {
             is_searchable: params.is_searchable,
             search_toggle_key: params.search_toggle_key,
             search_mode: params.search_mode,
+            search_editor: params.search_editor,
             search_active,
             search_query,
             auto_number_shortcuts: params.auto_number_shortcuts,
@@ -671,6 +679,12 @@ impl ListSelectionView {
     }
 
     fn apply_filter(&mut self) {
+        if let Some(editor) = &mut self.search_editor
+            && editor.text() != self.search_query
+        {
+            editor.set_text_clearing_elements(&self.search_query);
+            editor.set_cursor(self.search_query.len());
+        }
         let previously_selected = self
             .selected_actual_idx()
             .filter(|actual_idx| self.enabled_actual_idx(*actual_idx).is_some())
@@ -1284,12 +1298,29 @@ impl ListSelectionView {
 }
 
 impl BottomPaneView for ListSelectionView {
+    fn cancel_vim_count(&mut self) {
+        if self.search_field_visible()
+            && let Some(editor) = &mut self.search_editor
+        {
+            editor.cancel_vim_count();
+        }
+    }
+
     fn presentation(&self) -> super::ViewPresentation {
         self.presentation
     }
 
-    fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
-        crate::keymap::KeymapContextSet::new(crate::keymap::KeymapContext::List)
+    fn keymap_contexts(&self) -> KeymapContextSet {
+        if self.search_field_visible()
+            && let Some(editor) = &self.search_editor
+        {
+            let contexts = KeymapContextSet::new(editor.keymap_context());
+            if editor.is_vim_operator_pending() {
+                return contexts;
+            }
+            return contexts.with(KeymapContext::List);
+        }
+        KeymapContextSet::new(KeymapContext::List)
     }
 
     fn accepts_input_when_disconnected(&self) -> bool {
@@ -1309,6 +1340,25 @@ impl BottomPaneView for ListSelectionView {
         // An active search reserves printable keys for the query. On-demand search leaves the
         // configured list bindings untouched until its shortcut is pressed.
         let search_field_visible = self.search_field_visible();
+        if search_field_visible && let Some(editor) = &mut self.search_editor {
+            let action = self.keymap.action_for(key_event);
+            if is_plain_text_key_event(key_event)
+                || editor.should_handle_vim_insert_escape(key_event)
+                || editor.is_vim_operator_pending()
+                || matches!(
+                    action,
+                    None | Some(ListAction::MoveLeft | ListAction::MoveRight)
+                )
+                || matches!(key_event.code, KeyCode::Home | KeyCode::End)
+            {
+                editor.input(key_event);
+                if editor.text() != self.search_query {
+                    let text = editor.text().to_owned();
+                    self.edit_search_query(|query| *query = text);
+                }
+                return;
+            }
+        }
         let allow_plain_char_navigation =
             !search_field_visible || !is_plain_text_key_event(key_event);
         let allow_plain_char_actions =
@@ -1471,7 +1521,13 @@ impl BottomPaneView for ListSelectionView {
         let Some(pasted) = normalize_pasted_search_query(&pasted) else {
             return false;
         };
-        self.edit_search_query(|query| query.push_str(&pasted));
+        if let Some(editor) = &mut self.search_editor {
+            editor.insert_str(&pasted);
+            let text = editor.text().to_owned();
+            self.edit_search_query(|query| *query = text);
+        } else {
+            self.edit_search_query(|query| query.push_str(&pasted));
+        }
         true
     }
 
@@ -1551,10 +1607,22 @@ impl BottomPaneView for ListSelectionView {
 
 impl Renderable for ListSelectionView {
     fn cursor_pos(&self, _area: Rect) -> Option<(u16, u16)> {
-        if self.on_demand_search_active() {
+        if self.on_demand_search_active() || self.search_editor.is_some() {
             self.search_cursor.get()
         } else {
             None
+        }
+    }
+
+    fn cursor_style(&self, _area: Rect) -> crossterm::cursor::SetCursorStyle {
+        if self
+            .search_editor
+            .as_ref()
+            .is_some_and(|e| e.uses_vim_insert_cursor())
+        {
+            crossterm::cursor::SetCursorStyle::SteadyBar
+        } else {
+            crossterm::cursor::SetCursorStyle::DefaultUserShape
         }
     }
 
@@ -1780,7 +1848,21 @@ impl Renderable for ListSelectionView {
             } else {
                 self.search_query.clone().into()
             };
-            if self.on_demand_search_active() {
+            if let Some(editor) = &self.search_editor {
+                let mut field = search_area;
+                if let Some(mode) = editor.vim_mode_indicator_span()
+                    && field.width > 24
+                {
+                    field.width -= mode.width() as u16 + 1;
+                    Line::from(mode).right_aligned().render(search_area, buf);
+                }
+                if self.search_query.is_empty() {
+                    Line::from(query_span).render(field, buf);
+                } else {
+                    ratatui::widgets::WidgetRef::render_ref(&editor.as_ref(), field, buf);
+                }
+                self.search_cursor.set(editor.cursor_pos(field));
+            } else if self.on_demand_search_active() {
                 let label = "Search › ";
                 buf.set_style(search_area, crate::bottom_pane::active_tab_style());
                 Line::from(vec![label.cyan().bold(), query_span]).render(search_area, buf);
@@ -1950,6 +2032,37 @@ mod tests {
     use ratatui::style::Style;
     use tokio::sync::mpsc::unbounded_channel;
 
+    #[test]
+    fn chord_cancellation_reaches_editable_filter() {
+        let (tx, _rx) = unbounded_channel();
+        let mut editor = crate::bottom_pane::TextArea::new_single_line();
+        editor.set_vim_enabled(/*enabled*/ true);
+        editor.enter_vim_insert_mode();
+        let mut view = new_view(
+            SelectionViewParams {
+                is_searchable: true,
+                search_editor: Some(Box::new(editor)),
+                ..Default::default()
+            },
+            AppEventSender::new(tx),
+        );
+        view.handle_paste("one two three".into());
+        for key in [KeyCode::Esc, KeyCode::Char('0'), KeyCode::Char('2')] {
+            view.handle_key_event(key.into());
+        }
+        view.cancel_vim_count();
+        for ch in ['d', 'w'] {
+            view.handle_key_event(KeyCode::Char(ch).into());
+        }
+        assert_eq!(view.search_editor.as_ref().unwrap().text(), "two three");
+        view.handle_key_event(KeyCode::Char('2').into());
+        view.handle_paste("X".into());
+        for ch in ['d', 'w'] {
+            view.handle_key_event(KeyCode::Char(ch).into());
+        }
+        assert_eq!(view.search_editor.as_ref().unwrap().text(), "Xthree");
+    }
+
     struct MarkerRenderable {
         marker: &'static str,
         height: u16,
@@ -1994,7 +2107,7 @@ mod tests {
     }
 
     fn new_view(params: SelectionViewParams, tx: AppEventSender) -> ListSelectionView {
-        ListSelectionView::new(params, tx, crate::keymap::RuntimeKeymap::defaults().list)
+        ListSelectionView::new(params, tx, crate::keymap::RuntimeKeymap::default_list())
     }
 
     #[test]
@@ -2043,7 +2156,7 @@ mod tests {
     #[test]
     fn searchable_list_honors_configured_printable_accept_alternative() {
         let (tx, mut rx) = unbounded_channel();
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.accept = vec![
             crate::key_hint::plain(KeyCode::Char('z')),
             crate::key_hint::plain(KeyCode::Enter),
@@ -2172,7 +2285,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         let before_scroll = render_lines_with_width(&view, width);
@@ -2446,7 +2559,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         view.set_search_query("beta".to_string());
 
@@ -2513,7 +2626,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_eq!(view.active_tab_id(), Some("beta"));
@@ -2545,7 +2658,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         view.set_search_query("plugin".to_string());
 
@@ -2569,7 +2682,7 @@ mod tests {
     fn configured_list_binding_takes_precedence_over_search_toggle_key() {
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.move_down = vec![crate::key_hint::plain(KeyCode::Tab)];
         let mut view = ListSelectionView::new(
             SelectionViewParams {
@@ -2617,7 +2730,7 @@ mod tests {
     fn configured_cancel_binding_takes_precedence_over_space_toggle() {
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.cancel = vec![crate::key_hint::plain(KeyCode::Char(' '))];
         let mut view = ListSelectionView::new(
             SelectionViewParams {
@@ -2670,7 +2783,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         let (wrapped_tx_raw, _wrapped_rx) = unbounded_channel::<AppEvent>();
         let wrapped_tx = AppEventSender::new(wrapped_tx_raw);
@@ -2689,7 +2802,7 @@ mod tests {
                 ..Default::default()
             },
             wrapped_tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         let rendered = render_lines_with_width(&single_line_view, /*width*/ 36);
@@ -2745,7 +2858,7 @@ mod tests {
                 ..Default::default()
             },
             auto_tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         let (widened_tx_raw, _widened_rx) = unbounded_channel::<AppEvent>();
         let widened_tx = AppEventSender::new(widened_tx_raw);
@@ -2758,7 +2871,7 @@ mod tests {
                 ..Default::default()
             },
             widened_tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         let auto_rendered = render_lines_with_width(&auto_view, /*width*/ 48);
@@ -2866,7 +2979,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         assert_eq!(view.selected_actual_idx(), Some(1));
@@ -2918,7 +3031,7 @@ mod tests {
     fn c0_ctrl_p_respects_unbound_list_move_up() {
         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.move_up.clear();
         let mut view = ListSelectionView::new(
             SelectionViewParams {
@@ -2950,7 +3063,7 @@ mod tests {
     fn c0_ctrl_n_respects_unbound_list_move_down() {
         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.move_down.clear();
         let mut view = ListSelectionView::new(
             SelectionViewParams {
@@ -2981,7 +3094,7 @@ mod tests {
     fn c0_ctrl_p_respects_remapped_list_move_down() {
         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.move_up.clear();
         keymap.move_down = vec![crate::key_hint::ctrl(KeyCode::Char('p'))];
         let mut view = ListSelectionView::new(
@@ -3012,7 +3125,7 @@ mod tests {
     fn page_and_jump_navigation_use_list_keymap() {
         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+        let mut keymap = crate::keymap::RuntimeKeymap::default_list();
         keymap.page_down = vec![crate::key_hint::ctrl(KeyCode::Char('d'))];
         keymap.page_up = vec![crate::key_hint::ctrl(KeyCode::Char('u'))];
         keymap.jump_bottom = vec![crate::key_hint::ctrl(KeyCode::Char('e'))];
@@ -3063,7 +3176,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         view.handle_key_event(KeyEvent::from(KeyCode::PageDown));
@@ -3340,7 +3453,7 @@ mod tests {
                 ..Default::default()
             },
             tx,
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
 
         let before_scroll = render_lines_with_width(&view, /*width*/ 96);

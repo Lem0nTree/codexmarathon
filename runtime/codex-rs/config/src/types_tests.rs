@@ -49,9 +49,8 @@ auto_provision = true
             ]
             .map(|plugin_id| config.allows_plugin(plugin_id)),
             match default_enabled {
-                None => [true, true, true, true, true, true, true],
+                None | Some(true) => [true, true, true, true, true, false, true],
                 Some(false) => [false, false, false, false, true, false, false],
-                Some(true) => [true, true, true, true, true, false, true],
             },
         );
         let round_trip: PluginsConfigToml =
@@ -59,6 +58,25 @@ auto_provision = true
                 .expect("deserialize plugin config");
         assert_eq!(round_trip, config);
     }
+}
+
+#[test]
+fn max_conversation_width_is_optional_and_accepts_columns() {
+    let default: Tui = toml::from_str("").unwrap();
+    assert_eq!(default.max_conversation_width, None);
+    let configured: Tui = toml::from_str("max_conversation_width = 80").unwrap();
+    assert_eq!(configured.max_conversation_width, Some(80));
+}
+
+#[test]
+fn max_conversation_width_rejects_values_below_minimum() {
+    let error = toml::from_str::<Tui>("max_conversation_width = 19").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("tui.max_conversation_width must be at least 20 columns"),
+        "{error}"
+    );
 }
 
 #[test]

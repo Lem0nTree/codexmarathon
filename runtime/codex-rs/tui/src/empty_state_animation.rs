@@ -18,7 +18,9 @@ use crossterm::event::MouseEventKind;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
+use ratatui::layout::Size;
 use ratatui::style::Color;
+use ratatui::style::Style;
 
 use crate::motion::MotionMode;
 use crate::terminal_palette;
@@ -49,7 +51,10 @@ pub(crate) struct EmptyStateAnimation {
     opacity: f32,
     fade_from: f32,
     renderer: Option<Renderer>,
+    painted: Vec<(u16, u8, Style)>,
+    measured_screen: Size,
     stage: Option<Rect>,
+    drafting: bool,
     replaying: bool,
 }
 
@@ -58,8 +63,20 @@ impl EmptyStateAnimation {
         self.eligible
     }
 
+    pub(crate) fn visible_stage(&self) -> Option<Rect> {
+        self.stage
+    }
+
+    /// Retain only blossom ink for the handoff, including its observed color and opacity.
+    pub(crate) fn paint_dots(&self, area: Rect, mut paint: impl FnMut(u16, u16, u8, Style)) {
+        for &(i, dots, ink) in &self.painted {
+            paint(area.x + i % area.width, area.y + i / area.width, dots, ink);
+        }
+    }
+
     pub(crate) fn start_fresh(&mut self) {
         self.cancel_replay();
+        self.invalidate_window_size();
         self.eligible = true;
         self.spin_elapsed = Duration::ZERO;
         self.last_frame = None;
@@ -78,14 +95,17 @@ impl EmptyStateAnimation {
     }
 
     pub(crate) fn dismiss(&mut self) {
+        self.painted = Vec::new();
         self.eligible = false;
         self.cancel_replay();
     }
 
-    pub(crate) fn cancel_replay(&mut self) {
+    /// Returns whether an active replay was cancelled.
+    pub(crate) fn cancel_replay(&mut self) -> bool {
         self.stage = None;
-        self.replaying = false;
+        let was_replaying = std::mem::take(&mut self.replaying);
         self.pause_clock();
+        was_replaying
     }
 
     /// Replay only on the drawn blossom; unrelated gestures keep their normal owner.
@@ -93,6 +113,7 @@ impl EmptyStateAnimation {
         let inside = self
             .stage
             .is_some_and(|stage| stage.contains(Position::new(mouse.column, mouse.row)))
+            && !self.drafting
             && mouse.modifiers.is_empty();
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
@@ -112,6 +133,11 @@ impl EmptyStateAnimation {
     /// Resume (after process suspension) may call this after the interruption; phase is retained.
     pub(crate) fn pause_clock(&mut self) {
         self.last_frame = None;
+    }
+
+    /// A resize can change the pixel dimensions without changing the grid.
+    pub(crate) fn invalidate_window_size(&mut self) {
+        self.measured_screen = Size::default();
     }
 
     /// Paint the shared logo sequence inside a caller-owned, reserved rectangle.
@@ -188,8 +214,7 @@ impl EmptyStateAnimation {
             .then_some(FRAME_INTERVAL)
     }
 
-    /// Draw only in space the caller has cleared and owns. The centered blossom returns
-    /// on clear, without restarting or scheduling animation.
+    /// Drafting disables new replays but lets a running blossom finish.
     pub(crate) fn render_first_screen(
         &mut self,
         screen: Rect,
@@ -203,24 +228,29 @@ impl EmptyStateAnimation {
         let width = screen.width.saturating_sub(/*rhs*/ 4).min(MAX_COLUMNS);
         let height = width * STAGE_ROWS / MAX_COLUMNS;
         if motion == MotionMode::Reduced
-            || composer != Some(ComposerState::Empty)
+            || composer.is_none()
             || height < MIN_STAGE_ROWS
             || height > screen.height
         {
             self.cancel_replay();
             return None;
         }
-        let stage = Rect::new(
+        let mut stage = Rect::new(
             screen.x + (screen.width - width) / 2,
             screen.y + (screen.height - height) / 2,
             width,
             height,
         );
+        // The live footer can take one more row than the provisional composer.
+        if stage.bottom().saturating_sub(available.bottom()) == 1 && stage.y > available.y {
+            stage.y -= 1;
+        }
         if stage.intersection(available) != stage {
             self.cancel_replay();
             return None;
         }
         self.stage = Some(stage);
+        self.drafting = composer == Some(ComposerState::Draft);
         if self.replaying {
             if let Some(delay) = self.render_in(stage, buffer, Presentation::Animated) {
                 return Some(delay);
@@ -234,22 +264,23 @@ impl EmptyStateAnimation {
 
     fn paint_frame(&mut self, area: Rect, buffer: &mut Buffer, phase: f64, opacity: f32) {
         let background = terminal_palette::default_bg();
-        let color_level = if background.is_some() {
+        let foreground = terminal_palette::default_fg();
+        let color_level = if background.is_some() && foreground.is_some() {
             terminal_palette::effective_stdout_color_level()
         } else {
             terminal_palette::StdoutColorLevel::Unknown
         };
         let background = background.unwrap_or((15, 20, 37));
-        let light = Lighting::terminal(
-            terminal_palette::default_fg().unwrap_or((210, 221, 235)),
-            background,
-        );
-        let cells = self.renderer.get_or_insert_with(Renderer::default).frame(
-            area.width,
-            area.height,
-            phase,
-            &light,
-        );
+        let light = Lighting::terminal(foreground.unwrap_or((210, 221, 235)), background);
+        let renderer = self.renderer.get_or_insert_default();
+        // Recheck on grid resize, even if the capped stage stays the same size.
+        // Test buffers have no associated terminal.
+        if !cfg!(test) && self.measured_screen != buffer.area.as_size() {
+            renderer.window_size = crossterm::terminal::window_size().ok();
+            self.measured_screen = buffer.area.as_size();
+        }
+        self.painted.clear();
+        let cells = renderer.frame(area.width, area.height, phase, &light);
         for (i, cell) in cells.iter().enumerate().filter(|(_, cell)| cell.dots != 0) {
             let [_, r, g, b] = cell.rgb.to_be_bytes();
             let target = &mut buffer[(
@@ -282,6 +313,9 @@ impl EmptyStateAnimation {
                 )
             {
                 target.set_style(target.style().dim());
+            }
+            if self.stage.is_some() {
+                self.painted.push((i as u16, cell.dots, target.style()));
             }
         }
     }

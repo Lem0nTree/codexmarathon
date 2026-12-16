@@ -3,11 +3,15 @@ use crate::ModelCatalogOriginator;
 use crate::cache::ModelsCache;
 use crate::cache::ModelsCacheEntry;
 use crate::catalog::CatalogModel;
+use crate::catalog::CatalogSelection;
 use crate::catalog::CatalogState;
 use crate::catalog::ModelOrigin;
 use crate::catalog::SelectedCatalog;
 use crate::collaboration_mode_presets::builtin_collaboration_mode_presets;
 use crate::config::ModelsManagerConfig;
+use crate::lookup::CatalogLookupPurpose;
+use crate::lookup::LookupOutcome;
+use crate::lookup::Resolution;
 use crate::model_info;
 use chrono::DateTime;
 use chrono::Utc;
@@ -28,6 +32,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::sync::MutexGuard;
@@ -40,6 +45,11 @@ use tracing::info;
 
 const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+// The embedded catalog cannot change during this process. Preserve the existing empty fallback
+// on parse failure, and share the parsed data until a caller needs an owned catalog to mutate.
+static BUNDLED_MODELS: LazyLock<Vec<ModelInfo>> =
+    LazyLock::new(|| load_remote_models_from_file().unwrap_or_default());
 
 /// Remote endpoint used by the OpenAI-compatible model manager.
 ///
@@ -61,6 +71,11 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
     /// manager and cache's caller-established scope.
     /// Return `None` when identity is unavailable; cached catalog reuse is then disabled.
     fn identity(&self) -> Option<String>;
+
+    /// Whether auth must be resolved before checking catalog identity.
+    fn auth_requires_resolution(&self) -> bool {
+        true
+    }
 
     /// Returns whether this provider can authenticate command-scoped requests.
     fn has_command_auth(&self) -> bool;
@@ -157,6 +172,12 @@ pub struct RefreshedModelCatalog {
 
 /// Coordinates model discovery plus cached metadata on disk.
 pub trait ModelsManager: fmt::Debug + Send + Sync {
+    /// Whether to schedule initialization, without waiting on the catalog lock or auth.
+    /// Return true when readiness is unknown or credentials must be resolved first.
+    fn needs_initialization(&self) -> bool {
+        true
+    }
+
     /// Initialize a newly selected catalog without replacing an already-loaded snapshot.
     /// Stateful managers must check readiness for their current provider and credentials;
     /// a successful empty catalog is initialized too. Static catalogs need no work.
@@ -352,9 +373,9 @@ enum CatalogSource {
 }
 
 impl CatalogSource {
-    fn fallback_models(&self) -> Option<Vec<ModelInfo>> {
+    fn fallback_models(&self) -> Option<&'static [ModelInfo]> {
         match self {
-            Self::Default => Some(load_remote_models_from_file().unwrap_or_default()),
+            Self::Default => Some(BUNDLED_MODELS.as_slice()),
             Self::ExplicitProvider(_) => None,
         }
     }
@@ -372,6 +393,7 @@ impl CatalogSource {
 pub struct ModelCatalogSettings {
     cache: Option<Arc<dyn ModelsCache>>,
     pub api_key_model_discovery_default: bool,
+    pub skip_bundled_seed: bool,
     // Before the host publishes a live change, each thread uses its configured default.
     live_discovery: Arc<std::sync::Mutex<Option<bool>>>,
 }
@@ -481,7 +503,11 @@ impl OpenAiModelsManager {
                 etag: None,
                 client_version: Some(crate::client_version_to_whole()),
                 identity: endpoint_client.identity(),
-                models: load_remote_models_from_file().unwrap_or_default(),
+                models: if settings.skip_bundled_seed {
+                    Vec::new()
+                } else {
+                    BUNDLED_MODELS.to_vec()
+                },
             })),
             settings,
             endpoint_client,
@@ -515,6 +541,19 @@ impl StaticModelsManager {
 }
 
 impl ModelsManager for OpenAiModelsManager {
+    fn needs_initialization(&self) -> bool {
+        if self.endpoint_client.auth_requires_resolution() {
+            return true;
+        }
+        if self.api_key_discovery_disabled() {
+            return false;
+        }
+        !self
+            .remote_models
+            .try_read()
+            .is_ok_and(|catalog| self.catalog_is_initialized(&catalog))
+    }
+
     fn ensure_initialized(
         &self,
         http_client_factory: HttpClientFactory,
@@ -522,15 +561,33 @@ impl ModelsManager for OpenAiModelsManager {
         Box::pin(async move {
             // Resolve lazy credentials before checking the selected catalog's identity.
             self.should_refresh_models().await;
-            if self.catalog_is_initialized(&*self.remote_models.read().await) {
+            let initialized = {
+                let state = self.remote_models.read().await;
+                self.catalog_is_initialized(&state).then(|| {
+                    let selection = if self.api_key_discovery_disabled() {
+                        CatalogSelection::DiscoveryDisabled
+                    } else {
+                        CatalogSelection::CurrentSnapshot
+                    };
+                    Resolution::Snapshot.selected(&state, selection)
+                })
+            };
+            if let Some(outcome) = initialized {
+                outcome.record();
                 return;
             }
-            if let Err(err) = self
+            let resolution = self
                 .load_catalog(CatalogLoadMode::Initialize, &http_client_factory)
                 .await
-            {
-                error!("failed to initialize model catalog: {err}");
-            }
+                .unwrap_or_else(|err| {
+                    error!("failed to initialize model catalog: {err}");
+                    Resolution::Failed
+                });
+            let state = self.remote_models.read().await;
+            let selected = self.models_for_entry(&state.entry);
+            let outcome = resolution.selected(&state, selected.selection);
+            drop(state);
+            outcome.record();
         })
     }
 
@@ -562,8 +619,10 @@ impl ModelsManager for OpenAiModelsManager {
             .collect();
         Box::pin(async move {
             for manager in managers {
-                manager
-                    .list_models(RefreshStrategy::Online, http_client_factory.clone())
+                CatalogLookupPurpose::Maintenance
+                    .scope(
+                        manager.list_models(RefreshStrategy::Online, http_client_factory.clone()),
+                    )
                     .await;
             }
         })
@@ -575,15 +634,26 @@ impl ModelsManager for OpenAiModelsManager {
         http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, Vec<CatalogModel>> {
         Box::pin(async move {
-            if refresh_strategy != RefreshStrategy::InMemory
-                && let Err(err) = self
-                    .refresh_available_models(refresh_strategy, &http_client_factory)
-                    .await
-            {
-                error!("failed to refresh available models: {err}");
-            }
+            let resolution = if refresh_strategy == RefreshStrategy::InMemory {
+                Resolution::Snapshot
+            } else {
+                self.load_catalog(
+                    CatalogLoadMode::Refresh(refresh_strategy),
+                    &http_client_factory,
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    error!("failed to refresh available models: {err}");
+                    Resolution::Failed
+                })
+            };
             let state = self.remote_models.read().await;
-            state.model_catalog(self.models_for_entry(&state.entry))
+            let selected = self.models_for_entry(&state.entry);
+            let outcome = resolution.selected(&state, selected.selection);
+            let catalog = state.model_catalog(selected);
+            drop(state);
+            outcome.record();
+            catalog
         })
     }
 
@@ -648,20 +718,15 @@ impl ModelsManager for OpenAiModelsManager {
     }
 
     fn get_remote_models(&self) -> ModelsManagerFuture<'_, Vec<ModelInfo>> {
-        Box::pin(async move {
-            let entry = self.remote_models.read().await;
-            self.models_for_entry(&entry.entry)
-                .into_models()
-                .into_owned()
-        })
+        Box::pin(async move { self.read_snapshot(self.remote_models.read().await) })
     }
 
     fn try_get_remote_models(&self) -> Result<Vec<ModelInfo>, TryLockError> {
-        let entry = self.remote_models.try_read()?;
-        Ok(self
-            .models_for_entry(&entry.entry)
-            .into_models()
-            .into_owned())
+        let state = self
+            .remote_models
+            .try_read()
+            .inspect_err(|_| LookupOutcome::BUSY.record())?;
+        Ok(self.read_snapshot(state))
     }
 
     fn auth_manager(&self) -> Option<&AuthManager> {
@@ -678,10 +743,7 @@ impl ModelsManager for OpenAiModelsManager {
             let remote = {
                 let entry = self.remote_models.read().await;
                 let selected = self.models_for_entry(&entry.entry);
-                let models = match &selected {
-                    SelectedCatalog::CurrentSnapshot(models)
-                    | SelectedCatalog::Fallback(models) => models,
-                };
+                let models = &selected.models;
                 let model = match &self.catalog_source {
                     CatalogSource::Default => find_model_from_candidates(model, models),
                     CatalogSource::ExplicitProvider(_) => models
@@ -716,6 +778,18 @@ impl ModelsManager for OpenAiModelsManager {
 }
 
 impl OpenAiModelsManager {
+    fn read_snapshot(
+        &self,
+        state: tokio::sync::RwLockReadGuard<'_, CatalogState>,
+    ) -> Vec<ModelInfo> {
+        let selected = self.models_for_entry(&state.entry);
+        let outcome = Resolution::Snapshot.selected(&state, selected.selection);
+        let models = selected.models.into_owned();
+        drop(state);
+        outcome.record();
+        models
+    }
+
     fn catalog_is_initialized(&self, catalog: &CatalogState) -> bool {
         catalog.initialized
             && catalog.entry.identity.is_some()
@@ -724,15 +798,22 @@ impl OpenAiModelsManager {
 
     /// Selects the catalog available under the current provider and auth identity.
     fn models_for_entry<'a>(&self, entry: &'a ModelsCacheEntry) -> SelectedCatalog<'a> {
-        if !self.api_key_discovery_disabled()
-            && entry.identity.is_some()
-            && entry.identity == self.endpoint_client.identity()
-        {
-            SelectedCatalog::CurrentSnapshot(Cow::Borrowed(&entry.models))
+        let selection = if self.api_key_discovery_disabled() {
+            CatalogSelection::DiscoveryDisabled
+        } else if entry.identity.is_some() && entry.identity == self.endpoint_client.identity() {
+            CatalogSelection::CurrentSnapshot
         } else {
-            SelectedCatalog::Fallback(Cow::Owned(
-                self.catalog_source.fallback_models().unwrap_or_default(),
-            ))
+            CatalogSelection::Fallback
+        };
+        let models = match selection {
+            CatalogSelection::CurrentSnapshot => entry.models.as_slice(),
+            CatalogSelection::DiscoveryDisabled | CatalogSelection::Fallback => {
+                self.catalog_source.fallback_models().unwrap_or_default()
+            }
+        };
+        SelectedCatalog {
+            selection,
+            models: Cow::Borrowed(models),
         }
     }
 
@@ -742,13 +823,23 @@ impl OpenAiModelsManager {
             let entry = self.remote_models.read().await;
             (entry.entry.identity.clone(), entry.entry.etag.clone())
         };
-        if let Some(identity) = identity
-            && Some(&identity) == self.endpoint_client.identity().as_ref()
-            && current_etag.as_deref() == Some(etag.as_str())
-        {
+        let identity = identity.filter(|id| Some(id) == self.endpoint_client.identity().as_ref());
+        let (result, matched_identity) = match (identity.as_deref(), current_etag.as_deref()) {
+            (Some(id), Some(cached)) if cached == etag => ("match", Some(id)),
+            (Some(_), Some(_)) => ("mismatch", None),
+            _ => ("no_baseline", None),
+        };
+        if let Some(metrics) = codex_otel::global() {
+            let _ = metrics.counter(
+                "codex.remote_models.etag_hint",
+                /*inc*/ 1,
+                &[("result", result)],
+            );
+        }
+        if let Some(identity) = matched_identity {
             if let Some(cache) = self.settings.cache.as_ref()
                 && let Err(err) = cache
-                    .refresh_ttl(&crate::client_version_to_whole(), &identity, &etag)
+                    .refresh_ttl(&crate::client_version_to_whole(), identity, &etag)
                     .await
             {
                 error!("failed to renew cache TTL: {err}");
@@ -770,30 +861,32 @@ impl OpenAiModelsManager {
         refresh_strategy: RefreshStrategy,
         http_client_factory: &HttpClientFactory,
     ) -> CoreResult<()> {
-        self.load_catalog(
-            CatalogLoadMode::Refresh(refresh_strategy),
-            http_client_factory,
-        )
-        .await
+        CatalogLookupPurpose::Maintenance
+            .scope(self.load_catalog(
+                CatalogLoadMode::Refresh(refresh_strategy),
+                http_client_factory,
+            ))
+            .await
+            .map(|_| ())
     }
 
     async fn load_catalog(
         &self,
         mode: CatalogLoadMode,
         http_client_factory: &HttpClientFactory,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Resolution> {
         let _refresh_guard = self.catalog_source.refresh_lock().await;
         // API-key discovery must be enabled and supported before reusing a remote catalog.
         // Otherwise even a matching cache from an earlier run would bypass bundled-only behavior.
         // Command-auth providers retain their existing discovery behavior.
         if self.api_key_discovery_disabled() {
-            return Ok(());
+            return Ok(Resolution::Disabled);
         }
         let should_refresh = self.should_refresh_models().await;
         if mode == CatalogLoadMode::Initialize
             && self.catalog_is_initialized(&*self.remote_models.read().await)
         {
-            return Ok(());
+            return Ok(Resolution::Snapshot);
         }
         if !should_refresh {
             if matches!(
@@ -803,20 +896,23 @@ impl OpenAiModelsManager {
                         RefreshStrategy::Offline | RefreshStrategy::OnlineIfUncached
                     )
             ) {
-                self.try_load_cache(mode).await;
+                return Ok(self
+                    .try_load_cache(mode)
+                    .await
+                    .unwrap_or(Resolution::Snapshot));
             }
-            return Ok(());
+            return Ok(Resolution::Snapshot);
         }
         match mode {
-            CatalogLoadMode::Refresh(RefreshStrategy::InMemory) => Ok(()),
-            CatalogLoadMode::Refresh(RefreshStrategy::Offline) => {
-                self.try_load_cache(mode).await;
-                Ok(())
-            }
+            CatalogLoadMode::Refresh(RefreshStrategy::InMemory) => Ok(Resolution::Snapshot),
+            CatalogLoadMode::Refresh(RefreshStrategy::Offline) => Ok(self
+                .try_load_cache(mode)
+                .await
+                .unwrap_or(Resolution::Snapshot)),
             CatalogLoadMode::Initialize
             | CatalogLoadMode::Refresh(RefreshStrategy::OnlineIfUncached) => {
-                if self.try_load_cache(mode).await {
-                    return Ok(());
+                if let Some(resolution) = self.try_load_cache(mode).await {
+                    return Ok(resolution);
                 }
                 self.fetch_and_update_models(http_client_factory, mode)
                     .await
@@ -832,7 +928,7 @@ impl OpenAiModelsManager {
         &self,
         http_client_factory: &HttpClientFactory,
         mode: CatalogLoadMode,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Resolution> {
         let client_version = crate::client_version_to_whole();
         let request_identity = self.endpoint_client.identity();
         let ModelsEndpointResponse {
@@ -849,8 +945,10 @@ impl OpenAiModelsManager {
                 // A failed fetch is not an authoritative empty catalog. Keep the last
                 // successful snapshot (and its original freshness) unless access was
                 // explicitly rejected. Provider/auth identity checks still govern reuse.
-                let is_provider_catalog =
-                    matches!(&self.catalog_source, CatalogSource::ExplicitProvider(_));
+                let implicit_gateway = matches!(self.catalog_source, CatalogSource::Default)
+                    && self.endpoint_client.supports_gateway_catalog();
+                let is_provider_catalog = implicit_gateway
+                    || matches!(&self.catalog_source, CatalogSource::ExplicitProvider(_));
                 let access_denied = matches!(error.http_status_code_value(), Some(401 | 403));
                 let credentials_rejected = matches!(
                     error.details(),
@@ -865,6 +963,7 @@ impl OpenAiModelsManager {
                             entry: current,
                             provider_model_ids,
                             initialized,
+                            ..
                         } = &mut *current;
                         if request_identity != self.endpoint_client.identity() {
                             return Err(error);
@@ -874,7 +973,13 @@ impl OpenAiModelsManager {
                         current.models.clear();
                         provider_model_ids.clear();
                         current.etag = None;
-                        current.identity.clone_from(&request_identity);
+                        // A gateway can deny the optional catalog route and still allow inference.
+                        // Drop its snapshot identity so the picker uses the bundled models.
+                        if implicit_gateway && !credentials_rejected {
+                            current.identity = None;
+                        } else {
+                            current.identity.clone_from(&request_identity);
+                        }
                         *initialized = true;
                         self.catalog_updates.send_replace(None);
                     }
@@ -882,7 +987,9 @@ impl OpenAiModelsManager {
                         && let Some(cache) = self.settings.cache.as_ref()
                     {
                         let invalidation = async {
-                            if let Some(mut entry) = cache.load(&client_version).await?
+                            if let Some(mut entry) = CatalogLookupPurpose::Maintenance
+                                .scope(cache.load(&client_version))
+                                .await?
                                 && entry.identity.as_deref() == Some(&identity)
                                 && entry.client_version.as_deref() == Some(&client_version)
                             {
@@ -899,6 +1006,11 @@ impl OpenAiModelsManager {
                         }
                     }
                 }
+                if implicit_gateway && !credentials_rejected {
+                    // Automatic discovery is optional. Let the picker use the available catalog.
+                    tracing::debug!(%error, "gateway model catalog unavailable");
+                    return Ok(Resolution::Failed);
+                }
                 return Err(error);
             }
         };
@@ -906,7 +1018,7 @@ impl OpenAiModelsManager {
             || (mode == CatalogLoadMode::Initialize
                 && self.catalog_is_initialized(&*self.remote_models.read().await))
         {
-            return Ok(());
+            return Ok(Resolution::Fetched(None));
         }
         let refreshed = Arc::new(RefreshedModelCatalog {
             identity: identity.clone(),
@@ -927,8 +1039,10 @@ impl OpenAiModelsManager {
         let mut current = self.remote_models.write().await;
         if self.apply_remote_models(&mut current, entry, mode) {
             self.catalog_updates.send_replace(Some(refreshed));
+            Ok(Resolution::Fetched(Some(current.generation)))
+        } else {
+            Ok(Resolution::Fetched(None))
         }
-        Ok(())
     }
 
     fn supports_api_key_discovery(&self) -> bool {
@@ -986,7 +1100,11 @@ impl OpenAiModelsManager {
                         .auth_mode()
                         .is_some_and(AuthMode::has_chatgpt_account)
                 }));
-        if !remote_only && let Some(mut models) = self.catalog_source.fallback_models() {
+        if !remote_only
+            && !self.endpoint_client.supports_gateway_catalog()
+            && let Some(models) = self.catalog_source.fallback_models()
+        {
+            let mut models = models.to_vec();
             for model in std::mem::take(&mut entry.models) {
                 if let Some(index) = models
                     .iter()
@@ -999,44 +1117,41 @@ impl OpenAiModelsManager {
             }
             entry.models = models;
         }
+        catalog.generation = current.generation.wrapping_add(1);
         *current = catalog;
         true
     }
 
     /// Attempt to satisfy the refresh from the cache when it matches the provider and TTL.
-    async fn try_load_cache(&self, mode: CatalogLoadMode) -> bool {
-        let Some(cache) = self.settings.cache.as_ref() else {
-            return false;
-        };
+    async fn try_load_cache(&self, mode: CatalogLoadMode) -> Option<Resolution> {
+        let cache = self.settings.cache.as_ref()?;
         let _timer =
             codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
         let client_version = crate::client_version_to_whole();
         info!(client_version, "models cache: evaluating cache eligibility");
-        let Some(identity) = self.endpoint_client.identity() else {
-            return false;
-        };
+        let identity = self.endpoint_client.identity()?;
         {
             let current = self.remote_models.read().await;
             // An access rejection must not be replaced by stale cache data if invalidation failed.
             if current.entry.fetched_at == DateTime::<Utc>::MIN_UTC
                 && current.entry.identity.as_ref() == Some(&identity)
             {
-                return false;
+                return None;
             }
         }
-        let cache_entry = match cache.load(&client_version).await {
+        let (cache_entry, layer) = match cache.load_with_source(&client_version).await {
             Ok(Some(cache_entry)) => cache_entry,
             Ok(None) => {
                 info!("models cache: no usable cache entry");
-                return false;
+                return None;
             }
             Err(err) => {
                 error!("failed to load models cache: {err}");
-                return false;
+                return None;
             }
         };
         if cache_entry.fetched_at == DateTime::<Utc>::MIN_UTC {
-            return false;
+            return None;
         }
         if cache_entry.client_version.as_deref() != Some(client_version.as_str()) {
             info!(
@@ -1044,21 +1159,28 @@ impl OpenAiModelsManager {
                 cached_version = ?cache_entry.client_version,
                 "models cache: cache version mismatch"
             );
-            return false;
+            return None;
         }
         if cache_entry.identity.as_ref() != Some(&identity)
             || self.endpoint_client.identity().as_ref() != Some(&identity)
         {
             info!("models cache: provider or auth identity mismatch");
-            return false;
+            return None;
         }
         let mut current = self.remote_models.write().await;
-        (mode == CatalogLoadMode::Initialize && self.catalog_is_initialized(&current))
-            || self.apply_remote_models(&mut current, cache_entry, mode)
+        if mode == CatalogLoadMode::Initialize && self.catalog_is_initialized(&current) {
+            return Some(Resolution::Snapshot);
+        }
+        self.apply_remote_models(&mut current, cache_entry, mode)
+            .then_some(Resolution::Cached(layer, current.generation))
     }
 }
 
 impl ModelsManager for StaticModelsManager {
+    fn needs_initialization(&self) -> bool {
+        false
+    }
+
     fn ensure_initialized(
         &self,
         _http_client_factory: HttpClientFactory,

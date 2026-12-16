@@ -46,7 +46,7 @@ async fn overlapping_mcp_login_preserves_first_start() {
     )
     .await
     .unwrap();
-    let snapshot = app.thread_event_channels[&thread_id]
+    let snapshot = app.threads.thread_event_channels[&thread_id]
         .store
         .lock()
         .await
@@ -68,8 +68,8 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
         .unwrap();
     let mut tui = crate::tui::test_support::make_test_tui().unwrap();
     let thread_id = ThreadId::new();
-    app.primary_thread_id = Some(thread_id);
-    app.active_thread_id = Some(thread_id);
+    app.bind_task_root(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.active_mcp_login_ids = HashMap::from([
         ("old".into(), ("enterprise".into(), Some("env-a".into()))),
         (
@@ -121,7 +121,7 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
     )
     .await
     .unwrap();
-    let snapshot = app.thread_event_channels[&thread_id]
+    let snapshot = app.threads.thread_event_channels[&thread_id]
         .store
         .lock()
         .await
@@ -152,7 +152,7 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
     )
     .await;
     assert_eq!(
-        app.thread_event_channels[&thread_id]
+        app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -180,7 +180,7 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
             )),
         )
         .await;
-        let snapshot = app.thread_event_channels[&thread_id]
+        let snapshot = app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -204,8 +204,8 @@ async fn mcp_login_results_survive_thread_switch_and_session_refresh() {
             .await
             .unwrap();
         let origin = ThreadId::new();
-        app.primary_thread_id = Some(origin);
-        app.active_thread_id = Some(ThreadId::new());
+        app.bind_task_root(origin);
+        app.bind_thread_view(Some(ThreadId::new()));
         app.active_mcp_login_ids
             .insert("login".into(), ("enterprise".into(), None));
         app.handle_app_server_event(
@@ -225,12 +225,15 @@ async fn mcp_login_results_survive_thread_switch_and_session_refresh() {
         .await;
         assert!(events.try_recv().is_err());
         let snapshot = {
-            let mut store = app.thread_event_channels[&origin].store.lock().await;
+            let mut store = app.threads.thread_event_channels[&origin]
+                .store
+                .lock()
+                .await;
             store.rebase_buffer_after_session_refresh();
             store.snapshot()
         };
         assert_eq!(snapshot.events.len(), 1);
-        app.active_thread_id = Some(origin);
+        app.bind_thread_view(Some(origin));
         for event in snapshot.events {
             app.handle_thread_event_replay(event);
         }
@@ -251,8 +254,8 @@ async fn rejected_mcp_login_retry_preserves_previous_result() {
         .unwrap();
     let mut tui = crate::tui::test_support::make_test_tui().unwrap();
     let thread_id = ThreadId::new();
-    app.primary_thread_id = Some(thread_id);
-    app.active_thread_id = Some(thread_id);
+    app.bind_task_root(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.active_mcp_login_ids
         .insert("old".into(), ("enterprise".into(), None));
     app.pending_mcp_login_start = Some(PendingMcpLoginStart {
@@ -279,7 +282,7 @@ async fn rejected_mcp_login_retry_preserves_previous_result() {
     .await;
     // The other server's result is already retained while this start is still pending.
     assert_eq!(
-        app.thread_event_channels[&thread_id]
+        app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -298,7 +301,7 @@ async fn rejected_mcp_login_retry_preserves_previous_result() {
     )
     .await
     .unwrap();
-    let snapshot = app.thread_event_channels[&thread_id]
+    let snapshot = app.threads.thread_event_channels[&thread_id]
         .store
         .lock()
         .await

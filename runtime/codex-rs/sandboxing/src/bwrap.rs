@@ -1,7 +1,10 @@
 use crate::policy_transforms::should_require_platform_sandbox;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::FileSystemPolicyProjection;
+use codex_protocol::permissions::FileSystemSandboxKind;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use std::cell::OnceCell;
 use std::ffi::CString;
 use std::io::ErrorKind;
 use std::io::Read;
@@ -237,36 +240,79 @@ pub fn find_executable_in_search_paths(
     let search_path = std::env::join_paths(search_paths).ok()?;
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cwd_is_root = cwd.parent().is_none();
-    // Full-disk policies intentionally have no enumerated writable roots.
-    let full_disk_write = file_system_policy.has_full_disk_write_access();
-    let writable_roots = file_system_policy
-        .get_writable_roots_with_cwd_inheriting_root_metadata(sandbox_policy_cwd)
-        .into_iter()
-        .map(|mut root| {
-            if let Ok(canonical) = std::fs::canonicalize(&root.root)
-                && let Ok(canonical) = AbsolutePathBuf::from_absolute_path_checked(canonical)
-            {
-                for subpath in &mut root.read_only_subpaths {
-                    if let Ok(relative) = subpath.as_path().strip_prefix(root.root.as_path()) {
-                        *subpath = canonical.join(relative);
+    // For policies with potential writes, a host-protected installation can
+    // spare us policy resolution. Prefer the policy once resolved or read-only.
+    let read_only = file_system_policy.kind == FileSystemSandboxKind::Restricted
+        && !file_system_policy
+            .entries
+            .iter()
+            .any(|entry| entry.access.can_write());
+    let policy = OnceCell::new();
+    let resolved_policy = || {
+        policy
+            .get_or_init(|| {
+                let mut resolved = file_system_policy
+                    .resolve_for_enforcement(
+                        sandbox_policy_cwd,
+                        FileSystemPolicyProjection::PreSandboxExecutable,
+                    )
+                    .ok()?;
+                for root in &mut resolved.writable_roots {
+                    if let Ok(canonical) = std::fs::canonicalize(&root.root)
+                        && let Ok(canonical) =
+                            AbsolutePathBuf::from_absolute_path_checked(canonical)
+                    {
+                        for subpath in &mut root.read_only_subpaths {
+                            if let Ok(relative) =
+                                subpath.as_path().strip_prefix(root.root.as_path())
+                            {
+                                *subpath = canonical.join(relative);
+                            }
+                        }
+                        root.root = canonical;
                     }
                 }
-                root.root = canonical;
-            }
-            root
-        })
-        .collect::<Vec<_>>();
-    let policy_can_write = |path: &Path| {
-        full_disk_write
-            || writable_roots
-                .iter()
-                .any(|root| root.is_path_writable(path))
+                Some(resolved)
+            })
+            .as_ref()
     };
+    // Losing a write grant does not make previously installed code trustworthy.
+    let previous_projects = file_system_policy
+        .entries
+        .iter()
+        .filter_map(|entry| entry.inherited_metadata_source()?.parent())
+        .collect::<std::collections::BTreeSet<_>>();
+    let policy_can_write = |path: &Path| {
+        resolved_policy().is_none_or(|resolved| {
+            resolved.has_full_disk_write_access
+                || previous_projects.iter().any(|root| path.starts_with(root))
+                || resolved
+                    .writable_roots
+                    .iter()
+                    .any(|root| root.is_path_writable(path))
+        })
+    };
+    fn both_allow(
+        policy_first: bool,
+        policy_allows: impl FnOnce() -> bool,
+        host_allows: impl FnOnce() -> bool,
+    ) -> bool {
+        if policy_first {
+            return policy_allows() && host_allows();
+        }
+        host_allows() && policy_allows()
+    }
+    let policy_first = || read_only || policy.get().is_some();
     let file_is_writable = |path: &Path| {
-        policy_can_write(path)
-            && std::fs::symlink_metadata(path)
-                .map_or(true, |metadata| !metadata.file_type().is_symlink())
-            && current_user_can_modify(path)
+        both_allow(
+            policy_first(),
+            || policy_can_write(path),
+            || {
+                std::fs::symlink_metadata(path)
+                    .map_or(true, |metadata| !metadata.file_type().is_symlink())
+                    && current_user_can_modify(path)
+            },
+        )
     };
     let path_is_replaceable = |path: &Path| {
         path.ancestors().any(|component| {
@@ -284,17 +330,23 @@ pub fn find_executable_in_search_paths(
             // Read-only carveouts are bind mounts and cannot themselves
             // be renamed/unlinked. Continue checking above them, since a
             // mutable ancestor could still redirect the installation path.
-            let is_read_only_mount = writable_roots.iter().any(|root| {
-                root.read_only_subpaths
-                    .iter()
-                    .any(|path| path.as_path() == component.as_path())
-            });
-            policy_can_write(&parent)
-                && !is_read_only_mount
-                && current_user_can_replace_child(&parent, &component)
+            both_allow(
+                policy_first(),
+                || {
+                    policy_can_write(&parent)
+                        && !resolved_policy().is_some_and(|resolved| {
+                            resolved.writable_roots.iter().any(|root| {
+                                root.read_only_subpaths
+                                    .iter()
+                                    .any(|path| path.as_path() == component.as_path())
+                            })
+                        })
+                },
+                || current_user_can_replace_child(&parent, &component),
+            )
         })
     };
-    std::env::split_paths(&search_path)
+    let candidate = std::env::split_paths(&search_path)
         .filter_map(|path| {
             // Let which resolve explicit program paths and expand ~/bin entries.
             let binary = if Path::new(program).components().count() > 1 || path.starts_with("~") {
@@ -318,6 +370,17 @@ pub fn find_executable_in_search_paths(
                 return None;
             }
             let path = std::fs::canonicalize(path).ok()?;
+            // The parent itself can switch profiles before the first child
+            // resume. A checkout on PATH is not a system Bubblewrap install.
+            if program == SYSTEM_BWRAP_PROGRAM
+                && current_user_can_modify(&path)
+                && path.ancestors().skip(1).any(|dir| {
+                    let git = dir.join(".git");
+                    git.is_file() || git.join("HEAD").try_exists().unwrap_or(true)
+                })
+            {
+                return None;
+            }
             // Preserve read-only carveouts, but also check ancestors: a protected
             // file can still be replaced by renaming a writable parent directory.
             // Host-protected installations remain usable even with full-disk writes.
@@ -329,7 +392,12 @@ pub fn find_executable_in_search_paths(
             } else {
                 Some(path)
             }
-        })
+        });
+    // A failed policy resolution disqualifies the entire lookup.
+    if matches!(policy.get(), Some(None)) {
+        return None;
+    }
+    candidate
 }
 
 fn current_user_can_replace_child(parent: &Path, child: &Path) -> bool {

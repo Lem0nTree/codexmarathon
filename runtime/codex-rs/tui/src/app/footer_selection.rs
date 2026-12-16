@@ -41,12 +41,10 @@ impl App {
                 selection.clear();
                 return Ok(false);
             }
-            selection.view.copy_on_select = self
-                .local_settings
-                .copy_on_select(&codex_terminal_detection::terminal_info());
+            selection.view.copy_on_select = self.local_settings.copy_on_select();
             selection.view.copy_on_select_clear_selection =
                 self.local_settings.tui.copy_on_select_clear_selection;
-            selection.view.primary_selection = self.right_click_paste_environment.primary;
+            selection.view.primary_selection = tui.primary_selection_available();
             selection.handle_event(event, tui.terminal.previous_buffer())
         };
         let Some(action) = action else {
@@ -58,11 +56,14 @@ impl App {
         self.cancel_pending_key_chord();
         match action {
             RegionAction::Click(mouse) => {
-                self.chat_widget
-                    .handle_warning_event(&TuiEvent::Mouse(mouse), &self.transcript_cells);
+                let thread_view = self.thread_views.current_mut();
+                thread_view
+                    .chat_widget
+                    .handle_warning_event(&TuiEvent::Mouse(mouse), &thread_view.transcript_cells);
             }
             RegionAction::Selection(action) => {
-                self.transcript_view.end_selection(&self.transcript_cells);
+                let view = self.thread_views.current_mut();
+                view.end_transcript_selection();
                 self.transcript_view.cancel_search();
                 self.transcript_view.clear_activity_focus();
                 self.chat_widget.clear_composer_selection();

@@ -15,14 +15,14 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (7; hash=a2dd9deb36b0b574):
-    - custom/exec: Catalog exec instructions. Default yield: 1234 ms. `image(imageUrlOrItem: string | { image_url: s...; hash=043d7068a7445992
+  tools (7; hash=d0a82d5eae16b1cd):
+    - custom/exec: Catalog exec instructions. Default yield: 1234 ms. `image(imageUrlOrItem: string | { image_url: s...; hash=b9444e5a94f828c2
     - function/wait: Catalog wait instructions: resume the yielded cell.; args=[cell_id, max_tokens, terminate, yield_time_ms]; hash=67bc0f04da3505b3
-    - function/request_user_input: Request user input for one to three short questions and wait for the response. This tool is only ...; args=[questions]; hash=64a729b25c424fc6
     - function/request_user_input_async: Ask the user one or more questions during ongoing work. Use this tool only to request missing inf...; args=[questions]; hash=d6d74f33db330162
     - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
       - function/sleep
-    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
+    - function/list_agent_models: List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults,...; args=[]; hash=dbf997f288246fa8
+    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
       - function/followup_task
       - function/interrupt_agent
       - function/list_agents
@@ -49,30 +49,15 @@ Settings:
 
     A user can also tag a plugin using `[@plugin-name](plugin://{{plugin_id}})` or an app using `[$app-name]... app, prefer its relevant capabilities for that turn. [hash=8730f69f41534f8f]
 
-01:message/developer[3]:
+01:message/developer[2]:
     [01] <permissions instructions>
         Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`...ll commands are permitted. Network access is enabled. [hash=c134061cebb94a1b]
-        Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.
+        Approval policy is currently never.
         </permissions instructions>
-    [02] <collaboration_mode># Collaboration Mode: Default
-
-        You are now in Default mode. Any previous instructions for other modes (e.g. Plan mode) are no longer active.
-
-        Your active mode changes only when new developer instructions with a different `<collaboration_mode>...<...by themselves. Known mode names are Default and Plan. [hash=e75f6b12fc52d812]
-
-        ## request_user_input availability
-
-        Use the `request_user_input` tool only when it is listed in the available tools for this turn.
-
-        Use the `request_user_input` tool only for optional questions where the answer would materially improve the quality of the work.
-
-        If `request_user_input` returns no answers, continue with best judgment instead of asking again or treating the turn as blocked.
-
-        Never use the `request_user_input` tool for permission requests or permission-related escalations.
-        </collaboration_mode>
-    [03] <tools>
+    [02] <tools>
         Deferred tool namespaces:
         - mcp__codex_apps__calendar: Plan events and manage your calendar.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer:
     <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
@@ -119,11 +104,11 @@ Settings:
 
     exec tool declaration:
     ```ts
-    declare const tools: { mcp__codex_apps__calendar_timezone_option_99(args: { timezone?: string; }): Promise<CallToolResult>; };
+    declare const tools: { mcp__codex_apps__calendar_timezone_option_99(args: { filter?: null | ({ [key: str... | { name: string; }; }): Promise<CallToolResult>; }; [hash=dda77255e49c6392]
     ```
 -- request 3 (turn) --
 09:custom_tool_call/exec:const name = load("calendarToolName");
-    text((await tools[name]({ timezone: "UTC" })).content[0].text);
+    text((await tools[name]({ timezone: "UTC", filter: null, objectFilter: {} })).content[0].text);
     text('started'); yield_control(); text('finished');
 10:custom_tool_call_output:Script running with cell ID 2
     Wall time <DURATION> seconds

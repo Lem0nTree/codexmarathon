@@ -179,6 +179,7 @@ async fn country_settings_follow_step_and_turn_lifetimes(live_update: bool) -> R
         name: "check_status".into(),
         description: "Check status.".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
         defer_loading: false,
     })];
     let thread = test.thread_manager.start_thread(options).await?.thread;
@@ -279,6 +280,7 @@ async fn budget_is_checked_again_after_tool_call(exhausted: bool) -> Result<()> 
         name: TOOL_NAME.into(),
         description: "Check the release status.".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
         defer_loading: false,
     })];
     let thread = test.thread_manager.start_thread(options).await?.thread;
@@ -487,7 +489,7 @@ async fn model_request_gates_websocket_output_but_not_warmup() -> Result<()> {
                 .expect("enable InterruptOnCancel feature");
         })
         .with_extensions(Arc::new(registry.build()));
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
             text: "hello".into(),

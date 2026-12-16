@@ -21,6 +21,7 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
@@ -43,6 +44,7 @@ use crate::client_api::StdioExecServerConnectArgs;
 use crate::client_transport::ExecServerReconnectStrategy;
 use crate::connection::JsonRpcConnection;
 use crate::environment::EnvironmentConnectionState;
+use crate::file_handle::MAX_OPEN_FILES;
 use crate::process::ExecProcessEvent;
 use crate::process::ExecProcessEventLog;
 use crate::process::ExecProcessEventReceiver;
@@ -77,6 +79,7 @@ use crate::protocol::FS_CANONICALIZE_METHOD;
 use crate::protocol::FS_CLOSE_METHOD;
 use crate::protocol::FS_COPY_METHOD;
 use crate::protocol::FS_CREATE_DIRECTORY_METHOD;
+use crate::protocol::FS_GET_METADATA_BATCH_METHOD;
 use crate::protocol::FS_GET_METADATA_METHOD;
 use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_BLOCK_METHOD;
@@ -94,6 +97,8 @@ use crate::protocol::FsCopyParams;
 use crate::protocol::FsCopyResponse;
 use crate::protocol::FsCreateDirectoryParams;
 use crate::protocol::FsCreateDirectoryResponse;
+use crate::protocol::FsGetMetadataBatchParams;
+use crate::protocol::FsGetMetadataBatchResponse;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsGetMetadataResponse;
 use crate::protocol::FsOpenMode;
@@ -142,7 +147,9 @@ use crate::protocol::WireFsWriteFileParams;
 use crate::protocol::WriteParams;
 use crate::protocol::WriteResponse;
 use crate::rpc::RpcCallError;
+use crate::rpc::RpcCallTimeout;
 use crate::rpc::RpcClient;
+use crate::rpc::SESSION_ALREADY_ATTACHED_ERROR_CODE;
 use crate::rpc_server_requests::MAX_IN_FLIGHT_SERVER_CALLS;
 use codex_http_client::HttpClientFactory;
 
@@ -172,6 +179,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const ENVIRONMENT_INFO_TIMEOUT: Duration = Duration::from_secs(30);
 const ENVIRONMENT_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+// The executor may be handling other stops on the same connection.
+const STOP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_EVENT_CHANNEL_CAPACITY: usize = 256;
 const PROCESS_EVENT_RETAINED_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_PROCESS_EVENTS: usize = 256;
@@ -293,6 +302,8 @@ struct Inner {
     http_body_streams_write_lock: Mutex<()>,
     http_body_stream_byte_budget: Arc<Semaphore>,
     http_body_stream_next_id: AtomicU64,
+    // Stalled opens can outlive their callers. Leave RPC slots for other work.
+    file_open_slots: Arc<Semaphore>,
     // Keep admission shared while recovered transports finish older requests.
     rpc_inbound_request_slots: Arc<Semaphore>,
     session_id: OnceLock<String>,
@@ -395,6 +406,7 @@ impl Drop for PendingProcessStartSession {
 }
 
 type ConnectionResult = Result<ExecServerClient, Arc<ExecServerError>>;
+const ENVIRONMENT_CONNECTION_RETIRED: &str = "exec-server environment connection was retired";
 pub(super) type ConnectionObserver =
     Arc<dyn Fn(Duration, crate::ConnectionAttemptOutcome) + Send + Sync>;
 
@@ -409,6 +421,8 @@ pub(crate) struct LazyRemoteExecServerClient {
     current_client: Arc<StdMutex<Option<ExecServerClient>>>,
     reconnect: Arc<StdMutex<Option<Arc<ConnectionAttempt>>>>,
     refresh_lock: Arc<Mutex<()>>,
+    retired: CancellationToken,
+    retirement: Arc<OnceCell<watch::Receiver<bool>>>,
     pub(super) connection_observer: Arc<OnceLock<ConnectionObserver>>,
     environment_connection_state_tx: watch::Sender<EnvironmentConnectionState>,
 }
@@ -426,6 +440,8 @@ impl LazyRemoteExecServerClient {
             current_client: Arc::new(StdMutex::new(None)),
             reconnect: Arc::new(StdMutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
+            retired: CancellationToken::new(),
+            retirement: Arc::new(OnceCell::new()),
             connection_observer: Default::default(),
             environment_connection_state_tx: watch::channel(
                 EnvironmentConnectionState::Disconnected,
@@ -460,10 +476,15 @@ impl LazyRemoteExecServerClient {
 
     pub(crate) fn startup_finished(&self) -> bool {
         // Explicit refresh can install the first client without polling startup.
-        self.cached_client().is_some() || self.startup.result.get().is_some()
+        self.retired.is_cancelled()
+            || self.cached_client().is_some()
+            || self.startup.result.get().is_some()
     }
 
     pub(crate) fn readiness_result(&self) -> Option<Result<(), ExecServerError>> {
+        if let Err(error) = self.ensure_not_retired() {
+            return Some(Err(error));
+        }
         if let Some(client) = self.cached_client() {
             return client.readiness_result();
         }
@@ -486,7 +507,7 @@ impl LazyRemoteExecServerClient {
             Ok(client) => client,
             Err(error) => {
                 // Without a completed startup attempt, there is no exec-server connection to probe.
-                if self.cached_client().is_none() && self.startup.result.get().is_none() {
+                if !self.startup_finished() {
                     return crate::EnvironmentObservedStatus::Pending;
                 }
                 // A known connection failure is reported without retrying it as part of status.
@@ -516,6 +537,7 @@ impl LazyRemoteExecServerClient {
     }
 
     pub(crate) async fn get(&self) -> Result<ExecServerClient, ExecServerError> {
+        self.ensure_not_retired()?;
         if matches!(self.recovery_policy, RecoveryPolicy::FailFast) {
             let client = match self.cached_client() {
                 Some(client) => client,
@@ -553,6 +575,7 @@ impl LazyRemoteExecServerClient {
     }
 
     async fn initial_client(&self) -> Result<ExecServerClient, ExecServerError> {
+        self.ensure_not_retired()?;
         let result = if self.can_reconnect()
             && (self.startup.cancelled.is_cancelled()
                 || self.startup.result.get().is_some_and(|result| {
@@ -564,11 +587,12 @@ impl LazyRemoteExecServerClient {
         } else {
             self.startup
                 .result
-                .get_or_init(|| self.connect_once(&self.startup))
+                .get_or_init(|| self.connect_with_retry(&self.startup))
                 .await
                 .clone()
                 .map_err(ExecServerError::ConnectionAttempt)
         };
+        self.ensure_not_retired()?;
         // Ready may arrive before an older attempt publishes its provisioning failure.
         if let Err(ExecServerError::ConnectionAttempt(error)) = &result
             && matches!(error.as_ref(), ExecServerError::ProvisioningFailed(_))
@@ -590,6 +614,7 @@ impl LazyRemoteExecServerClient {
                 .reconnect
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_not_retired()?;
             if let Some(client) = self.connected_client() {
                 return Ok(client);
             }
@@ -599,7 +624,7 @@ impl LazyRemoteExecServerClient {
         };
         let result = attempt
             .result
-            .get_or_init(|| self.connect_once(&attempt))
+            .get_or_init(|| self.connect_with_retry(&attempt))
             .await;
         let mut reconnect = self
             .reconnect
@@ -612,6 +637,7 @@ impl LazyRemoteExecServerClient {
         {
             *reconnect = None;
         }
+        self.ensure_not_retired()?;
         result.clone().map_err(ExecServerError::ConnectionAttempt)
     }
 
@@ -642,6 +668,15 @@ impl LazyRemoteExecServerClient {
             )
         )
     }
+
+    fn ensure_not_retired(&self) -> Result<(), ExecServerError> {
+        if self.retired.is_cancelled() {
+            return Err(ExecServerError::Disconnected(
+                ENVIRONMENT_CONNECTION_RETIRED.to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl HttpClient for LazyRemoteExecServerClient {
@@ -671,6 +706,8 @@ impl LazyRemoteExecServerClient {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecServerError {
+    #[error("process start cancelled")]
+    StartCancelled,
     #[error("failed to spawn exec-server: {0}")]
     Spawn(#[source] std::io::Error),
     #[error("timed out connecting to exec-server websocket `{url}` after {timeout:?}")]
@@ -789,6 +826,7 @@ impl ExecServerClient {
         rpc_client: &RpcClient,
         options: ExecServerClientConnectOptions,
         noise_context: Option<NoiseInitializeContext>,
+        mut registry_retry_attempt: Option<&mut u32>,
     ) -> Result<InitializeResponse, ExecServerError> {
         let ExecServerClientConnectOptions {
             client_name,
@@ -799,6 +837,7 @@ impl ExecServerClient {
             .as_ref()
             .map_or(initialize_timeout, |context| context.timeout_for_error);
 
+        let started = tokio::time::Instant::now();
         timeout(initialize_timeout, async {
             let params = InitializeParams {
                 client_name,
@@ -808,18 +847,34 @@ impl ExecServerClient {
                 // This is the one RPC whose wire method and trace operation
                 // intentionally differ: preserve the compatibility initialize
                 // parent while measuring only the actual RPC as initialize_rpc.
-                let initialize_rpc_span = tracing::info_span!(
-                    parent: &noise_context.span,
-                    "codex.exec_server.remote.initialize_rpc",
-                    otel.kind = "client",
-                    otel.name = "codex.exec_server.remote.initialize_rpc",
-                );
-                let response = rpc_client
-                    .call_untraced(INITIALIZE_METHOD, &params)
-                    .instrument(initialize_rpc_span)
-                    .await;
-                drop(noise_context);
-                response?
+                loop {
+                    let initialize_rpc_span = tracing::info_span!(
+                        parent: &noise_context.span,
+                        "codex.exec_server.remote.initialize_rpc",
+                        otel.kind = "client",
+                        otel.name = "codex.exec_server.remote.initialize_rpc",
+                    );
+                    let response = rpc_client
+                        .call_untraced(INITIALIZE_METHOD, &params)
+                        .instrument(initialize_rpc_span)
+                        .await;
+                    // The old socket can still be detaching. Only this explicit refusal
+                    // leaves the authenticated connection free to initialize again.
+                    if let Err(RpcCallError::Server(error)) = &response
+                        && error.code == SESSION_ALREADY_ATTACHED_ERROR_CODE
+                        && let Some(attempt) = registry_retry_attempt.as_deref_mut()
+                        && let Some(id) = params.resume_session_id.as_deref()
+                        && !rpc_client.is_disconnected()
+                    {
+                        let delay = registry_recovery_retry_delay(id, *attempt);
+                        if delay < initialize_timeout.saturating_sub(started.elapsed()) {
+                            *attempt = attempt.saturating_add(1);
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                    }
+                    break response?;
+                }
             } else {
                 rpc_client.call(INITIALIZE_METHOD, &params).await?
             };
@@ -985,7 +1040,9 @@ impl ExecServerClient {
             EXEC_TERMINATE_METHOD,
             &TerminateParams {
                 process_id: process_id.clone(),
+                graceful: false,
             },
+            RpcCallTimeout::None,
         )
         .await
     }
@@ -1004,6 +1061,15 @@ impl ExecServerClient {
             .await?
             .capabilities
             .file_write_streaming)
+    }
+
+    pub(crate) async fn acquire_file_open_slot(
+        &self,
+    ) -> Result<OwnedSemaphorePermit, ExecServerError> {
+        Arc::clone(&self.inner.file_open_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecServerError::Closed)
     }
 
     /// Returns an owned future so callers can finish an open after they stop waiting for it.
@@ -1049,7 +1115,8 @@ impl ExecServerClient {
         &self,
         params: FsCloseParams,
     ) -> Result<FsCloseResponse, ExecServerError> {
-        self.call_for_cleanup(FS_CLOSE_METHOD, &params).await
+        self.call_for_cleanup(FS_CLOSE_METHOD, &params, RpcCallTimeout::None)
+            .await
     }
 
     pub async fn fs_write_file(
@@ -1084,6 +1151,20 @@ impl ExecServerClient {
             .await?
             .watch_missing(missing, present)
             .await?)
+    }
+
+    pub(crate) fn supports_metadata_batch(&self) -> bool {
+        self.inner
+            .environment_info
+            .get()
+            .is_some_and(|info| info.capabilities.fs_metadata_batch)
+    }
+
+    pub(crate) async fn fs_get_metadata_batch(
+        &self,
+        params: FsGetMetadataBatchParams,
+    ) -> Result<FsGetMetadataBatchResponse, ExecServerError> {
+        self.call(FS_GET_METADATA_BATCH_METHOD, &params).await
     }
 
     pub async fn fs_get_metadata(
@@ -1145,7 +1226,7 @@ impl ExecServerClient {
     pub(crate) async fn start_process(
         &self,
         params: ExecParams,
-        network_policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+        options: crate::ExecStartOptions,
     ) -> Result<Session, ExecServerError> {
         self.ensure_network_proxy_capabilities(&params).await?;
         let policy_decision_timeout_ms = params
@@ -1153,7 +1234,7 @@ impl ExecServerClient {
             .as_ref()
             .and_then(|launch| launch.policy_decision_timeout_ms);
         let network_policy_controller = match (
-            network_policy_decider.as_ref(),
+            options.network_policy_decider.as_ref(),
             policy_decision_timeout_ms,
         ) {
             (None, None) => None,
@@ -1212,6 +1293,15 @@ impl ExecServerClient {
             let (result_received_tx, result_received_rx) = tokio::sync::oneshot::channel();
             let process_start_task = async move {
                 let _active_start = active_start;
+                // The connection may have recovered while the caller was cancelling.
+                // Once dispatched, preserve the response and normal abandoned-start cleanup.
+                if options
+                    .cancel_before_start
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    let _ = result_tx.send(Err(ExecServerError::StartCancelled));
+                    return;
+                }
                 match client
                     .call_rpc::<_, ExecResponse>(&rpc_client, EXEC_METHOD, &params)
                     .await
@@ -1371,6 +1461,7 @@ impl ExecServerClient {
             http_body_streams_write_lock: Mutex::new(()),
             http_body_stream_byte_budget: Arc::new(Semaphore::new(MAX_QUEUED_HTTP_BODY_BYTES)),
             http_body_stream_next_id: AtomicU64::new(1),
+            file_open_slots: Arc::new(Semaphore::new(MAX_OPEN_FILES)),
             rpc_inbound_request_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_SERVER_CALLS)),
             session_id,
             retired: CancellationToken::new(),
@@ -1386,7 +1477,12 @@ impl ExecServerClient {
         // fill the bounded event channel and block the initialize response.
         client.spawn_rpc_reader(&rpc_client, events_rx);
         let initialize_response = client
-            .initialize_rpc(&rpc_client, options, noise_context)
+            .initialize_rpc(
+                &rpc_client,
+                options,
+                noise_context,
+                /*registry_retry_attempt*/ None,
+            )
             .await?;
         if let Some(info) = initialize_response.environment_info {
             assert!(
@@ -1448,13 +1544,18 @@ impl ExecServerClient {
         self.map_rpc_call_result(rpc_client.call(method, params).await)
     }
 
-    async fn call_for_cleanup<P, T>(&self, method: &str, params: &P) -> Result<T, ExecServerError>
+    async fn call_for_cleanup<P, T>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: RpcCallTimeout,
+    ) -> Result<T, ExecServerError>
     where
         P: serde::Serialize,
         T: serde::de::DeserializeOwned,
     {
         let rpc_client = self.inner.rpc_client().await?;
-        self.map_rpc_call_result(rpc_client.call_for_cleanup(method, params).await)
+        self.map_rpc_call_result(rpc_client.call_for_cleanup(method, params, timeout).await)
     }
 
     fn map_rpc_call_result<T>(
@@ -1573,6 +1674,13 @@ impl SessionState {
             return Ok(false);
         }
 
+        // Closed is emitted after exit, but can arrive before the exit notification.
+        if matches!(
+            event,
+            ExecProcessEvent::Exited { .. } | ExecProcessEvent::Closed { .. }
+        ) {
+            self.events.report_exit();
+        }
         ordered_events.insert_pending(event)?;
         Ok(self.publish_ready(&mut ordered_events))
     }
@@ -1727,6 +1835,10 @@ impl Session {
         self.state.subscribe_events()
     }
 
+    pub(crate) fn exit_reported(&self) -> bool {
+        self.state.events.exit_reported()
+    }
+
     pub(crate) async fn read(
         &self,
         after_seq: Option<u64>,
@@ -1748,7 +1860,12 @@ impl Session {
                 })
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if response.exited {
+                        self.state.events.report_exit();
+                    }
+                    return Ok(response);
+                }
                 Err(error)
                     if is_transport_closed_error(&error) && !self.client.inner.is_failed() =>
                 {
@@ -1794,6 +1911,38 @@ impl Session {
         self.client.terminate(&self.process_id).await?;
         self.cancel_network_policy_decisions();
         Ok(())
+    }
+
+    pub(crate) async fn terminate_gracefully(&self) -> Result<(), ExecServerError> {
+        self.state
+            .network_policy
+            .cancellation
+            .record(NetworkRequestCancellationReason::ProcessCancelled);
+
+        let params = TerminateParams {
+            process_id: self.process_id.clone(),
+            graceful: true,
+        };
+        // Only time out the reply. A full outbound queue must not discard both stops.
+        let stop = || {
+            self.client.call_for_cleanup::<_, TerminateResponse>(
+                EXEC_TERMINATE_METHOD,
+                &params,
+                RpcCallTimeout::After(STOP_REPLY_TIMEOUT),
+            )
+        };
+        // The first request may still be queued. A hard kill could cut its grace period short.
+        if stop().await.is_err() {
+            stop().await?;
+        }
+        self.cancel_network_policy_decisions();
+        Ok(())
+    }
+
+    pub(crate) async fn abandon_start(&self) {
+        self.cancel_network_policy_decisions();
+        self.state.recoverable.store(false, Ordering::Release);
+        cleanup_process_start(&self.client, &self.process_id, &self.state).await;
     }
 
     pub(crate) fn cancel_network_policy_decisions(&self) {
@@ -2004,6 +2153,8 @@ async fn handle_server_notification(
 
 #[cfg(test)]
 mod tests {
+    use codex_exec_server_protocol::JSONRPCError;
+    use codex_exec_server_protocol::JSONRPCErrorError;
     use codex_exec_server_protocol::JSONRPCMessage;
     use codex_exec_server_protocol::JSONRPCNotification;
     use codex_exec_server_protocol::JSONRPCResponse;
@@ -2011,6 +2162,7 @@ mod tests {
     use codex_http_client::OutboundProxyPolicy;
     use codex_protocol::models::PermissionProfile;
     use codex_utils_path_uri::PathUri;
+    use futures::FutureExt;
     use futures::SinkExt;
     use futures::StreamExt;
     use http::HeaderMap;
@@ -2048,7 +2200,6 @@ mod tests {
     use super::ExecServerClientConnectOptions;
     use super::ExecServerError;
     use super::LazyRemoteExecServerClient;
-    use crate::Environment;
     use crate::EnvironmentObservedStatus;
     use crate::ExecutorFileSystem;
     use crate::FileSystemSandboxContext;
@@ -2213,7 +2364,7 @@ mod tests {
                     managed_network: None,
                     network_proxy: None,
                 },
-                /*network_policy_decider*/ None,
+                crate::ExecStartOptions::default(),
             )
             .instrument(parent_span)
             .await
@@ -2373,6 +2524,7 @@ mod tests {
                 codex_http_client::OutboundProxyPolicy::ReqwestDefault,
             ),
             /*started*/ &mut None,
+            /*provisioning_deadline*/ &mut None,
         )
         .await
         .expect("stdio transport should connect");
@@ -2402,6 +2554,39 @@ mod tests {
         .expect("stdio client should connect");
 
         assert_eq!(client.session_id().as_deref(), Some("stdio-test"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_stdio_initialization_terminates_spawned_process() {
+        let tempdir = tempfile::tempdir().expect("tempdir should be created");
+        let pid_file = tempdir.path().join("server.pid");
+        let script = format!(
+            "read _line; echo \"$$\" > {}; read _line",
+            shell_quote(pid_file.as_path()),
+        );
+        let client = LazyRemoteExecServerClient::new(
+            ExecServerTransportParams::StdioCommand {
+                command: StdioExecServerCommand {
+                    program: "sh".to_string(),
+                    args: vec!["-c".to_string(), script],
+                    env: HashMap::new(),
+                    cwd: None,
+                },
+                initialize_timeout: Duration::from_secs(60),
+            },
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        );
+        let initializing = tokio::spawn({
+            let client = client.clone();
+            async move { client.get().await }
+        });
+        let pid = read_pid_file(&pid_file).await;
+        assert!(process_exists(pid));
+        initializing.abort();
+        let _ = initializing.await;
+        wait_for_process_exit(pid).await;
+        assert!(!client.startup_finished());
     }
 
     #[cfg(unix)]
@@ -2775,6 +2960,7 @@ mod tests {
         let expected_info = initial_environment_info
             .clone()
             .unwrap_or_else(EnvironmentInfo::local);
+        let legacy_server = initial_environment_info.is_none();
         let server_info = expected_info.clone();
         let server = tokio::spawn(async move {
             let mut websocket = accept_websocket(&listener).await;
@@ -2782,10 +2968,28 @@ mod tests {
                 &mut websocket,
                 "session-1",
                 /*expected_resume_session_id*/ None,
-                initial_environment_info.clone(),
+                initial_environment_info,
             )
             .await;
-            if initial_environment_info.is_none() {
+            if legacy_server {
+                // A failed lazy lookup must leave the cache empty for the next caller.
+                let JSONRPCMessage::Request(first) = read_jsonrpc_websocket(&mut websocket).await
+                else {
+                    panic!("expected first environment info request");
+                };
+                assert_eq!(first.method, "environment/info");
+                write_jsonrpc_websocket(
+                    &mut websocket,
+                    JSONRPCMessage::Error(JSONRPCError {
+                        id: first.id,
+                        error: JSONRPCErrorError {
+                            code: -32603,
+                            message: "temporarily unavailable".to_string(),
+                            data: None,
+                        },
+                    }),
+                )
+                .await;
                 let JSONRPCMessage::Request(request) = read_jsonrpc_websocket(&mut websocket).await
                 else {
                     panic!("expected environment info request");
@@ -2812,6 +3016,12 @@ mod tests {
         })
         .await?;
 
+        if legacy_server {
+            assert!(matches!(
+                client.environment_info().await,
+                Err(ExecServerError::Server { code: -32603, .. })
+            ));
+        }
         let info = client.environment_info().await?;
         assert_eq!(info.as_ref(), &expected_info);
         server.await?;
@@ -2957,14 +3167,32 @@ mod tests {
     }
 
     /// An open that completes after cancellation must close that exact handle.
+    #[test_case::test_case(FsOpenMode::Read; "read")]
+    #[test_case::test_case(FsOpenMode::Replace; "replace")]
     #[tokio::test]
-    async fn cancelled_streaming_replacement_closes_pending_open() -> anyhow::Result<()> {
+    async fn cancelled_file_stream_closes_pending_open(mode: FsOpenMode) -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let websocket_url = format!("ws://{}", listener.local_addr()?);
-        let fs = Environment::create_for_tests(Some(websocket_url))?.get_filesystem();
+        let remote = LazyRemoteExecServerClient::new(
+            ExecServerTransportParams::websocket_url(
+                websocket_url,
+                DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
+            ),
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        );
+        let fs = RemoteFileSystem::new(remote.clone());
         let path = PathUri::parse("file:///tmp/cancelled.bin")?;
         let contents = futures::stream::poll_fn(|_| panic!("cancelled write polled its source"));
-        let mut write = fs.write_file_stream(&path, contents.boxed(), /*sandbox*/ None);
+        let mut operation = match mode {
+            FsOpenMode::Read => fs
+                .read_file_stream(&path, /*sandbox*/ None)
+                .map(|result| result.map(|_| ()))
+                .boxed(),
+            FsOpenMode::Replace => fs
+                .write_file_stream(&path, contents.boxed(), /*sandbox*/ None)
+                .map(|result| result.map(|_| ()))
+                .boxed(),
+        };
 
         let receive_open = async {
             let mut ws = accept_websocket(&listener).await;
@@ -2983,9 +3211,12 @@ mod tests {
         };
         let (mut ws, open) = tokio::select! {
             open = receive_open => open,
-            result = &mut write => panic!("write must wait for open: {result:?}"),
+            result = &mut operation => panic!("stream must wait for open: {result:?}"),
         };
-        drop(write);
+        let rpc = remote.get().await?.rpc_client().await?;
+        drop(operation);
+        // Cancellation must leave the open alive until its response can register cleanup.
+        assert_eq!(rpc.pending_request_count().await, 1);
 
         let params = open.params.expect("fs/open params");
         let handle = params["handleId"].as_str().expect("handleId");
@@ -3403,14 +3634,21 @@ mod tests {
             listener.local_addr().expect("listener should have address")
         );
         let (replacement_initialized_tx, replacement_initialized_rx) = oneshot::channel();
+        let (allow_replacement_tx, allow_replacement_rx) = watch::channel(false);
         let server = tokio::spawn(async move {
-            let (mut failed_startup, _) = listener.accept().await.expect("startup should arrive");
-            failed_startup
-                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+            let replacement = loop {
+                let (mut stream, _) = listener.accept().await.expect("startup should arrive");
+                if *allow_replacement_rx.borrow() {
+                    break stream;
+                }
+                stream
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .expect("failed handshake response should write");
+            };
+            let mut replacement = accept_async(replacement)
                 .await
-                .expect("failed handshake response should write");
-
-            let mut replacement = accept_websocket(&listener).await;
+                .expect("replacement websocket");
             complete_websocket_initialize(
                 &mut replacement,
                 "replacement-session",
@@ -3459,6 +3697,7 @@ mod tests {
             EnvironmentObservedStatus::Disconnected { .. }
         ));
 
+        allow_replacement_tx.send(true).expect("allow replacement");
         let (ready, first, second) =
             tokio::join!(client.wait_until_ready(), client.get(), client.get());
         ready.expect("later readiness check should retry startup");
@@ -3470,16 +3709,110 @@ mod tests {
             .await
             .expect("server should observe replacement initialization");
 
+        let outcomes = std::iter::from_fn(|| observed_rx.try_recv().ok()).collect::<Vec<_>>();
         assert_eq!(
-            std::iter::from_fn(|| observed_rx.try_recv().ok()).collect::<Vec<_>>(),
-            [
-                crate::ConnectionAttemptOutcome::Failure,
-                crate::ConnectionAttemptOutcome::Success
-            ],
+            outcomes.last(),
+            Some(&crate::ConnectionAttemptOutcome::Success)
+        );
+        assert!(outcomes.len() >= 2);
+        assert!(
+            outcomes[..outcomes.len() - 1]
+                .iter()
+                .all(|outcome| *outcome == crate::ConnectionAttemptOutcome::Failure)
         );
 
         drop(first);
         drop(second);
+        drop(client);
+        server.await.expect("server task should finish");
+    }
+
+    #[tokio::test]
+    async fn startup_retry_is_shared_after_initialize_transport_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let websocket_url = format!("ws://{}", listener.local_addr().expect("listener address"));
+        let (initialized_tx, initialized_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut failed = accept_websocket(&listener).await;
+            let initialize = read_jsonrpc_websocket(&mut failed).await;
+            assert!(
+                matches!(initialize, JSONRPCMessage::Request(request) if request.method == INITIALIZE_METHOD)
+            );
+            // The executor may have received initialize, but the caller never sees its response.
+            drop(failed);
+            let mut replacement = accept_websocket(&listener).await;
+            complete_websocket_initialize(
+                &mut replacement,
+                "replacement-session",
+                /*expected_resume_session_id*/ None,
+            )
+            .await;
+            initialized_tx.send(()).expect("replacement initialized");
+            timeout(Duration::from_secs(1), replacement.next())
+                .await
+                .expect("client should close");
+        });
+        let client = LazyRemoteExecServerClient::new(
+            ExecServerTransportParams::WebSocketUrl {
+                websocket_url,
+                connect_timeout: Duration::from_secs(1),
+                initialize_timeout: Duration::from_secs(1),
+                http_headers: HeaderMap::new(),
+            },
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        );
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        assert!(
+            client
+                .connection_observer
+                .set(Arc::new(move |_, outcome| {
+                    observed_tx
+                        .send(outcome)
+                        .expect("record connection outcome");
+                }))
+                .is_ok()
+        );
+
+        let background = client.start_connecting().expect("background startup task");
+        let initiator = tokio::spawn({
+            let client = client.clone();
+            async move { client.get().await }
+        });
+        assert_eq!(
+            observed_rx.recv().await,
+            Some(crate::ConnectionAttemptOutcome::Failure)
+        );
+        assert!(!client.startup_finished());
+        assert!(client.readiness_result().is_none());
+        assert!(matches!(
+            client.status().await,
+            EnvironmentObservedStatus::Pending
+        ));
+        initiator.abort();
+        let _ = initiator.await;
+        timeout(Duration::from_secs(2), initialized_rx)
+            .await
+            .expect("startup should progress without any waiter")
+            .expect("server observed initialization");
+
+        let (ready, first, second) =
+            tokio::join!(client.wait_until_ready(), client.get(), client.get());
+        ready.expect("startup should recover");
+        let first = first.expect("first waiter should connect");
+        let second = second.expect("second waiter should connect");
+        assert_eq!(first.session_id().as_deref(), Some("replacement-session"));
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
+        assert!(client.startup_finished());
+        assert_eq!(
+            observed_rx.recv().await,
+            Some(crate::ConnectionAttemptOutcome::Success)
+        );
+        assert!(observed_rx.try_recv().is_err());
+        drop(first);
+        drop(second);
+        drop(background);
         drop(client);
         server.await.expect("server task should finish");
     }
@@ -3553,6 +3886,10 @@ mod tests {
         })
         .await
         .expect("client should observe disconnect");
+        timeout(Duration::from_millis(50), client.wait_until_ready())
+            .await
+            .expect("historical startup readiness must not reconnect")
+            .expect("initial startup succeeded");
         let failed_reconnect = match client.get().await {
             Ok(_) => panic!("first lazy reconnect should fail"),
             Err(error) => error,
@@ -3686,5 +4023,6 @@ mod tests {
     }
 
     mod config_timeout_tests;
+    mod file_open_tests;
     mod network_policy_tests;
 }

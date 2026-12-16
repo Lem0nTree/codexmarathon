@@ -64,7 +64,7 @@ use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
-use codex_protocol_test_support::uuid_v7_item_id_generator_for_test;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use core_test_support::TestCodexResponsesRequestKind;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::load_default_config_for_test;
@@ -670,16 +670,17 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
     // Client-selected attachments live on the app-server host, even with a remote executor.
     let temp_dir = tempfile::tempdir()?;
     let audio_path = temp_dir.path().join("recording.wav");
-    std::fs::write(&audio_path, b"audio")?;
+    let local = super::audio_truncation::pcm_wav_data_url(/*sample_count*/ 4_000);
+    std::fs::write(&audio_path, codex_utils_audio::decode_audio(&local)?.1)?;
 
     let unsupported = temp_dir.path().join("clip.flac");
     std::fs::write(&unsupported, b"audio")?;
     let missing = temp_dir.path().join("missing.wav");
-    let inline = "data:audio/wav;base64,YXVkaW8=";
+    let inline = super::audio_truncation::pcm_wav_data_url(/*sample_count*/ 8_000);
     let input = vec![
         UserInput::Audio {
             audio: AudioReference::Inline {
-                audio_url: inline.into(),
+                audio_url: inline.clone(),
             },
         },
         UserInput::LocalAudio {
@@ -742,7 +743,7 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
             },
             {
                 "type": "input_audio",
-                "audio_url": "data:audio/wav;base64,YXVkaW8=",
+                "audio_url": local,
             },
             {
                 "type": "input_text",
@@ -1914,6 +1915,7 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
         name: "corp".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -1977,7 +1979,7 @@ async fn send_request_with_provider(provider: ModelProviderInfo) {
         ),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         config.model_verbosity,
@@ -2150,6 +2152,10 @@ async fn chatgpt_auth_sends_correct_request() {
     assert_eq!(request_originator, originator().value);
     assert_eq!(request_authorization, "Bearer Access Token");
     assert_eq!(request_chatgpt_account_id, "account_id");
+    assert_eq!(
+        request.header(codex_core::X_CODEX_INSTALLATION_ID_HEADER),
+        None
+    );
     assert_codex_client_metadata(
         &request_body,
         installation_id.as_str(),
@@ -3027,9 +3033,6 @@ async fn configured_reasoning_summary_is_sent() -> anyhow::Result<()> {
     let TestCodex { codex, .. } = test_codex()
         .with_config(|config| {
             config.model_reasoning_summary = Some(ReasoningSummary::Concise);
-            let _ = config
-                .features
-                .enable(Feature::ConcurrentReasoningSummaries);
         })
         .build(&server)
         .await?;
@@ -3624,6 +3627,7 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
         name: "azure".into(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -3679,7 +3683,7 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
         codex_model_provider::create_model_provider(provider.clone(), /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         config.model_verbosity,
@@ -4267,7 +4271,7 @@ async fn incomplete_response_is_terminal(
         config.model_provider.request_max_retries = Some(0);
     });
     let test = if let Some(server) = &websocket_server {
-        builder.build_with_websocket_server(server).await?
+        builder.build_with_prewarmed_websocket(server).await?
     } else {
         builder.build_with_auto_env(&server).await?
     };
@@ -4469,6 +4473,7 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
         name: "custom".to_string(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         experimental_bearer_token: None,
@@ -4560,6 +4565,7 @@ async fn env_var_overrides_loaded_auth() {
         name: ModelProviderInfo::create_openai_provider(/*base_url*/ None).name,
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         query_params: Some(std::collections::HashMap::from([(
@@ -4576,7 +4582,10 @@ async fn env_var_overrides_loaded_auth() {
             "Custom-Header".to_string(),
             "Value".into(),
         )])),
-        env_http_headers: None,
+        env_http_headers: Some(std::collections::HashMap::from([(
+            "X-Codex-Exclude-Stream-Fields".to_string(),
+            EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string(),
+        )])),
         request_max_retries: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
@@ -4621,6 +4630,10 @@ async fn env_var_overrides_loaded_auth() {
         .find(|request| request.url.path() == "/openai/responses")
         .expect("missing provider request");
     assert_eq!(request.headers.get(X_CODEX_ROUTING_HINT_HEADER), None);
+    assert_eq!(
+        request.headers["x-codex-exclude-stream-fields"],
+        std::env::var(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE).unwrap()
+    );
 }
 
 fn create_dummy_codex_auth() -> CodexAuth {

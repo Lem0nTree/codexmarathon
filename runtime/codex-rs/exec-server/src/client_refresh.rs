@@ -15,25 +15,32 @@
 //! cancelled by refresh must never install later. Cancellation and installation
 //! synchronize on the `current_client` lock; acquire `reconnect` first when both are needed.
 //! `refresh_lock` serializes only explicit refreshes; ordinary connection and recovery
-//! work can continue concurrently. Retired sessions cannot publish environment state.
+//! work can continue concurrently. Retiring an environment is terminal for all its
+//! handles and prevents later connection attempts from publishing state.
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use tokio::sync::OnceCell;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio::time::sleep;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::ConnectionResult;
 use super::ConnectionStatus;
+use super::ENVIRONMENT_CONNECTION_RETIRED;
 use super::ExecServerClient;
 use super::ExecServerError;
 use super::Inner;
 use super::LazyRemoteExecServerClient;
 use super::fail_all_in_flight_work;
+use super::is_retryable_registry_error;
+use super::is_transport_closed_error;
+use super::registry_recovery_retry_delay;
 use crate::ConnectionAttemptOutcome;
 use crate::EnvironmentConnectionState;
 use crate::NoiseChannelPublicKey;
@@ -42,6 +49,9 @@ use crate::client_api::ExecServerTransportParams;
 use crate::client_api::NoiseRendezvousConnectBundle;
 use crate::client_api::NoiseRendezvousConnectProvider;
 use crate::client_transport::ExecServerReconnectStrategy;
+
+const STARTUP_TRANSPORT_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+const EXECUTOR_REPLACED: &str = "exec-server executor was replaced";
 
 /// Shared startup/reconnect result plus cancellation for work superseded by refresh.
 /// The optional transport carries a refresh lookup's bundle into the normal connector.
@@ -93,6 +103,56 @@ impl NoiseRendezvousConnectProvider for PrefetchedConnectProvider {
 }
 
 impl LazyRemoteExecServerClient {
+    pub(crate) async fn retire_connection(&self) -> Result<(), ExecServerError> {
+        let mut completion = self
+            .retirement
+            .get_or_init(|| async {
+                let client = {
+                    let mut reconnect = self
+                        .reconnect
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut current = self
+                        .current_client
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.retired.cancel();
+                    self.startup.cancelled.cancel();
+                    if let Some(attempt) = reconnect.take() {
+                        attempt.cancelled.cancel();
+                    }
+                    let client = current.take();
+                    if let Some(client) = &client {
+                        client.inner.retired.cancel();
+                    }
+                    client
+                };
+
+                // A caller can time out while cleanup is still in progress.
+                let (finished, completion) = watch::channel(false);
+                let state = self.environment_connection_state_tx.clone();
+                tokio::spawn(async move {
+                    if let Some(client) = client {
+                        client.inner.retire(ENVIRONMENT_CONNECTION_RETIRED).await;
+                    }
+                    state.send_replace(EnvironmentConnectionState::Disconnected);
+                    finished.send_replace(true);
+                });
+                completion
+            })
+            .await
+            .clone();
+        completion
+            .wait_for(|finished| *finished)
+            .await
+            .map(drop)
+            .map_err(|_| {
+                ExecServerError::Disconnected(
+                    "exec-server environment connection retirement did not complete".to_owned(),
+                )
+            })
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "serialize explicit refreshes, not ordinary connection or recovery attempts"
@@ -100,6 +160,7 @@ impl LazyRemoteExecServerClient {
     pub(crate) async fn refresh_connection(&self) -> Result<(), ExecServerError> {
         let _refresh = self.refresh_lock.lock().await;
         let (previous, attempt) = loop {
+            self.ensure_not_retired()?;
             let observed = self.cached_client();
             let observed_registration = observed
                 .as_ref()
@@ -119,11 +180,16 @@ impl LazyRemoteExecServerClient {
                 ));
             };
             // This lookup is independent of the old session and its recovery deadline.
-            let bundle = timeout(
-                DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
-                provider.connect_bundle(identity.public_key()),
-            )
-            .await
+            let bundle = tokio::select! {
+                biased;
+                _ = self.retired.cancelled() => return Err(ExecServerError::Disconnected(
+                    ENVIRONMENT_CONNECTION_RETIRED.to_owned(),
+                )),
+                bundle = timeout(
+                    DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
+                    provider.connect_bundle(identity.public_key()),
+                ) => bundle,
+            }
             .map_err(|_| {
                 ExecServerError::EnvironmentRegistryRequest(
                     codex_http_client::RouteAwareRequestError::Timeout,
@@ -140,6 +206,7 @@ impl LazyRemoteExecServerClient {
                 .reconnect
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_not_retired()?;
             let current = self
                 .current_client
                 .lock()
@@ -197,11 +264,11 @@ impl LazyRemoteExecServerClient {
         let client = match attempt {
             Some(attempt) => {
                 if let Some(previous) = previous {
-                    previous.inner.retire().await;
+                    previous.inner.retire(EXECUTOR_REPLACED).await;
                 }
                 let result = attempt
                     .result
-                    .get_or_init(|| self.connect_once(&attempt))
+                    .get_or_init(|| self.connect_with_retry(&attempt))
                     .await
                     .clone();
                 let mut reconnect = self
@@ -224,10 +291,46 @@ impl LazyRemoteExecServerClient {
         client.environment_status().await.map(drop)
     }
 
-    #[tracing::instrument(name = "codex.exec_server.remote.connect", skip_all)]
-    pub(super) fn connect_once<'a>(
+    /// Run one shared setup operation. Registry failures have their own bounded retry policy;
+    /// only transient transport or initialization failures admit another physical attempt.
+    pub(super) fn connect_with_retry<'a>(
         &'a self,
         attempt: &'a ConnectionAttempt,
+    ) -> BoxFuture<'a, ConnectionResult> {
+        Box::pin(async move {
+            let mut provisioning_deadline = None;
+            let mut result = self.connect_once(attempt, &mut provisioning_deadline).await;
+            if !self.can_reconnect() || !retry_startup_transport(&result) {
+                return result;
+            }
+            let deadline = Instant::now() + STARTUP_TRANSPORT_RETRY_TIMEOUT;
+            let retry_key = uuid::Uuid::new_v4().to_string();
+            let mut retry = 0;
+            loop {
+                let delay = registry_recovery_retry_delay(&retry_key, retry);
+                retry = retry.saturating_add(1);
+                tokio::select! {
+                    biased;
+                    _ = attempt.cancelled.cancelled() => return Err(Arc::new(ExecServerError::Disconnected("connection attempt was superseded".to_string()))),
+                    _ = sleep(delay.min(deadline.saturating_duration_since(Instant::now()))) => {},
+                }
+                if Instant::now() >= deadline {
+                    return result;
+                }
+                // Bound retry admission, not the duration of a registry or transport phase.
+                result = self.connect_once(attempt, &mut provisioning_deadline).await;
+                if !retry_startup_transport(&result) {
+                    return result;
+                }
+            }
+        })
+    }
+
+    #[tracing::instrument(name = "codex.exec_server.remote.connect", skip_all)]
+    fn connect_once<'a>(
+        &'a self,
+        attempt: &'a ConnectionAttempt,
+        provisioning_deadline: &'a mut Option<Instant>,
     ) -> BoxFuture<'a, ConnectionResult> {
         // Keep the transport future out of every caller's async layout, including
         // the CLI entry point, which otherwise exceeds rustc's query-depth limit.
@@ -251,7 +354,7 @@ impl LazyRemoteExecServerClient {
             let result = tokio::select! {
                 biased;
                 _ = attempt.cancelled.cancelled() => return Err(Arc::new(ExecServerError::Disconnected("connection attempt was superseded".to_string()))),
-                result = ExecServerClient::connect_for_transport(transport.clone(), self.http_client_factory.clone(), &mut observation.started) => result,
+                result = ExecServerClient::connect_for_transport(transport.clone(), self.http_client_factory.clone(), &mut observation.started, provisioning_deadline) => result,
             };
             let client = result.map_err(|error| {
                 observation.outcome = ConnectionAttemptOutcome::Failure;
@@ -264,7 +367,7 @@ impl LazyRemoteExecServerClient {
                     .current_client
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !attempt.cancelled.is_cancelled() {
+                if !attempt.cancelled.is_cancelled() && !self.retired.is_cancelled() {
                     client.attach_environment_connection_state(
                         self.environment_connection_state_tx.clone(),
                     );
@@ -273,7 +376,7 @@ impl LazyRemoteExecServerClient {
                     return Ok(client);
                 }
             }
-            client.inner.retire().await;
+            client.inner.retire(EXECUTOR_REPLACED).await;
             Err(Arc::new(ExecServerError::Disconnected(
                 "connection attempt was superseded".to_string(),
             )))
@@ -281,9 +384,16 @@ impl LazyRemoteExecServerClient {
     }
 }
 
+fn retry_startup_transport(result: &ConnectionResult) -> bool {
+    result.as_ref().is_err_and(|error| {
+        !is_retryable_registry_error(error)
+            && (error.is_retryable_preparation_error() || is_transport_closed_error(error))
+    })
+}
+
 impl Inner {
-    async fn retire(self: &Arc<Self>) {
-        let message = "exec-server executor was replaced".to_string();
+    async fn retire(self: &Arc<Self>, reason: &'static str) {
+        let message = reason.to_owned();
         let rpc_client = {
             let mut connection = self
                 .connection

@@ -48,11 +48,14 @@ where
     assert!(max_attempts > 0, "guardian review must run at least once");
     let mut attempt_count = 1;
     let mut context_changed = false;
+    let mut reviewed_action_truncated = false;
     loop {
         let (outcome, mut analytics_result, evidence) = run_attempt(deadline).await;
         analytics_result.attempt_count = attempt_count;
         context_changed |= analytics_result.context_changed;
         analytics_result.context_changed = context_changed;
+        reviewed_action_truncated |= analytics_result.reviewed_action_truncated;
+        analytics_result.reviewed_action_truncated = reviewed_action_truncated;
         if attempt_count >= max_attempts || !should_retry_guardian_review(&outcome) {
             return (outcome, analytics_result, evidence);
         }
@@ -174,7 +177,8 @@ async fn wait_before_guardian_retry(
     }
 }
 
-fn should_retry_guardian_review(outcome: &GuardianReviewOutcome) -> bool {
+/// Whether a failed review is eligible for another attempt within the retry limits.
+pub fn should_retry_guardian_review(outcome: &GuardianReviewOutcome) -> bool {
     match outcome {
         GuardianReviewOutcome::Error(
             GuardianReviewError::Parse { .. } | GuardianReviewError::StaleAuthorization,
@@ -197,6 +201,10 @@ fn should_retry_guardian_review(outcome: &GuardianReviewOutcome) -> bool {
             CodexErrorInfo::ContextWindowExceeded
             | CodexErrorInfo::SessionBudgetExceeded
             | CodexErrorInfo::UsageLimitExceeded
+            | CodexErrorInfo::ApiKeySpendLimitExceeded
+            | CodexErrorInfo::ProjectSpendLimitExceeded
+            | CodexErrorInfo::OrganizationSpendLimitExceeded
+            | CodexErrorInfo::GatewaySpendLimitExceeded
             | CodexErrorInfo::InferenceHookDenied
             | CodexErrorInfo::CyberPolicy
             | CodexErrorInfo::BioPolicy

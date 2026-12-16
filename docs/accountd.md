@@ -252,17 +252,20 @@ stale socket by making it world-writable or by starting a second daemon. A
 manual stop should stop both units so the next start can recreate the
 owner-only endpoint.
 
-## Known issue to fix in the next release: connection-task memory retention
+## Historical connection-task memory retention
 
-Status: confirmed on 2026-11-24; unfixed in v0.171.0. The same missing
-task-reaping path is present in v0.160.5.
+Status: confirmed on 2026-11-24 in v0.171.0; the same missing task-reaping
+path is present in v0.160.5. The v0.178.0 candidate drains completed tasks
+in the accept loop and includes a deterministic regression; validation of the
+candidate is pending.
 
 In `runtime/codex-rs/codexmarathon-accountd/src/lib.rs`,
-`AccountDaemon::serve` spawns each accepted Unix-socket connection into a
-Tokio `JoinSet`, but calls `join_next()` only during shutdown. Completed
-connection tasks therefore remain tracked throughout the daemon's lifetime.
-Repeated short-lived client connections cause retained memory to accumulate.
-The observed growth is approximately linear per connection, not exponential.
+the affected `AccountDaemon::serve` implementation spawned each accepted
+Unix-socket connection into a Tokio `JoinSet`, but called `join_next()` only
+during shutdown. Completed connection tasks therefore remained tracked
+throughout the daemon's lifetime. Repeated short-lived client connections
+caused retained memory to accumulate. The observed growth was approximately
+linear per connection, not exponential.
 
 An isolated Linux ARM64 reproduction used the released v0.171.0 accountd
 binary, SHA-256
@@ -287,17 +290,12 @@ thresholds. The reset executor showed no growth during a separate one-minute
 sample. A reported failure on another, offline Orange Pi could not be
 inspected, so its exact process and root cause remain unconfirmed.
 
-Required follow-up before the next release:
-
-- Drain completed tasks inside the accept loop, for example with a guarded
-  `connections.join_next()` branch in `tokio::select!`. Guard the empty set
-  to avoid a busy loop, and preserve request handling and shutdown behavior.
-- Add a regression test that repeatedly opens and closes connections and
-  verifies that tracked tasks return to a bounded/empty state after clients
-  finish. Include concurrent clients and timeout/error paths.
-- Repeat the isolated workload after warm-up and confirm that memory no
-  longer grows in proportion to completed connections; verify the existing
-  health/accounts protocol and clean shutdown still work.
+The candidate uses a guarded `connections.join_next()` branch in the accept
+loop, preserving the bounded shutdown drain. Its regression exercises
+successful health requests, malformed requests, disconnected and concurrent
+clients, timeout and shutdown, and checks that completed tasks are removed
+without waiting for a later connection. Running those tests and repeating the
+isolated memory workload are pending candidate validation.
 
 Tokio documents task collection and completion handling in
 [`JoinSet`](https://docs.rs/tokio/latest/tokio/task/struct.JoinSet.html).

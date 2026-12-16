@@ -27,6 +27,10 @@ pub struct RequirementsLayerEntry {
 }
 
 impl RequirementsLayerEntry {
+    pub fn is_enterprise_managed(&self) -> bool {
+        matches!(self.source, RequirementSource::EnterpriseManaged { .. })
+    }
+
     pub fn from_toml(source: RequirementSource, contents: impl Into<String>) -> Self {
         Self {
             source,
@@ -67,7 +71,7 @@ impl RequirementsLayerEntry {
             base_dir,
             path_context: _,
         } = self;
-        let toml = parse_layer_toml(&toml, &source)?;
+        let toml = parse_layer_toml(toml, &source)?;
         Ok((source, toml, base_dir))
     }
 }
@@ -100,7 +104,20 @@ impl ComposableRequirementsLayer {
             let _guard = base_dir
                 .as_ref()
                 .map(|base_dir| AbsolutePathBufGuard::new(base_dir.as_path()));
-            let mut regular_toml = parse_layer_toml(&toml, &source)?;
+            let mut regular_toml = parse_layer_toml(toml, &source)?;
+
+            if regular_toml.get("gateway").is_some()
+                && !matches!(
+                    source,
+                    RequirementSource::SystemRequirementsToml { .. }
+                        | RequirementSource::MdmManagedPreferences { .. }
+                )
+            {
+                return Err(RequirementsCompositionError::Parse {
+                    layer_source: source,
+                    message: "gateway may only be configured in local managed requirements".into(),
+                });
+            }
 
             if matches!(source, RequirementSource::EnterpriseManaged { .. })
                 && regular_toml.get("config_server").is_some()
@@ -109,6 +126,20 @@ impl ComposableRequirementsLayer {
                     layer_source: source.clone(),
                     message: "config_server may only be configured in local managed requirements"
                         .into(),
+                });
+            }
+
+            if matches!(source, RequirementSource::EnterpriseManaged { .. })
+                && ["features", "feature_requirements"].into_iter().any(|key| {
+                    regular_toml
+                        .get(key)
+                        .and_then(|features| features.get("daemon_updates"))
+                        .is_some()
+                })
+            {
+                return Err(RequirementsCompositionError::Parse {
+                    layer_source: source.clone(),
+                    message: "features.daemon_updates may only be configured in local managed requirements".into(),
                 });
             }
 
@@ -220,6 +251,7 @@ impl ComposableRequirementsLayer {
             source,
             regular_toml,
             domain_fields: DomainMergedRequirementsFields {
+                gateway: requirements.gateway,
                 rules: requirements.rules,
                 hooks: requirements.hooks,
                 permissions: requirements.permissions,
@@ -232,6 +264,7 @@ impl ComposableRequirementsLayer {
 
 #[derive(Clone, Debug)]
 pub(super) struct DomainMergedRequirementsFields {
+    pub(super) gateway: Option<Box<crate::GatewayRequirementsToml>>,
     pub(super) rules: Option<RequirementsExecPolicyToml>,
     pub(super) hooks: Option<ManagedHooksRequirementsToml>,
     pub(super) permissions: Option<crate::config_requirements::PermissionsRequirementsToml>,
@@ -240,19 +273,19 @@ pub(super) struct DomainMergedRequirementsFields {
 }
 
 fn parse_layer_toml(
-    toml: &RequirementsLayerToml,
+    toml: RequirementsLayerToml,
     source: &RequirementSource,
 ) -> Result<TomlValue, RequirementsCompositionError> {
     match toml {
         RequirementsLayerToml::String(contents) => {
-            toml::from_str(contents).map_err(|err: toml::de::Error| {
+            toml::from_str(&contents).map_err(|err: toml::de::Error| {
                 RequirementsCompositionError::Parse {
                     layer_source: source.clone(),
                     message: err.to_string(),
                 }
             })
         }
-        RequirementsLayerToml::Value(value) => Ok(value.clone()),
+        RequirementsLayerToml::Value(value) => Ok(value),
     }
 }
 
@@ -331,6 +364,7 @@ fn toml_value_from_serializable<T: serde::Serialize>(
 }
 
 fn strip_special_fields(layer_toml: &mut TomlValue) {
+    remove_top_level_field(layer_toml, "gateway");
     remove_top_level_field(layer_toml, "rules");
     remove_top_level_field(layer_toml, "hooks");
     remove_top_level_field(layer_toml, "otel");

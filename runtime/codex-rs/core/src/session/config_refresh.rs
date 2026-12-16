@@ -1,4 +1,5 @@
-//! Publishes refreshable configuration while preserving unrelated session settings.
+//! Publishes independent Guardian policy, MCP configuration, and host rollouts.
+//! Preserves unrelated session settings.
 
 use crate::McpRefreshReason;
 use std::sync::Arc;
@@ -30,6 +31,98 @@ impl Session {
         }
         self.services.mcp_runtime.quiesce_ema().await;
         self.schedule_mcp_prewarm();
+    }
+
+    /// Publishes managed Guardian requirements without validating or restarting MCP.
+    /// User and session fallbacks remain pinned until their own reload.
+    pub(crate) async fn refresh_guardian_policy(
+        &self,
+        snapshot: &codex_config::GuardianPolicySnapshot,
+    ) -> ConfigRefreshOutcome {
+        let mut state = self.state.lock().await;
+        let current = &state.session_configuration.original_config_do_not_use;
+        if snapshot.revision <= current.guardian_policy_revision {
+            return ConfigRefreshOutcome::Stale;
+        }
+        let binding = snapshot
+            .binding
+            .as_ref()
+            .map(codex_config::CloudConfigBundleBinding::read);
+        if binding
+            .as_ref()
+            .is_some_and(|guard| guard.status != CloudConfigBundleBindingStatus::Current)
+        {
+            return ConfigRefreshOutcome::Rejected;
+        }
+        let mut config = current.as_ref().clone();
+        if config.apply_guardian_policy(snapshot).is_err() {
+            return ConfigRefreshOutcome::Rejected;
+        }
+        let configuration = &state.session_configuration;
+        let was_blocked = configuration
+            .step_settings
+            .validate(&configuration.step_settings_constraints(&configuration.environments))
+            .is_err();
+        let model = (!configuration.trusted_guardian_reviewer)
+            .then_some(configuration.step_settings.collaboration_mode.model());
+        let requested = config
+            .requested_approvals_reviewer
+            .unwrap_or(configuration.step_settings.approvals_reviewer);
+        let requirements = config.config_layer_stack.requirements();
+        let resolved = crate::config::resolve_guardian_reviewer(requested, model, requirements);
+        // Publish both restrictions even when they rule out the current model.
+        let reviewer = resolved
+            .as_ref()
+            .copied()
+            .unwrap_or_else(|_| requirements.approvals_reviewer.value());
+        config.requested_approvals_reviewer = Some(requested);
+        config.approvals_reviewer = reviewer;
+        let notify_contributors = configuration.step_settings.approvals_reviewer != reviewer
+            && !self.services.extensions.config_contributors().is_empty();
+        let previous_config =
+            notify_contributors.then(|| Self::build_effective_session_config(configuration));
+        let previous = Arc::downgrade(current);
+        let config = Arc::new(config);
+        let snapshots = &mut state.guardian_config_snapshots;
+        if snapshots
+            .last()
+            .is_none_or(|latest| !latest.ptr_eq(&previous))
+        {
+            snapshots.clear();
+            snapshots.push(previous);
+        }
+        snapshots.retain(|owner| owner.strong_count() != 0);
+        snapshots.push(Arc::downgrade(&config));
+        let settings = &mut state.session_configuration.step_settings;
+        if settings.approvals_reviewer != reviewer {
+            Arc::make_mut(settings).approvals_reviewer = reviewer;
+        }
+        state.session_configuration.original_config_do_not_use = config;
+        let configuration = &state.session_configuration;
+        let validation = resolved.and_then(|_| {
+            configuration
+                .step_settings
+                .validate(&configuration.step_settings_constraints(&configuration.environments))
+        });
+        // The reviewer change is published even if the new policy blocks the current model.
+        let new_config =
+            notify_contributors.then(|| Self::build_effective_session_config(configuration));
+        let outcome = match validation {
+            Ok(()) => {
+                if was_blocked && !state.shutting_down {
+                    self.input_queue.pending_work_wake.notify_one();
+                }
+                ConfigRefreshOutcome::Published
+            }
+            Err(error) => {
+                warn!(%error, "Guardian policy blocks the current model");
+                ConfigRefreshOutcome::Rejected
+            }
+        };
+        drop(binding);
+        drop(state);
+        self.emit_config_changed_contributors(previous_config.as_ref(), new_config.as_ref());
+        outcome
     }
 
     pub(crate) async fn refresh_runtime_config(
@@ -84,9 +177,9 @@ impl Session {
                             Constrained::allow_any(Default::default())
                         };
                     }
-                    config.config_layer_stack = config
+                    config
                         .config_layer_stack
-                        .with_mcp_requirements_from(&next_config.config_layer_stack);
+                        .refresh_mcp_requirements(&next_config.config_layer_stack);
                     if let Err(err) = config.features.refresh_mcp_features(&next_config.features) {
                         warn!(%err, "failed to apply managed MCP feature restrictions");
                         config.mcp_servers = Constrained::allow_any(Default::default());
@@ -127,19 +220,29 @@ impl Session {
             && !self.services.extensions.config_contributors().is_empty();
         let (previous_config, new_config) = {
             let mut state = self.state.lock().await;
-            // Loaded snapshots can publish only while their captured owner is current.
-            if !Arc::ptr_eq(
-                &state.session_configuration.original_config_do_not_use,
-                &expected_config,
-            ) {
-                return ConfigRefreshOutcome::Stale;
+            let current = &state.session_configuration.original_config_do_not_use;
+            if !Arc::ptr_eq(current, &expected_config) {
+                let snapshots = &state.guardian_config_snapshots;
+                if !matches!(scope, RuntimeConfigRefresh::Mcp)
+                    || snapshots
+                        .last()
+                        .is_none_or(|latest| !std::ptr::eq(latest.as_ptr(), Arc::as_ptr(current)))
+                    || !snapshots
+                        .iter()
+                        .any(|owner| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(&expected_config)))
+                {
+                    return ConfigRefreshOutcome::Stale;
+                }
+                // All MCP inputs still belong to the captured owner. Carry forward
+                // the Guardian policy that was published while we loaded them.
+                Arc::make_mut(&mut config).retain_guardian_policy_from(current);
             }
             // User-only refreshes retain the current managed inputs and their
-            // admission binding. Only MCP refreshes can publish a new policy.
+            // admission binding. Guardian policy has a separate publication path.
             let policy_guard = matches!(scope, RuntimeConfigRefresh::Mcp)
                 .then(|| next_config.config_layer_stack.cloud_config_binding())
                 .flatten()
-                .map(|binding| binding.read());
+                .map(codex_config::CloudConfigBundleBinding::read);
             let policy_status = policy_guard
                 .as_ref()
                 .map(|guard| guard.status)
@@ -177,7 +280,7 @@ impl Session {
                     .refresh(&next_config.features);
             }
             let previous_config = notify_contributors
-                .then(|| self.build_effective_session_config(&state.session_configuration));
+                .then(|| Self::build_effective_session_config(&state.session_configuration));
             if config.mcp_enterprise_managed_auth.is_none() {
                 config.config_layer_stack.mcp_ema_cancellation().cancel();
             }
@@ -193,6 +296,7 @@ impl Session {
                     .with_mcp_ema_cancellation(cancellation);
             }
             state.session_configuration.original_config_do_not_use = Arc::clone(&config);
+            state.guardian_config_snapshots.clear();
             drop(policy_guard);
             self.mark_mcp_runtime_dirty(match scope {
                 RuntimeConfigRefresh::User => McpRefreshReason::UserConfigReloaded,
@@ -200,7 +304,7 @@ impl Session {
                 RuntimeConfigRefresh::UserFiles => McpRefreshReason::UserConfigFilesReloaded,
             });
             let new_config = notify_contributors
-                .then(|| self.build_effective_session_config(&state.session_configuration));
+                .then(|| Self::build_effective_session_config(&state.session_configuration));
             (previous_config, new_config)
         };
         if config

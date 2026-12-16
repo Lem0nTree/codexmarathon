@@ -22,6 +22,8 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use uuid::Uuid;
 
+const MAX_CHANNEL_BYTES: usize = 512;
+
 // Local and remote implementations must remain usable through the same handle.
 const _: Option<&dyn AgentMessageBoard> = None;
 
@@ -68,6 +70,15 @@ pub trait AgentMessageBoard: Send + Sync {
         request: UpsertChannelRequest,
     ) -> BoxFuture<'_, Result<()>>;
 
+    /// Read the description of one exact channel. Missing channels and descriptions return None.
+    fn channel_description<'a>(
+        &'a self,
+        _caller: ThreadId,
+        _name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        unsupported("reading a channel description")
+    }
+
     fn list_channels(
         &self,
         caller: ThreadId,
@@ -88,16 +99,6 @@ pub trait AgentMessageBoard: Send + Sync {
         caller: ThreadId,
         request: AppendRequest,
     ) -> BoxFuture<'_, Result<PostMetadata>>;
-
-    /// Like a silent append, also returns the subscribers at the moment of insertion.
-    /// An idempotent retry returns the existing post and no new deliveries.
-    fn append_with_subscribers(
-        &self,
-        _caller: ThreadId,
-        _request: AppendRequest,
-    ) -> BoxFuture<'_, Result<(PostMetadata, Vec<ThreadId>)>> {
-        unsupported("appending with subscribers")
-    }
 
     fn list_threads(
         &self,
@@ -142,15 +143,6 @@ pub trait AgentMessageBoard: Send + Sync {
         caller: ThreadId,
         request: SubscriptionRequest,
     ) -> BoxFuture<'_, Result<SubscriptionState>>;
-
-    /// List a caller's current channel subscriptions on a live board.
-    fn subscribed_channels(
-        &self,
-        _caller: ThreadId,
-        _page: PageRequest,
-    ) -> BoxFuture<'_, Result<Page<String>>> {
-        unsupported("listing channel subscriptions")
-    }
 }
 
 fn unsupported<T>(operation: &'static str) -> BoxFuture<'static, Result<T>> {
@@ -184,10 +176,24 @@ pub enum SubscriptionChange {
     Unsubscribe,
 }
 
+/// Checks whether a name is valid for channel creation, independent of board contents.
+pub fn validate_channel(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > MAX_CHANNEL_BYTES
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+    {
+        return Err(CodexErr::InvalidRequest(format!(
+            "channel names must contain 1–{MAX_CHANNEL_BYTES} bytes without edge whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateChannelRequest {
     pub channel_name: String,
-    /// Optional channel purpose, at most 512 UTF-8 bytes.
+    /// Optional channel purpose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<ChannelDescription>,
     pub subscription: SubscriptionChange,
@@ -201,7 +207,7 @@ pub struct UpsertChannelRequest {
     pub description: ChannelDescription,
 }
 
-/// A channel purpose containing at most 512 UTF-8 bytes.
+/// A channel purpose containing at most [`ChannelDescription::MAX_BYTES`] UTF-8 bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ChannelDescription(String);
@@ -210,16 +216,19 @@ impl TryFrom<String> for ChannelDescription {
     type Error = CodexErr;
 
     fn try_from(text: String) -> Result<Self> {
-        if text.len() > 512 {
-            return Err(CodexErr::InvalidRequest(
-                "channel descriptions must contain at most 512 UTF-8 bytes".into(),
-            ));
+        if text.len() > Self::MAX_BYTES {
+            return Err(CodexErr::InvalidRequest(format!(
+                "channel descriptions must contain at most {} UTF-8 bytes",
+                Self::MAX_BYTES
+            )));
         }
         Ok(Self(text))
     }
 }
 
 impl ChannelDescription {
+    pub const MAX_BYTES: usize = 1600;
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -260,7 +269,6 @@ pub struct PostRequest {
 pub(crate) enum PostBehavior {
     Discussion,
     SilentAppend,
-    SilentAppendWithSubscribers,
 }
 
 /// Request to append evidence without subscribing its author or notifying anyone.

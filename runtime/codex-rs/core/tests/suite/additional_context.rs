@@ -61,6 +61,10 @@ async fn additional_context_is_model_visible_but_not_a_user_message_item() -> Re
     )
     .await;
     let test = test_codex()
+        .with_pre_build_hook(|home| {
+            std::fs::write(home.join("AGENTS.md"), "Use concise answers.")
+                .expect("write global instructions");
+        })
         .with_config(|config| {
             config.update_plan_enabled = true;
             config.include_environment_context = false;
@@ -75,6 +79,13 @@ async fn additional_context_is_model_visible_but_not_a_user_message_item() -> Re
                 text_elements: Vec::new(),
             }])
             .with_additional_context(BTreeMap::from([
+                (
+                    "workspace_info".to_string(),
+                    AdditionalContextEntry::new(
+                        "project one".to_string(),
+                        AdditionalContextKind::Application,
+                    ),
+                ),
                 (
                     "browser_info".to_string(),
                     AdditionalContextEntry::new(
@@ -136,10 +147,19 @@ async fn additional_context_is_model_visible_but_not_a_user_message_item() -> Re
         developer_context_texts,
         vec!["<automation_info>run one</automation_info>"]
     );
-    assert_eq!(
-        request.message_input_texts("user"),
-        vec!["inspect the active tab"]
-    );
+    let user_texts = request.message_input_texts("user");
+    assert!(user_texts[0].contains("Use concise answers."));
+    assert_eq!(user_texts[1..], ["inspect the active tab"]);
+
+    // Check the durable transcript independently of any model-request projection.
+    let rollout = std::fs::read_to_string(test.codex.rollout_path().expect("rollout path"))?;
+    let context = rollout
+        .find("<workspace_info>project one</workspace_info>")
+        .expect("recorded developer context");
+    let instructions = rollout
+        .find("Use concise answers.")
+        .expect("recorded AGENTS.md");
+    assert!(context < instructions);
 
     Ok(())
 }
@@ -888,7 +908,7 @@ async fn additional_context_values_are_truncated_before_model_input(
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    const MAX_EXPECTED_EXTERNAL_CONTEXT_TEXT_BYTES: usize = 5 * 1024;
+    const MAX_EXPECTED_EXTERNAL_CONTEXT_TEXT_BYTES: usize = 40 * 1024;
 
     let server = start_mock_server().await;
     let request = mount_sse_once(
@@ -906,8 +926,8 @@ async fn additional_context_values_are_truncated_before_model_input(
         })
         .build_with_auto_env(&server)
         .await?;
-    let long_browser_value = format!("browser-head-{}browser-tail", "b".repeat(40_000));
-    let long_automation_value = format!("automation-head-{}automation-tail", "a".repeat(40_000));
+    let long_browser_value = format!("browser-head-{}browser-tail", "b".repeat(80_000));
+    let long_automation_value = format!("automation-head-{}automation-tail", "a".repeat(80_000));
     let untruncated_browser_fragment =
         format!("<external_browser_info>{long_browser_value}</external_browser_info>");
     let untruncated_automation_fragment =
@@ -953,7 +973,7 @@ async fn additional_context_values_are_truncated_before_model_input(
     };
     assert!(automation_text.starts_with(&format!(
         "<automation_info>automation-head-{}",
-        "a".repeat(1024)
+        "a".repeat(19_000)
     )));
     assert!(automation_text.contains("tokens truncated"));
     assert!(automation_text.ends_with("automation-tail</automation_info>"));
@@ -974,12 +994,14 @@ async fn additional_context_values_are_truncated_before_model_input(
         assert_eq!(outputs[0]["name"], "browser_info");
         assert_eq!(outputs[0]["namespace"], "agent");
         let body = outputs[0]["output"].as_str().expect("text output");
-        assert!(body.starts_with(&format!("browser-head-{}", "b".repeat(1024))));
+        assert!(body.starts_with(&format!("browser-head-{}", "b".repeat(19_000))));
         assert!(body.ends_with("browser-tail"));
         assert!(body.contains("tokens truncated"));
         assert!(body.len() <= MAX_EXPECTED_EXTERNAL_CONTEXT_TEXT_BYTES);
+        let mut hidden_edit = long_automation_value.clone();
+        hidden_edit.replace_range(40_000..40_001, "c");
         let mut changed_middle = long_browser_value.clone();
-        changed_middle.replace_range(20_000..20_001, "c");
+        changed_middle.replace_range(40_000..40_001, "c");
         let changed_prefix = changed_middle.replacen("browser-head", "browser-view", 1);
         for (value, expected_count) in [(changed_middle, 1), (changed_prefix, 2)] {
             let next = mount_sse_once(&server, sse(vec![ev_completed("updated-context")])).await;
@@ -994,7 +1016,7 @@ async fn additional_context_values_are_truncated_before_model_input(
                             "automation_info".to_owned(),
                             AdditionalContextEntry {
                                 name: None,
-                                value: long_automation_value.clone(),
+                                value: hidden_edit.clone(),
                                 kind: AdditionalContextKind::Application,
                             },
                         ),
@@ -1014,6 +1036,13 @@ async fn additional_context_values_are_truncated_before_model_input(
             })
             .await;
             let next = next.single_request();
+            assert_eq!(
+                next.message_input_texts("developer")
+                    .into_iter()
+                    .filter(|text| text.starts_with("<automation_info>"))
+                    .collect::<Vec<_>>(),
+                developer_texts
+            );
             let outputs = next.inputs_of_type("function_call_output");
             assert_eq!(outputs.len(), expected_count);
             assert_eq!(outputs[0]["output"], body);
@@ -1036,7 +1065,7 @@ async fn additional_context_values_are_truncated_before_model_input(
     assert_eq!(user_text, "summarize context");
     assert!(external_text.starts_with(&format!(
         "<external_browser_info>browser-head-{}",
-        "b".repeat(1024)
+        "b".repeat(19_000)
     )));
     assert!(external_text.contains("tokens truncated"));
     assert!(external_text.ends_with("browser-tail</external_browser_info>"));
@@ -1088,32 +1117,32 @@ async fn additional_context_metrics_record_submitted_sizes_and_truncation(
             "application_limit",
             application,
             None,
-            "a".repeat(4_000),
+            "a".repeat(40_000),
             false,
         ),
         (
             "application_over",
             application,
             None,
-            "a".repeat(4_001),
+            "a".repeat(40_001),
             true,
         ),
         (
             "opaque_named_limit",
             untrusted,
             Some("browser_limit"),
-            "b".repeat(4_000),
+            "b".repeat(40_000),
             false,
         ),
         (
             "opaque_named_over",
             untrusted,
             Some("browser_over"),
-            "b".repeat(4_001),
+            "b".repeat(40_001),
             true,
         ),
         // Size is measured in UTF-8 bytes; the unnamed entry must not acquire a key-derived label.
-        ("opaque_unnamed", untrusted, None, "é".repeat(2_001), true),
+        ("opaque_unnamed", untrusted, None, "é".repeat(20_001), true),
         ("opaque_empty", untrusted, None, String::new(), false),
     ];
     let values = cases
@@ -1233,7 +1262,7 @@ async fn additional_context_metrics_record_submitted_sizes_and_truncation(
         expected_counts.insert(tags.clone(), 2);
         // The marker is outside the retained-text budget, so a truncated value can grow.
         let after_bytes = if truncated {
-            4_000 + "…1 tokens truncated…".len()
+            40_000 + "…1 tokens truncated…".len()
         } else {
             value.len()
         };

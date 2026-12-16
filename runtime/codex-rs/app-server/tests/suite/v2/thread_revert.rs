@@ -25,14 +25,15 @@ use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadRevertParams;
 use codex_app_server_protocol::ThreadRevertResponse;
 use codex_app_server_protocol::ThreadRevertedNotification;
+use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
 use codex_protocol::config_types::CollaborationMode;
@@ -45,6 +46,7 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_rollout::RolloutItem;
 use codex_rollout::read_session_meta_line;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 use core_test_support::load_default_config_for_test;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
@@ -305,11 +307,10 @@ async fn thread_revert_preserves_fork_cutoff_after_cold_resume() -> Result<()> {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .find_map(|line| match line.item {
-                RolloutItem::EventMsg(EventMsg::TurnStarted(turn))
-                    if turn.turn_id == parent_turns[1] =>
-                {
-                    line.ordinal
-                }
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnStarted(turn),
+                    ..
+                } if turn.turn_id == parent_turns[1] => line.ordinal,
                 _ => None,
             })
             .expect("inherited turn start ordinal");
@@ -384,7 +385,10 @@ async fn thread_revert_preserves_fork_cutoff_after_cold_resume() -> Result<()> {
             .await?;
         assert_eq!(
             (cwd.as_path(), runtime_workspace_roots),
-            (saved_cwd.as_path(), saved_roots.clone())
+            (
+                saved_cwd.as_path(),
+                LegacyAppPathString::from_abs_paths(&saved_roots)
+            )
         );
         mcp.start_turn_and_wait_for_completion(TurnStartParams {
             thread_id: child.id.clone(),
@@ -501,6 +505,7 @@ async fn thread_revert_replaces_paginated_history_before_turn() -> Result<()> {
             request_id,
             params: ThreadItemsListParams {
                 thread_id: thread.id.clone(),
+                defer_images: false,
                 turn_id: None,
                 cursor: items_backwards_cursor.map(ThreadItemsListCursor::Opaque),
                 limit: None,
@@ -670,6 +675,13 @@ async fn thread_revert_interrupts_active_turn_and_keeps_thread_loaded() -> Resul
     )
     .await??;
 
+    // Consume the switch to Plan so the next settings update must come from revert.
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("thread/settings/updated"),
+    )
+    .await??;
+
     let ThreadRevertResponse {
         thread: reverted_thread,
         turns_backwards_cursor,
@@ -683,6 +695,13 @@ async fn thread_revert_interrupts_active_turn_and_keeps_thread_loaded() -> Resul
             },
         })
         .await?;
+    let restored: ThreadSettingsUpdatedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("thread/settings/updated"),
+    )
+    .await??;
+    assert_eq!(restored.thread_id, thread.id);
+
     let completed: TurnCompletedNotification = timeout(
         DEFAULT_READ_TIMEOUT,
         mcp.read_notification("turn/completed"),
@@ -713,6 +732,11 @@ async fn thread_revert_interrupts_active_turn_and_keeps_thread_loaded() -> Resul
         })
         .await?;
     assert_eq!(resumed.approval_policy, AskForApproval::Never);
+    assert_eq!(restored.thread_settings.effort, resumed.reasoning_effort);
+    assert_eq!(
+        Some(restored.thread_settings.collaboration_mode),
+        resumed.collaboration_mode
+    );
 
     mcp.start_turn_and_wait_for_completion(TurnStartParams {
         thread_id: thread.id,
@@ -732,11 +756,12 @@ async fn turn_ids_from_cursor(
     cursor: Option<String>,
     sort_direction: Option<SortDirection>,
 ) -> Result<Vec<String>> {
-    let ThreadTurnsListResponse { data, .. } = mcp
+    let TurnsPage { data, .. } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
                 thread_id: thread_id.to_string(),
+                defer_images: false,
                 cursor,
                 limit: None,
                 sort_direction,

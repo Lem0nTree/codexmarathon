@@ -23,6 +23,7 @@ use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::compact_pending_input::MAX_RETAINED_AGENT_MESSAGE_TOKENS;
 use crate::compact_pending_input::is_retained_pending_mail;
 use crate::compact_remote_history::newest_history_item_groups;
+use crate::context::world_state::ActiveInputContext;
 use crate::context::world_state::WorldState;
 use crate::context_manager::estimate_item_token_count;
 use crate::context_manager::estimate_item_token_count_with_audio;
@@ -35,6 +36,7 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
+use crate::responses_retry::terminal_error_event;
 use crate::session::RequestEffortUsage;
 use crate::session::SamplingInterrupt;
 use crate::session::session::Session;
@@ -88,6 +90,7 @@ use installation::run_compaction;
 
 #[path = "compact_remote_v2_media.rs"]
 mod media;
+pub(crate) use media::media_range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RetainedImageBudget {
@@ -96,18 +99,18 @@ enum RetainedImageBudget {
 }
 
 pub(crate) const RETAINED_MESSAGE_TOKEN_BUDGET: usize = 64_000;
-// Compact attempts can run much longer than normal turns, so keep the per-transport
-// retry budget smaller than the general Responses stream retry budget.
-const MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES: u64 = 2;
 
 #[derive(Clone, Copy)]
 enum CompactionRequestKind<'a> {
     Foreground(&'a CancellationToken),
-    Background(&'a CancellationToken),
+    Background {
+        cancellation: &'a CancellationToken,
+        model: &'a str,
+    },
 }
 
 enum CompactionRequestTransport<'a> {
-    Foreground(&'a mut ModelClientSession),
+    Foreground(&'a mut ModelClientSession, CompactionPhase),
     Background(Option<String>, Option<AuthOwner>),
 }
 
@@ -286,9 +289,10 @@ async fn run_remote_compact_task_inner(
             sess.track_turn_codex_error(turn_context, &err);
             // Pre-turn failures are reported by run_turn after preserving the incoming prompt.
             if !matches!(phase, CompactionPhase::PreTurn) {
-                let event = EventMsg::Error(
-                    err.to_error_event(Some("Error running remote compact task".to_string())),
-                );
+                let event = EventMsg::Error(terminal_error_event(
+                    &err,
+                    Some("Error running remote compact task".to_string()),
+                ));
                 sess.send_event(turn_context, event).await;
             }
             Err(err)
@@ -312,7 +316,7 @@ async fn run_remote_compaction_request_v2(
     submitted_audio: Option<&crate::context_manager::rejected_audio::SubmittedFileAudio>,
 ) -> CodexResult<RemoteCompactionV2Output> {
     let turn_context = &step_context.turn;
-    let client_session = match transport {
+    let (client_session, phase) = match transport {
         CompactionRequestTransport::Background(turn_state, auth_owner) => {
             let settings = &step_context.settings;
             let cancellation = crate::session::async_compaction::shutdown_cancellation(sess).await;
@@ -347,18 +351,16 @@ async fn run_remote_compaction_request_v2(
                 sess,
                 turn_context,
                 stream,
-                CompactionRequestKind::Background(&cancellation),
+                CompactionRequestKind::Background {
+                    cancellation: &cancellation,
+                    model: &settings.model_info.slug,
+                },
             )
             .await;
         }
-        CompactionRequestTransport::Foreground(client_session) => client_session,
+        CompactionRequestTransport::Foreground(client_session, phase) => (client_session, *phase),
     };
     let settings = &turn_context.initial_settings;
-    let max_retries = turn_context
-        .provider
-        .info()
-        .stream_max_retries()
-        .min(MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES);
     let mut retry_state = ResponsesStreamRetryState::default();
     let cancellation = &step_context.turn_cancellation;
     let interrupt_request = cancellation.child_token();
@@ -422,14 +424,14 @@ async fn run_remote_compaction_request_v2(
             Err(err) => {
                 handle_response_stream_error(
                     &mut retry_state,
-                    max_retries,
                     err,
                     client_session,
                     sess,
                     step_context,
-                    ResponsesStreamRequest::RemoteCompactionV2,
+                    ResponsesStreamRequest::RemoteCompactionV2(phase),
                 )
-                .await?;
+                .or_cancel(cancellation)
+                .await??;
             }
         }
     }
@@ -451,7 +453,7 @@ async fn collect_compaction_output(
             CompactionRequestKind::Foreground(cancellation) => {
                 stream.next_for_turn(cancellation).await
             }
-            CompactionRequestKind::Background(cancellation) => tokio::select! {
+            CompactionRequestKind::Background { cancellation, .. } => tokio::select! {
                 biased;
                 // Charge completed usage even when cancellation arrives at the same time.
                 event = stream.next() => event,
@@ -466,7 +468,19 @@ async fn collect_compaction_output(
             Err(err) => {
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = err.details() {
                     match request_kind {
-                        CompactionRequestKind::Background(_) => {
+                        CompactionRequestKind::Background { model, .. } => {
+                            if let (Some(id), Some(tokens)) =
+                                (&incomplete.response_id, &incomplete.token_usage)
+                            {
+                                sess.forward_guardian_usage(
+                                    turn_context,
+                                    model,
+                                    id,
+                                    tokens,
+                                    /*incomplete_error*/ true,
+                                )
+                                .await;
+                            }
                             // Match completed background requests without replacing the terminal error.
                             let usage = SamplingUsage {
                                 provider: incomplete.token_usage.clone(),
@@ -479,7 +493,7 @@ async fn collect_compaction_output(
                         CompactionRequestKind::Foreground(_) => {
                             sess.record_incomplete_response_usage(
                                 turn_context,
-                                &turn_context.initial_settings,
+                                /*sampling_settings*/ None,
                                 incomplete,
                                 hook_output,
                             )
@@ -511,14 +525,30 @@ async fn collect_compaction_output(
                     provider: token_usage,
                     charge: hook_output,
                 };
-                if matches!(request_kind, CompactionRequestKind::Foreground(_)) {
-                    sess.record_observed_response_completed(
-                        turn_context,
-                        &response_id,
-                        usage.provider.as_ref(),
-                        usage_metadata.as_ref(),
-                    )
-                    .await;
+                match request_kind {
+                    CompactionRequestKind::Foreground(_) => {
+                        sess.record_observed_response_completed(
+                            turn_context,
+                            /*sampling_settings*/ None,
+                            &response_id,
+                            usage.provider.as_ref(),
+                            usage_metadata.as_ref(),
+                        )
+                        .await;
+                    }
+                    CompactionRequestKind::Background { model, .. } => {
+                        // Count the request even if its summary is never installed.
+                        if let Some(tokens) = &usage.provider {
+                            sess.forward_guardian_usage(
+                                turn_context,
+                                model,
+                                &response_id,
+                                tokens,
+                                /*incomplete_error*/ false,
+                            )
+                            .await;
+                        }
+                    }
                 }
                 // Both callers consumed this response. Whether it contains an
                 // installable summary is a separate decision below.
@@ -555,9 +585,10 @@ async fn collect_compaction_output(
 }
 
 fn build_v2_compacted_history(
-    prompt_input: Vec<ResponseItem>,
-    prompt_input_metadata: Vec<Option<CodexHarnessMetadata>>,
+    active: &ActiveInputContext<'_>,
+    (prompt_input, prompt_input_metadata): (Vec<ResponseItem>, Vec<Option<CodexHarnessMetadata>>),
     compaction_output: ResponseItem,
+    quote_guardian_replies: bool,
     features: &Features,
     image_budget: RetainedImageBudget,
     audio_durations: &FileAudioDurations,
@@ -573,18 +604,19 @@ fn build_v2_compacted_history(
             &prompt_input,
         );
     let pending_sequence = crate::compact_pending_input::pending_mail_sequence(&prompt_input);
-    let retained = select_retained_items(
+    let mut selected = select_retained_items(
         &prompt_input,
         |item| {
-            is_retained_for_remote_compaction_v2(item, features)
+            is_retained_for_remote_compaction_v2(item, features, quote_guardian_replies)
                 || pending_sequence.is_some_and(|first| is_retained_pending_mail(item, first))
         },
+        ResponseItemEnvelope::is_always_retained,
         RETAINED_MESSAGE_TOKEN_BUDGET,
         image_budget,
         audio_durations,
-    )
-    .into_values()
-    .collect::<Vec<_>>();
+    );
+    active.retain(&prompt_input, &mut selected);
+    let retained = selected.into_values().collect::<Vec<_>>();
     let retained_image_count = retained
         .iter()
         .map(|envelope| retained_input_image_count(&envelope.item))
@@ -601,14 +633,20 @@ fn build_v2_compacted_history(
     (retained, retained_image_count)
 }
 
+/// Select pins for the destination, plus configured client items on a window reset.
 pub(crate) fn retained_client_items(
     items: &[ResponseItemEnvelope],
     audio_durations: &FileAudioDurations,
-    should_retain: impl Fn(&ResponseItemEnvelope) -> bool,
+    is_pinned: fn(&ResponseItemEnvelope) -> bool,
+    window_features: Option<&Features>,
 ) -> BTreeMap<usize, ResponseItemEnvelope> {
     select_retained_items(
         items,
-        should_retain,
+        |item| {
+            is_pinned(item)
+                || window_features.is_some_and(|features| should_retain_client_item(item, features))
+        },
+        is_pinned,
         RETAINED_MESSAGE_TOKEN_BUDGET,
         RetainedImageBudget::Disabled,
         audio_durations,
@@ -634,6 +672,7 @@ pub(crate) fn should_retain_client_item(item: &ResponseItemEnvelope, features: &
 fn is_retained_for_remote_compaction_v2(
     envelope: &ResponseItemEnvelope,
     features: &Features,
+    quote_guardian_replies: bool,
 ) -> bool {
     if should_retain_client_item(envelope, features) {
         return true;
@@ -660,8 +699,11 @@ fn is_retained_for_remote_compaction_v2(
             Some(AgentMessageInputContent::InputText { text })
                 if text.starts_with("Message Type: FINAL_ANSWER\n")
         );
-        return !is_descendant_progress
-            && !is_completion
+        // Guardian's copy is transcript evidence. Retain it whole within both
+        // the per-message cap and the shared window budget.
+        let quoted_reply = quote_guardian_replies
+            && codex_guardian_context::is_encrypted_subagent_reply(author, recipient, content);
+        return (quoted_reply || (!is_descendant_progress && !is_completion))
             && estimate_item_token_count(item) <= MAX_RETAINED_AGENT_MESSAGE_TOKENS;
     }
 
@@ -698,11 +740,13 @@ fn retained_input_image_count(item: &ResponseItem) -> usize {
 }
 
 pub(crate) fn truncate_retained_messages_for_remote_compaction(
+    active: &ActiveInputContext<'_>,
     items: Vec<ResponseItemEnvelope>,
     max_tokens: usize,
     audio_durations: &FileAudioDurations,
 ) -> Vec<ResponseItemEnvelope> {
     truncate_retained_messages(
+        active,
         items,
         max_tokens,
         RetainedImageBudget::Disabled,
@@ -711,36 +755,53 @@ pub(crate) fn truncate_retained_messages_for_remote_compaction(
 }
 
 fn truncate_retained_messages(
+    active: &ActiveInputContext<'_>,
     items: Vec<ResponseItemEnvelope>,
     max_tokens: usize,
     image_budget: RetainedImageBudget,
     audio_durations: &FileAudioDurations,
 ) -> Vec<ResponseItemEnvelope> {
-    select_retained_items(&items, |_| true, max_tokens, image_budget, audio_durations)
-        .into_values()
-        .collect()
+    let mut selected = select_retained_items(
+        &items,
+        |item| !active.contains(item),
+        ResponseItemEnvelope::is_always_retained,
+        max_tokens,
+        image_budget,
+        audio_durations,
+    );
+    active.retain(&items, &mut selected);
+    selected.into_values().collect()
 }
 
-/// Select newest first, then return the items at their original positions.
+/// Keep explicit pins whole, spend the carryover budget newest first, and restore source order.
 fn select_retained_items(
     items: &[ResponseItemEnvelope],
     should_retain: impl Fn(&ResponseItemEnvelope) -> bool,
+    is_pinned: fn(&ResponseItemEnvelope) -> bool,
     max_tokens: usize,
     image_budget: RetainedImageBudget,
     audio_durations: &FileAudioDurations,
 ) -> BTreeMap<usize, ResponseItemEnvelope> {
     let mut remaining = max_tokens;
     let mut selected = BTreeMap::new();
-    for group in newest_history_item_groups(items) {
+    for group in newest_history_item_groups(items, is_pinned) {
+        if is_pinned(group.source)
+            && group.source.has_explicit_retention_pin()
+            && should_retain(group.source)
+        {
+            group.keep(&mut selected, group.source.clone());
+        }
+    }
+    for group in newest_history_item_groups(items, is_pinned) {
         if remaining == 0 {
             break;
         }
-        if !should_retain(group.source) {
+        if selected.contains_key(&group.source_position) || !should_retain(group.source) {
             continue;
         }
 
         let charge_full_item =
-            group.source.is_always_retained() || is_client_authored_developer_message(group.source);
+            is_pinned(group.source) || is_client_authored_developer_message(group.source);
         let image_budget = if charge_full_item {
             RetainedImageBudget::Disabled
         } else {
@@ -763,7 +824,7 @@ fn select_retained_items(
             )
             .max(1)
         });
-        // Explicitly retained items and client developer messages also pay for their media.
+        // Feature-retained client items pay for their media.
         let content_tokens =
             retained_message_token_count(&group.source.item, image_budget, audio_durations);
         let source_tokens = if charge_full_item {
@@ -784,7 +845,7 @@ fn select_retained_items(
             remaining = remaining.saturating_sub(token_count);
             group.source.clone()
         } else if is_retained_tool_output(group.source)
-            || (group.source.is_always_retained()
+            || (is_pinned(group.source)
                 && !matches!(group.source.item, ResponseItem::Message { .. }))
         {
             // Structured items such as tool results must stay whole.
@@ -991,9 +1052,10 @@ mod tests {
     ) -> (Vec<ResponseItemEnvelope>, usize) {
         let metadata = vec![None; input.len()];
         build_v2_compacted_history(
-            input,
-            metadata,
+            &Default::default(),
+            (input, metadata),
             output,
+            /*quote_guardian_replies*/ false,
             &Features::with_defaults(),
             RetainedImageBudget::Disabled,
             &FileAudioDurations::default(),
@@ -1013,6 +1075,7 @@ mod tests {
 
     fn truncate_without_metadata(items: Vec<ResponseItem>, max_tokens: usize) -> Vec<ResponseItem> {
         raw(truncate_retained_messages_for_remote_compaction(
+            &Default::default(),
             annotated(items),
             max_tokens,
             &FileAudioDurations::default(),
@@ -1028,6 +1091,7 @@ mod tests {
         }
         drop(tx_event);
         SamplingStream {
+            upstream_request_id: None,
             routing_affinity: None,
             rx_event,
             interrupt: None,
@@ -1037,13 +1101,75 @@ mod tests {
     }
 
     #[test]
+    fn active_context_stays_between_repeated_user_ids_and_before_pending_mail() {
+        let identified = |role: &str, text: &str, suffix: &str| {
+            let mut item = message(role, text, /*phase*/ None);
+            item.set_id(Some(codex_protocol::ResponseItemId::with_suffix(
+                "msg", suffix,
+            )));
+            item
+        };
+        let old = identified("user", "old question", "client");
+        let new = identified("user", "new question", "client");
+        let context = identified("developer", "full context", "context");
+        let heartbeat = identified("developer", "heartbeat", "heartbeat");
+        let mail = ResponseItem::AgentMessage {
+            id: None,
+            author: "/root/child".into(),
+            recipient: "/root".into(),
+            content: vec![AgentMessageInputContent::InputText {
+                text: "Message Type: FINAL_ANSWER\nDone".into(),
+            }],
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let checkpoint = ResponseItem::Compaction {
+            id: None,
+            encrypted_content: "checkpoint".into(),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let mut input = vec![
+            identified("developer", "superseded", "previous"),
+            old.clone(),
+            context.clone(),
+            new.clone(),
+            heartbeat.clone(),
+            mail.clone(),
+        ];
+        let mut history = crate::context_manager::ContextManager::default();
+        history.replace(input.clone());
+        let snapshot = serde_json::json!({"additional_context": {
+            "source": ["hash", context.id()],
+            "heartbeat": ["hash", heartbeat.id()],
+        }});
+        history.set_world_state_baseline(snapshot.as_object().unwrap().into());
+        let mut metadata: Vec<_> = history
+            .annotated_items()
+            .iter()
+            .map(|item| item.metadata.clone())
+            .collect();
+        let sampled = metadata[4].as_ref().unwrap().history_sequence;
+        metadata[5].as_mut().unwrap().sampled_through_sequence = sampled;
+        input[2] = identified("developer", "shortened", "context");
+        let (retained, _) = build_v2_compacted_history(
+            &ActiveInputContext::from_history(&history),
+            (input, metadata),
+            checkpoint.clone(),
+            /*quote_guardian_replies*/ false,
+            &Features::with_defaults(),
+            RetainedImageBudget::Disabled,
+            &FileAudioDurations::default(),
+        );
+        assert_eq!(
+            raw(retained),
+            vec![old, context, new, heartbeat, checkpoint, mail]
+        );
+    }
+
+    #[test]
     fn build_v2_compacted_history_filters_to_installed_retention_shape() {
-        let hook = codex_protocol::items::build_hook_prompt_message(
-            &[codex_protocol::items::HookPromptFragment::from_single_hook(
-                "hook", "hook-run",
-            )],
-            &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
-        )
+        let hook = codex_protocol::items::build_hook_prompt_message(&[
+            codex_protocol::items::HookPromptFragment::from_single_hook("hook", "hook-run"),
+        ])
         .expect("hook prompt");
         let input = vec![
             message("developer", "dev", /*phase*/ None),
@@ -1109,22 +1235,26 @@ mod tests {
                 features.enable(Feature::RetainClientDeveloperMessages);
             }
             let (history, _) = build_v2_compacted_history(
-                vec![
-                    harness.clone(),
-                    client.clone(),
-                    retained.clone(),
-                    generated_notice.clone(),
-                ],
-                vec![
-                    None,
-                    Some(CodexHarnessMetadata {
-                        client_authored: true,
-                        ..Default::default()
-                    }),
-                    Some(CodexHarnessMetadata::default()),
-                    None,
-                ],
+                &Default::default(),
+                (
+                    vec![
+                        harness.clone(),
+                        client.clone(),
+                        retained.clone(),
+                        generated_notice.clone(),
+                    ],
+                    vec![
+                        None,
+                        Some(CodexHarnessMetadata {
+                            client_authored: true,
+                            ..Default::default()
+                        }),
+                        Some(CodexHarnessMetadata::default()),
+                        None,
+                    ],
+                ),
                 output.clone(),
+                /*quote_guardian_replies*/ false,
                 &features,
                 RetainedImageBudget::Disabled,
                 &FileAudioDurations::default(),
@@ -1160,6 +1290,44 @@ mod tests {
     }
 
     #[test]
+    fn explicit_pins_survive_an_exhausted_budget_only_in_their_destination() {
+        use codex_protocol::turn_input::InjectedResponseItem;
+        use codex_protocol::turn_input::ItemRetention;
+
+        let pin = |text, retention| {
+            ResponseItemEnvelope::from(InjectedResponseItem {
+                item: message("developer", text, /*phase*/ None),
+                retention,
+            })
+        };
+        let shared = pin("shared", ItemRetention::Always);
+        let thread = pin("thread", ItemRetention::AlwaysInThread);
+        let child = pin("child", ItemRetention::AlwaysInChildren);
+        let mut configured = pin("feature-retained developer log", ItemRetention::Unspecified);
+        configured
+            .metadata
+            .get_or_insert_default()
+            .retain_across_windows = Some(true);
+        let items = [shared.clone(), thread.clone(), child.clone(), configured];
+        let in_child: fn(&ResponseItemEnvelope) -> bool =
+            |item| item.child_retention() == Some(true);
+        for (destination, expected) in [
+            (in_child, [shared.clone(), child]),
+            (ResponseItemEnvelope::is_always_retained, [shared, thread]),
+        ] {
+            let selected = select_retained_items(
+                &items,
+                destination,
+                destination,
+                /*max_tokens*/ 0,
+                RetainedImageBudget::Disabled,
+                &FileAudioDurations::default(),
+            );
+            assert_eq!(selected.into_values().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
     fn retained_history_truncation_preserves_metadata() {
         let item = ResponseItemEnvelope {
             item: message("user", "word ".repeat(200).as_str(), /*phase*/ None),
@@ -1167,6 +1335,7 @@ mod tests {
         };
 
         let truncated = truncate_retained_messages_for_remote_compaction(
+            &Default::default(),
             vec![item],
             /*max_tokens*/ 4,
             &FileAudioDurations::default(),
@@ -1448,6 +1617,82 @@ mod tests {
         assert_eq!(truncated, vec![newest]);
     }
 
+    #[test_case::test_case(false; "completed without an installable summary")]
+    #[test_case::test_case(true; "incomplete with reported tokens")]
+    #[tokio::test]
+    async fn background_compaction_forwards_guardian_usage(incomplete: bool) {
+        let (mut parent, _) = crate::session::tests::make_session_and_context().await;
+        let path = crate::session::tests::attach_thread_persistence(&mut parent).await;
+        let parent = Arc::new(parent);
+        let (reviewer, turn) = crate::session::tests::make_session_and_context().await;
+        reviewer
+            .services
+            .thread_extension_data
+            .insert(crate::guardian_review::GuardianParent(Arc::downgrade(
+                &parent,
+            )));
+        turn.turn_metadata_state
+            .set_parent_turn_id("owner-turn".into());
+
+        let usage = TokenUsage {
+            input_tokens: 30,
+            output_tokens: 12,
+            total_tokens: 42,
+            ..Default::default()
+        };
+        let terminal = if incomplete {
+            Err(CodexErr::new(CodexErrorDetails::ResponseIncomplete(
+                Box::new(codex_protocol::error::ResponseIncompleteError {
+                    partial_output: Vec::new(),
+                    reason: "max_output_tokens".into(),
+                    response_id: Some("compact".into()),
+                    token_usage: Some(usage.clone()),
+                }),
+            )))
+        } else {
+            Ok(ResponseEvent::Completed {
+                response_id: "compact".into(),
+                token_usage: Some(usage.clone()),
+                usage_metadata: None,
+                reasoning_removals: None,
+                end_turn: Some(true),
+                engine_timing: None,
+            })
+        };
+        // Neither response produces a usable summary. Both consumed tokens.
+        let result = collect_compaction_output(
+            &reviewer,
+            &turn,
+            response_stream(vec![terminal]),
+            CompactionRequestKind::Background {
+                cancellation: &CancellationToken::new(),
+                model: "background-reviewer",
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        let history = crate::session::tests::read_review_history(&parent, &path).await;
+        let records = history
+            .get_rollout_items()
+            .iter()
+            .filter_map(|item| match item.event_msg()? {
+                EventMsg::RawResponseCompleted(event) => Some(event),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [record] = records.as_slice() else {
+            panic!("expected exactly one forwarded response, got {records:?}");
+        };
+        assert_eq!(record.response_id, "compact");
+        assert_eq!(record.token_usage.as_ref(), Some(&usage));
+        let owner = record.guardian.as_ref().expect("Guardian attribution");
+        assert_eq!(owner.parent_turn_id, "owner-turn");
+        assert_eq!(owner.model, "background-reviewer");
+        assert_eq!(owner.incomplete_error, incomplete);
+        assert_eq!(parent.token_usage_info().await, None);
+        assert_eq!(reviewer.token_usage_info().await, None);
+    }
+
     #[test_case::test_case(false; "turn interrupt discards queued incomplete usage")]
     #[test_case::test_case(true; "session shutdown preserves queued incomplete usage without foreground updates")]
     #[tokio::test]
@@ -1469,10 +1714,7 @@ mod tests {
             ))),
             hook_output: crate::client_common::SamplingCharge {
                 hooks: codex_hooks::ModelRequestHookOutcome {
-                    charge: codex_hooks::HookCharge {
-                        units: 3.0,
-                        overflowed: false,
-                    },
+                    charge: codex_hooks::HookCharge::Units(3.0),
                     invalid_price: Some("negative sibling price".into()),
                 },
                 ..Default::default()
@@ -1493,7 +1735,10 @@ mod tests {
             &turn_context,
             stream,
             if background {
-                CompactionRequestKind::Background(&cancellation)
+                CompactionRequestKind::Background {
+                    cancellation: &cancellation,
+                    model: &turn_context.model_info().slug,
+                }
             } else {
                 CompactionRequestKind::Foreground(&cancellation)
             },
@@ -1520,26 +1765,27 @@ mod tests {
                 turn_id: turn_context.sub_id.clone(),
                 usage: Some(usage),
                 additional_budget_units: 3.0,
-                additional_budget_units_overflowed: false,
             }]
         );
     }
 
-    #[test_case::test_case(false, false, false; "foreground bills a complete response even without a summary")]
-    #[test_case::test_case(true, false, false; "background bills a complete response even without a summary")]
-    #[test_case::test_case(false, true, false; "turn interrupt discards a queued complete response")]
-    #[test_case::test_case(true, true, false; "session shutdown bills a queued complete response even without a summary")]
-    #[test_case::test_case(false, false, true; "a malformed sibling is still reported when valid spending exhausts the account")]
+    #[test_case::test_case(false, false, false, None; "foreground bills a complete response even without a summary")]
+    #[test_case::test_case(true, false, false, None; "background bills a complete response even without a summary")]
+    #[test_case::test_case(false, true, false, None; "turn interrupt discards a queued complete response")]
+    #[test_case::test_case(true, true, false, None; "session shutdown bills a queued complete response even without a summary")]
+    #[test_case::test_case(false, false, true, None; "a malformed sibling is still reported when valid spending exhausts the account")]
     #[tokio::test]
     async fn collect_queued_complete_response(
         background: bool,
         interrupted: bool,
         bad_sibling: bool,
+        host_total: Option<f64>,
     ) {
-        let (mut sess, turn, _) = crate::session::tests::make_session_and_context_with_rx().await;
+        let (mut sess, turn, _events) =
+            crate::session::tests::make_session_and_context_with_rx().await;
         let accounting = Arc::new(UsageRecorder {
             reports: Mutex::new(Vec::new()),
-            decision: if bad_sibling {
+            decision: if bad_sibling || host_total.is_some() {
                 UsageAccountingDecision::Exhausted
             } else {
                 UsageAccountingDecision::Continue
@@ -1557,13 +1803,11 @@ mod tests {
                 usage_metadata: None,
                 reasoning_removals: None,
                 end_turn: Some(true),
+                engine_timing: None,
             }),
             hook_output: crate::client_common::SamplingCharge {
                 hooks: codex_hooks::ModelRequestHookOutcome {
-                    charge: codex_hooks::HookCharge {
-                        units: 42.0,
-                        overflowed: false,
-                    },
+                    charge: codex_hooks::HookCharge::Units(42.0),
                     invalid_price: bad_sibling.then(|| "negative sibling price".into()),
                 },
                 ..Default::default()
@@ -1574,7 +1818,10 @@ mod tests {
             cancellation.cancel();
         }
         let kind = if background {
-            CompactionRequestKind::Background(&cancellation)
+            CompactionRequestKind::Background {
+                cancellation: &cancellation,
+                model: &turn.model_info().slug,
+            }
         } else {
             CompactionRequestKind::Foreground(&cancellation)
         };
@@ -1601,7 +1848,6 @@ mod tests {
                 turn_id: turn.sub_id.clone(),
                 usage: provider_usage,
                 additional_budget_units: 42.0,
-                additional_budget_units_overflowed: false,
             }]
         );
     }
@@ -1637,6 +1883,7 @@ mod tests {
                 }),
                 reasoning_removals: None,
                 end_turn: Some(true),
+                engine_timing: None,
             }),
         ]);
 

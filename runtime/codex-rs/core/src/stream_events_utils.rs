@@ -97,17 +97,21 @@ pub(crate) async fn record_completed_response_item_with_finalized_facts(
     finalized_facts: Option<&FinalizedTurnItemFacts>,
 ) {
     let turn_context = &step_context.turn;
+    let mut metadata = step_context
+        .sampled_through_sequence
+        .map(|sequence| CodexHarnessMetadata {
+            sampled_through_sequence: Some(sequence),
+            ..Default::default()
+        });
+    if let Some(handoff) = crate::agent::control::guardian_mcp_handoff(sess, step_context, item) {
+        metadata.get_or_insert_default().guardian_mcp_handoff = Some(handoff);
+    }
     sess.record_annotated_conversation_items(
         turn_context,
         &step_context.settings.model_info,
         vec![ResponseItemEnvelope {
             item: item.clone(),
-            metadata: step_context
-                .sampled_through_sequence
-                .map(|sequence| CodexHarnessMetadata {
-                    sampled_through_sequence: Some(sequence),
-                    ..Default::default()
-                }),
+            metadata,
         }],
     )
     .await;
@@ -341,6 +345,7 @@ pub(crate) fn apply_answer_moderation(
         && answer.id == decision.item_id
     {
         answer.moderation = Some(codex_protocol::items::AgentMessageModeration {
+            prompt_wellbeing_results: decision.prompt_wellbeing_results.clone(),
             moderated: decision.moderated,
             display: decision.display.clone(),
         });
@@ -437,12 +442,12 @@ pub(crate) async fn handle_output_item_done(
                 .as_ref()
                 .map(|finalized| finalized.facts.clone());
             if let Some(mut finalized_turn_item) = finalized_turn_item {
+                let turn = &ctx.step_context.turn;
+                turn.turn_timing_state
+                    .remember_sampled_assistant_item(&finalized_turn_item.turn_item);
                 if previously_active_item.is_none() {
                     ctx.sess
-                        .emit_turn_item_started(
-                            &ctx.step_context.turn,
-                            &finalized_turn_item.turn_item,
-                        )
+                        .emit_turn_item_started(turn, &finalized_turn_item.turn_item)
                         .await;
                 }
 
@@ -467,7 +472,11 @@ pub(crate) async fn handle_output_item_done(
             output.last_agent_message = finalized_facts.and_then(|facts| facts.last_agent_message);
         }
         // The tool request should be answered directly (or was denied); push that response into the transcript.
-        Err(FunctionCallError::RespondToModel(message)) => {
+        Err(
+            FunctionCallError::RespondToModel(message)
+            | FunctionCallError::FailedBeforeExecution(message)
+            | FunctionCallError::Blocked(message),
+        ) => {
             ctx.sess
                 .services
                 .executed_tool_calls

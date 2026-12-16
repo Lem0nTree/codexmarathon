@@ -45,6 +45,7 @@ async fn remote_mcp_startup_settles_when_attaching_mid_round() -> Result<()> {
                 thread_id: Some(id.to_string()),
                 name: name.to_string(),
                 status,
+                duration_ms: None,
                 error: None,
                 failure_reason: None,
             })
@@ -162,6 +163,7 @@ async fn remote_mcp_startup_reports_terminal_only_failures_and_cancellations() -
                 environment_id: None,
                 thread_id: Some(id.to_string()),
                 name: name.to_string(),
+                duration_ms: None,
                 error: (status == Failed).then(|| error.to_string()),
                 failure_reason: (status == Failed).then_some(ReauthenticationRequired),
                 status,
@@ -228,7 +230,7 @@ async fn subagent_mcp_startup_settles_while_cached_servers_remain_deferred() {
         .expect("embedded app server");
     let root_thread_id = ThreadId::new();
     let subagent_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(root_thread_id);
+    app.bind_task_root(root_thread_id);
     app.upsert_agent_picker_thread(
         subagent_thread_id,
         /*agent_nickname*/ None,
@@ -267,6 +269,7 @@ async fn subagent_mcp_startup_settles_while_cached_servers_remain_deferred() {
                     thread_id: Some(subagent_thread_id.to_string()),
                     name: name.to_string(),
                     status,
+                    duration_ms: None,
                     error: None,
                     failure_reason: None,
                 }),
@@ -274,10 +277,7 @@ async fn subagent_mcp_startup_settles_while_cached_servers_remain_deferred() {
         )
         .await;
         let event = app
-            .active_thread_rx
-            .as_mut()
-            .expect("subagent receiver should be active")
-            .try_recv()
+            .pop_active_thread_event()
             .expect("MCP startup update should reach the active subagent");
         app.handle_thread_event_now(event);
 
@@ -304,9 +304,9 @@ async fn resumed_subagent_mcp_startup_settles_while_cached_servers_remain_deferr
     let mut app = make_test_app().await;
     configure_mcp_servers(&mut app);
     let subagent_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(subagent_thread_id);
-    app.active_thread_id = Some(subagent_thread_id);
-    app.agent_navigation.mark_parent_owned(subagent_thread_id);
+    app.bind_task_root(subagent_thread_id);
+    app.bind_thread_view(Some(subagent_thread_id));
+    app.agents_mut().mark_parent_owned(subagent_thread_id);
 
     for status in [
         McpServerStartupState::Starting,
@@ -318,6 +318,7 @@ async fn resumed_subagent_mcp_startup_settles_while_cached_servers_remain_deferr
                 thread_id: Some(subagent_thread_id.to_string()),
                 name: "eager".to_string(),
                 status,
+                duration_ms: None,
                 error: None,
                 failure_reason: None,
             }),
@@ -334,10 +335,11 @@ async fn side_conversations_settle_despite_unreported_locally_configured_servers
     configure_mcp_servers(&mut app);
     let root_thread_id = ThreadId::new();
     let side_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(root_thread_id);
-    app.side_threads
+    app.bind_task_root(root_thread_id);
+    app.threads
+        .side_threads
         .insert(side_thread_id, SideThreadState::new(root_thread_id));
-    app.active_thread_id = Some(side_thread_id);
+    app.bind_thread_view(Some(side_thread_id));
 
     for status in [
         McpServerStartupState::Starting,
@@ -349,6 +351,7 @@ async fn side_conversations_settle_despite_unreported_locally_configured_servers
                 thread_id: Some(side_thread_id.to_string()),
                 name: "eager".to_string(),
                 status,
+                duration_ms: None,
                 error: None,
                 failure_reason: None,
             }),
@@ -357,4 +360,38 @@ async fn side_conversations_settle_despite_unreported_locally_configured_servers
     }
 
     assert!(!app.chat_widget.is_task_running_for_test());
+}
+
+#[tokio::test]
+async fn app_scoped_mcp_startup_notifications_do_not_render_in_active_thread() {
+    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    while app_event_rx.try_recv().is_ok() {}
+    let app_server = crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref())
+        .await
+        .expect("embedded app server");
+    let thread_id = ThreadId::new();
+    app.bind_task_root(thread_id);
+    app.bind_thread_view(Some(thread_id));
+
+    app.handle_app_server_event(
+        &app_server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
+                environment_id: None,
+                thread_id: None,
+                name: "sentry".to_string(),
+                status: McpServerStartupState::Failed,
+                duration_ms: None,
+                error: Some("sentry is not logged in".to_string()),
+                failure_reason: None,
+            }),
+        )),
+    )
+    .await;
+
+    assert!(app_event_rx.try_recv().is_err());
+    assert_eq!(
+        app.chat_widget.active_cell_transcript_lines(/*width*/ 120),
+        None
+    );
 }

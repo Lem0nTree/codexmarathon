@@ -308,6 +308,9 @@ async fn activation_preserves_native_settings_and_thread_metadata() {
     assert!(server.requests.try_recv().is_err());
 }
 
+// Native Prewarm serviceName (24) is persisted as the Cloud thread originator.
+const PREWARM_CLOUD_SERVICE_NAME: &[u8] = b"\xc2\x01\x0bcodex_cloud";
+
 // Native Prewarm pluginsMcp (28) with productSku (1) set to "codex".
 const PREWARM_CODEX_PLUGINS: &[u8] = b"\xe2\x01\x07\x0a\x05codex";
 
@@ -323,12 +326,20 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
     assert!(matches!(
         fixture
             .client
-            .prewarm_default_thread(/*model*/ None, /*model_provider*/ None)
+            .prewarm_thread_with_service_name(
+                /*model*/ None,
+                /*model_provider*/ None,
+                /*environment*/ None,
+                Some("codex_cloud".into()),
+                Some("high".into()),
+            )
             .await,
         Err(Error::InvalidResponse)
     ));
     let expected = [
-        b"\x52\x04\x0a\x02\x0a\x00".as_slice(),
+        b"\x2a\x06\x52\x04high".as_slice(),
+        b"\x52\x04\x0a\x02\x0a\x00",
+        PREWARM_CLOUD_SERVICE_NAME,
         PREWARM_CODEX_PLUGINS,
     ]
     .concat();
@@ -337,7 +348,7 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
     assert!(matches!(
         fixture
             .client
-            .prewarm_thread(
+            .prewarm_thread_with_service_name(
                 /*model*/ None,
                 /*model_provider*/ None,
                 Some(EnvironmentSelection::Project(ProjectEnvironment {
@@ -348,6 +359,8 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
                         "https://github.com/acme/lib.git".to_owned(),
                     ],
                 })),
+                Some("codex_cloud".into()),
+                /*effort*/ None,
             )
             .await,
         Err(Error::InvalidResponse)
@@ -361,6 +374,7 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
         b"\x0a\x21\x2a\x1f",
         b"https://github.com/acme/lib.git",
         b"\x12\x03App",
+        PREWARM_CLOUD_SERVICE_NAME,
         PREWARM_CODEX_PLUGINS,
         b"\xe8\x01\x01",
     ]
@@ -370,16 +384,19 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
     assert!(matches!(
         fixture
             .client
-            .prewarm_thread(
+            .prewarm_thread_with_service_name(
                 /*model*/ None,
                 /*model_provider*/ None,
                 Some(EnvironmentSelection::Saved("ws~asenvcfg_saved".to_owned())),
+                Some("codex_cloud".into()),
+                /*effort*/ None,
             )
             .await,
         Err(Error::InvalidResponse)
     ));
     let expected = [
         b"\x52\x17\x0a\x15\x0a\x13\x0a\x11ws~asenvcfg_saved".as_slice(),
+        PREWARM_CLOUD_SERVICE_NAME,
         PREWARM_CODEX_PLUGINS,
         b"\xe8\x01\x01",
     ]
@@ -391,9 +408,9 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
 async fn saved_environment_catalog_follows_each_scope_cursor() {
     let mut fixture = fixture_responses(
         [
-            br#"{"data":[{"id":"asenvcfg_base","name":"Default"}],"next_cursor":"a+b"}"#.as_slice(),
-            br#"{"data":[{"id":"asenvcfg_personal","name":"Personal Rust"}],"next_cursor":null}"#,
-            br#"{"data":[{"id":"ws~asenvcfg_saved","name":"Team Rust"}],"next_cursor":null}"#,
+            br#"{"data":[{"id":"asenvcfg_base","name":"Default","status":"ready"}],"nextCursor":"a+b"}"#.as_slice(),
+            br#"{"data":[{"id":"asenvcfg_setup","name":"Setup Rust","status":"ready","latestReadyVersionId":"v1","versionRevision":1},{"id":"asenvcfg_personal","name":"Personal Rust","status":"ready","latestReadyVersionId":"v1","versionRevision":2},{"id":"draft","name":"Draft","status":"draft"},{"id":"archived","name":"Archived","status":"archived","latestReadyVersionId":"old"},{"id":"unready","name":"Unready","status":"ready"}],"nextCursor":null}"#,
+            br#"{"data":[{"id":"asenvcfg_personal","name":"Personal Rust","status":"ready","latestReadyVersionId":"v1","versionRevision":2},{"id":"ws~asenvcfg_saved","name":"Team Rust","status":"pending","latestReadyVersionId":"v1","versionRevision":2}],"nextCursor":null}"#,
         ]
         .into_iter()
         .map(|body| {
@@ -421,13 +438,13 @@ async fn saved_environment_catalog_follows_each_scope_cursor() {
     );
 
     for query in [
-        "scope=user&limit=100&omitDraft=true&view=picker",
-        "scope=user&limit=100&omitDraft=true&view=picker&cursor=a%2Bb",
-        "scope=workspace&limit=100&omitDraft=true&view=picker",
+        "scope=user&limit=100&omitDraft=true",
+        "scope=user&limit=100&omitDraft=true&cursor=a%2Bb",
+        "scope=workspace&limit=100&omitDraft=true",
     ] {
         let (parts, body) = fixture.requests.recv().await.unwrap();
         assert_eq!(parts.method, http::Method::GET);
-        assert_eq!(parts.uri.path(), "/v1/environment-configs");
+        assert_eq!(parts.uri.path(), "/v2/environment-configs");
         assert_eq!(parts.uri.query(), Some(query));
         assert_eq!(parts.headers["chatgpt-account-id"], "synthetic-account");
         assert_eq!(parts.headers["x-openai-product-sku"], "codex");
@@ -816,12 +833,51 @@ async fn https_enforces_unmanaged_endpoint_restrictions_before_connecting() {
             result = client.attach("t") => assert!(result.is_err()),
             _ = listener.accept() => panic!("denied destination was contacted"),
         }
+        tokio::select! {
+            result = client.attach_realtime() => assert!(matches!(result, Err(Error::RealtimeConnect))),
+            _ = listener.accept() => panic!("voice connected to a denied destination"),
+        }
     })
     .await
     .unwrap();
 }
 #[path = "transcript_tests.rs"]
 mod transcript;
+
+#[tokio::test]
+async fn realtime_requires_a_valid_server_clock_sample() {
+    for date in [None, Some("invalid date")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::new(
+            &HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Credentials::new("token", "account").unwrap(),
+        )
+        .unwrap();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_hdr_async(
+                socket,
+                |_: &_, mut response: http::Response<()>| {
+                    response.headers_mut().insert(
+                        http::header::SEC_WEBSOCKET_PROTOCOL,
+                        http::HeaderValue::from_static("codex-app-server"),
+                    );
+                    if let Some(date) = date {
+                        response
+                            .headers_mut()
+                            .insert(http::header::DATE, http::HeaderValue::from_static(date));
+                    }
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (_, result) = tokio::join!(server, client.attach_realtime());
+        assert!(matches!(result, Err(Error::RealtimeClockUnavailable)));
+    }
+}
 
 #[path = "discovery_tests.rs"]
 mod discovery;
@@ -844,6 +900,8 @@ fn model_catalog_delivery_rejects_a_revoked_account() {
     .unwrap();
 
     assert!(client.model_catalog_is_current());
+    assert!(client.matches_account("synthetic-account"));
+    assert!(!client.matches_account("different-account"));
     policy.invalidate();
     assert!(controller.publish(
         policy.revision(),

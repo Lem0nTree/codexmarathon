@@ -63,12 +63,12 @@ impl ToolContributor for GatedTool {
         &self,
         _session_store: &ExtensionData,
         _thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         vec![Arc::new(self.clone())]
     }
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for GatedTool {
+impl ToolExecutor for GatedTool {
     fn tool_name(&self) -> ToolName {
         ToolName::plain(if matches!(self.admission, Admission::Unsupported) {
             "followup_task"
@@ -92,10 +92,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for GatedTool {
         matches!(self.admission, Admission::Parallel)
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             self.entered
                 .send((call.call_id.to_string(), Instant::now()))
@@ -222,6 +219,19 @@ async fn critical_path_follows_runtime_admission(
         ]),
     )
     .await;
+    // A handler can enter while sampling is still on the critical path. Keep
+    // the gate closed until the path includes a wait on the unfinished tool
+    // (attributed to unknown until its dependency resolves).
+    tokio::time::timeout(Duration::from_secs(/* secs */ 20), async {
+        while let Some([_, _, _, _, unknown]) = observe(first_start, Instant::now()) {
+            if !unknown.is_zero() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("captured turn should block on the gated tool");
     let (second_start, held_start, held_end) = if matches!(admission, Admission::Parallel) {
         let (second_id, second_start) =
             tokio::time::timeout(Duration::from_secs(/* secs */ 20), entries.recv())

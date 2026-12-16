@@ -1,3 +1,4 @@
+use codex_analytics::IncompleteReason;
 use codex_direct_tool_timing::ToolBatchTiming;
 use codex_direct_tool_timing::ToolTimingGuard;
 use codex_features::Feature;
@@ -8,8 +9,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::tools::handlers::PreparedPermissionRequest;
-use codex_core_plugins::PluginCommandAttribution;
-use codex_plugin::PluginId;
 use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::request_permissions::PermissionGrantScope;
@@ -17,12 +16,18 @@ use codex_protocol::request_permissions::RequestPermissionProfile;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use futures::FutureExt;
+use pretty_assertions::assert_eq;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::command_approval::CommandApproval;
 use super::tests::make_session_and_context_with_rx;
 use crate::session::step_context::StepContext;
 use crate::state::ActiveTurn;
+use codex_protocol::items::CommandExecutionStatus;
+use codex_protocol::items::TurnItem;
+use codex_protocol::protocol::EventMsg;
 
 fn start_timing(
     turn: &mut Arc<super::turn_context::TurnContext>,
@@ -74,22 +79,21 @@ async fn command_approval_holds_an_elicitation_until_response(capture: bool, pro
     let (session, mut turn_context, events) = make_session_and_context_with_rx().await;
     let (timing, timing_start) = start_timing(&mut turn_context, capture);
     *session.active_turn.lock().await = Some(ActiveTurn::default());
-    let mut pause_state = session.subscribe_elicitation_pause_state();
+    let pause_state = session.subscribe_elicitation_pause_state();
+    let timeout_pause = session.services.elicitations.command_timeouts.subscribe();
     #[allow(deprecated)]
     let cwd = turn_context.cwd.clone();
-    let plugin_attribution = PluginCommandAttribution {
-        plugin_id: PluginId::parse("sample@openai-curated").expect("valid plugin id"),
-        normalized_relative_path: "scripts/run.py".to_string(),
-    };
 
-    let request = tokio::spawn({
+    let mut request = Box::pin({
         let prompt_id = prompt_id.to_owned();
         let session = session.clone();
         let turn_context = turn_context.clone();
         async move {
+            // Dropping the invocation after approval simulates interruption during setup.
+            let mut command = CommandApproval::default();
             session
                 .request_command_approval(
-                    turn_context.as_ref(),
+                    &turn_context,
                     ExecApprovalKind::Command,
                     crate::guardian::GuardianReviewContext::from(turn_context.clone())
                         .model_context(),
@@ -104,25 +108,46 @@ async fn command_approval_holds_an_elicitation_until_response(capture: bool, pro
                     /*proposed_execpolicy_amendment*/ None,
                     /*additional_permissions*/ None,
                     /*available_decisions*/ None,
-                    /*plugin_attribution_override*/ Some(plugin_attribution),
+                    /*command_environment*/ None,
+                    Some(&mut command),
                 )
                 .await
         }
     });
 
+    {
+        // Stop setup before it can register a prompt.
+        let _turn = session.active_turn.lock().await;
+        assert!(request.as_mut().now_or_never().is_none());
+        assert!(*pause_state.borrow());
+        assert!(!*timeout_pause.borrow());
+    }
+    let request = tokio::spawn(request);
+    let start = events.recv().await.expect("command start");
+    assert!(matches!(start.msg, EventMsg::ItemStarted(_)));
     let event = events.recv().await.expect("approval event");
-    let codex_protocol::protocol::EventMsg::ExecApprovalRequest(event) = event.msg else {
-        panic!("expected command approval event");
-    };
-    assert_eq!(event.plugin_id.as_deref(), Some("sample@openai-curated"));
-    assert_eq!(event.script_path.as_deref(), Some("scripts/run.py"));
-    wait_until_held(&mut pause_state).await;
+    assert!(matches!(event.msg, EventMsg::ExecApprovalRequest(_)));
+    assert!(*pause_state.borrow());
+    assert!(*timeout_pause.borrow());
     session
         .notify_approval(prompt_id, ReviewDecision::Approved)
         .await;
-    request.await.expect("approval task");
-    wait_until_released(&mut pause_state).await;
+    assert_eq!(
+        request.await.expect("approval task"),
+        ReviewDecision::Approved
+    );
+    assert!(!*pause_state.borrow());
+    assert!(!*timeout_pause.borrow());
     assert_user_wait(&timing, timing_start, capture);
+
+    let EventMsg::ItemCompleted(event) = events.recv().await.expect("command completion").msg
+    else {
+        panic!("expected completion after interruption");
+    };
+    let TurnItem::CommandExecution(item) = event.item else {
+        panic!("expected a command");
+    };
+    assert_eq!(item.status, CommandExecutionStatus::Failed);
 }
 
 #[test_case::test_case(true; "capture_on")]
@@ -175,8 +200,8 @@ async fn permission_request_holds_an_elicitation_until_response(capture: bool) {
         async move {
             let environment = turn_context
                 .initial_environments
-                .primary()
-                .expect("primary environment")
+                .resolve_env(/*target*/ None)
+                .expect("default environment")
                 .selection();
             session
                 .request_permissions_for_environment(
@@ -193,11 +218,15 @@ async fn permission_request_holds_an_elicitation_until_response(capture: bool) {
         }
     });
 
-    events.recv().await.expect("permission request event");
+    let EventMsg::RequestPermissions(prompt) =
+        events.recv().await.expect("permission request event").msg
+    else {
+        panic!("expected permission request")
+    };
     wait_until_held(&mut pause_state).await;
     session
-        .notify_request_permissions_response(
-            "call-1",
+        .answer_permissions(
+            prompt.reply_id.unwrap(),
             RequestPermissionsResponse {
                 permissions: RequestPermissionProfile::default(),
                 scope: PermissionGrantScope::Turn,
@@ -243,7 +272,11 @@ async fn request_user_input_holds_an_elicitation_until_response(
         }
     });
 
-    events.recv().await.expect("request user input event");
+    let EventMsg::RequestUserInput(prompt) =
+        events.recv().await.expect("request user input event").msg
+    else {
+        panic!("expected question")
+    };
     wait_until_held(&mut pause_state).await;
 
     if cancel {
@@ -257,7 +290,7 @@ async fn request_user_input_holds_an_elicitation_until_response(
         answers: HashMap::new(),
     };
     session
-        .notify_user_input_response(&turn_context.sub_id, response)
+        .answer_question(prompt.reply_id.unwrap(), response)
         .await;
 
     request.await.expect("request user input task");
@@ -299,4 +332,211 @@ async fn unowned_human_wait_does_not_claim_a_complete_path(capture: bool) {
             .is_none(),
         capture
     );
+    assert_eq!(
+        turn_context.turn_timing_state.incomplete_reasons().first(),
+        capture.then_some(&IncompleteReason::UnattributedUserWait)
+    );
+}
+
+#[tokio::test]
+async fn withdrawing_a_question_closes_only_its_callback() {
+    let (session, turn, events) = make_session_and_context_with_rx().await;
+    let (thread, submissions) = super::tests::make_thread_for_session(
+        Arc::clone(&session),
+        &turn,
+        events.clone(),
+        super::SessionSource::Exec,
+    )
+    .await;
+    let thread = Arc::new(thread);
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let ask = || {
+        session.request_user_input(
+            &turn,
+            "same".into(),
+            RequestUserInputArgs {
+                questions: vec![],
+                is_blocking: true,
+                auto_resolution_ms: None,
+            },
+        )
+    };
+    let mut first = Box::pin(ask());
+    let event = tokio::select! {
+        _ = &mut first => panic!("completed before reply"),
+        event = events.recv() => event.unwrap(),
+    };
+    let EventMsg::RequestUserInput(old) = event.msg else {
+        panic!("expected question")
+    };
+    let reply = thread.question_reply(&old).await.unwrap();
+    assert!(thread.question_reply(&old).await.is_none());
+    let mut second = Box::pin(ask());
+    let event = tokio::select! {
+        _ = &mut second => panic!("completed before reply"),
+        event = events.recv() => event.unwrap(),
+    };
+    let EventMsg::RequestUserInput(new) = event.msg else {
+        panic!("expected question")
+    };
+    let current = thread.question_reply(&new).await.unwrap();
+    drop(first);
+    assert_eq!(reply.closed().now_or_never(), Some(()));
+    assert!(current.closed().now_or_never().is_none());
+
+    // A racing late answer cannot take the new wait, even with identical IDs.
+    reply
+        .send(RequestUserInputResponse {
+            answers: HashMap::new(),
+        })
+        .await
+        .unwrap();
+    let super::SubmissionOp::Answer(answer) = submissions.recv().await.unwrap().op else {
+        panic!("expected reply")
+    };
+    answer.dispatch(&session).await;
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(current);
+    assert_eq!(second.now_or_never(), Some(None));
+}
+
+fn test_profile() -> RequestPermissionProfile {
+    RequestPermissionProfile {
+        network: Some(codex_protocol::models::NetworkPermissions {
+            enabled: Some(true),
+        }),
+        ..RequestPermissionProfile::default()
+    }
+}
+
+fn ask() -> PreparedPermissionRequest {
+    PreparedPermissionRequest {
+        environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_owned(),
+        reason: None,
+        permissions: test_profile(),
+    }
+}
+
+enum FirstAction {
+    DropWaiter,
+    CancelTool,
+    AcceptReply,
+}
+
+#[test_case::test_case(FirstAction::DropWaiter; "drop before reply")]
+#[test_case::test_case(FirstAction::CancelTool; "cancel before the tool polls again")]
+#[test_case::test_case(FirstAction::AcceptReply; "accept before drop")]
+#[tokio::test]
+async fn permission_grant_commits_when_core_accepts_the_reply(first: FirstAction) {
+    let (session, turn, events) = make_session_and_context_with_rx().await;
+    let (thread, submissions) = super::tests::make_thread_for_session(
+        Arc::clone(&session),
+        &turn,
+        events.clone(),
+        super::SessionSource::Exec,
+    )
+    .await;
+    let thread = Arc::new(thread);
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let step = StepContext::for_test(Arc::clone(&turn));
+    let cancel = CancellationToken::new();
+    let request_permissions = async |cancel| {
+        let mut request = Box::pin(session.request_permissions_for_environment(
+            &step,
+            "same".into(),
+            ask(),
+            cancel,
+        ));
+        let event = tokio::select! {
+            _ = &mut request => panic!("completed before reply"),
+            event = events.recv() => event.unwrap(),
+        };
+        let EventMsg::RequestPermissions(prompt) = event.msg else {
+            panic!("expected permission request")
+        };
+        (request, thread.permissions_reply(&prompt).await.unwrap())
+    };
+    let (request, reply) = request_permissions(cancel.clone()).await;
+    reply
+        .send(RequestPermissionsResponse {
+            permissions: test_profile(),
+            scope: PermissionGrantScope::Turn,
+            strict_auto_review: false,
+        })
+        .await
+        .unwrap();
+    let super::SubmissionOp::Answer(answer) = submissions.recv().await.unwrap().op else {
+        panic!("expected reply")
+    };
+    match first {
+        FirstAction::DropWaiter => {
+            drop(request);
+            // Reuse the call ID before Core dispatches the old grant.
+            let (mut replacement, reply) = request_permissions(CancellationToken::new()).await;
+            answer.dispatch(&session).await;
+            assert!(reply.closed().now_or_never().is_none());
+            assert!(futures::poll!(&mut replacement).is_pending());
+        }
+        FirstAction::CancelTool => {
+            cancel.cancel();
+            answer.dispatch(&session).await;
+            assert_eq!(request.await, None);
+        }
+        FirstAction::AcceptReply => {
+            answer.dispatch(&session).await;
+            drop(request);
+        }
+    }
+    let observed = turn.granted_permissions(codex_exec_server::LOCAL_ENVIRONMENT_ID);
+    assert_eq!(
+        observed,
+        matches!(first, FirstAction::AcceptReply).then(|| test_profile().into())
+    );
+}
+
+#[test_case::test_case(true; "withdrawn request")]
+#[test_case::test_case(false; "finishing turn")]
+#[tokio::test]
+async fn invalid_permission_paths_preserve_the_turn_reservation(withdrawn: bool) {
+    let (session, turn, events) = make_session_and_context_with_rx().await;
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let step = StepContext::for_test(Arc::clone(&turn));
+    let mut request = Box::pin(session.request_permissions_for_environment(
+        &step,
+        "same".into(),
+        ask(),
+        CancellationToken::new(),
+    ));
+    let event = tokio::select! {
+        _ = &mut request => panic!("completed before reply"),
+        event = events.recv() => event.unwrap(),
+    };
+    let EventMsg::RequestPermissions(prompt) = event.msg else {
+        panic!("expected permission request")
+    };
+    let old = {
+        let mut active = session.active_turn.lock().await;
+        if withdrawn {
+            active.replace(ActiveTurn::default())
+        } else {
+            active.as_mut().unwrap().finishing = Some(CancellationToken::new());
+            None
+        }
+    };
+    session
+        .reject_permission_paths(prompt.reply_id.unwrap(), "invalid path".into())
+        .await;
+    assert!(session.active_turn.lock().await.is_some());
+    if let Some(old) = old {
+        assert!(events.try_recv().is_err());
+        assert!(futures::poll!(&mut request).is_pending());
+        session.input_queue.clear_pending(&old).await;
+    } else {
+        let event = events.try_recv().expect("live permission warning");
+        assert_eq!(event.id, turn.sub_id);
+        assert!(
+            matches!(event.msg, EventMsg::Warning(warning) if warning.message == "invalid path")
+        );
+    }
+    assert_eq!(request.now_or_never(), Some(None));
 }

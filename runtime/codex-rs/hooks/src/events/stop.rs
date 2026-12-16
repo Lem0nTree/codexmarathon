@@ -140,6 +140,7 @@ pub(crate) async fn run(engine: &ClaudeHooksEngine, request: StopRequest) -> Sto
                 session_id: request.session_id.to_string(),
                 turn_id: request.turn_id.clone(),
                 transcript_path: NullableString::from_path(request.transcript_path.clone()),
+                workspace_roots: None,
                 cwd: request.cwd.display().to_string(),
                 hook_event_name: "Stop".to_string(),
                 model: request.model.clone(),
@@ -172,6 +173,7 @@ pub(crate) async fn run(engine: &ClaudeHooksEngine, request: StopRequest) -> Sto
                 turn_id: request.turn_id.clone(),
                 transcript_path: NullableString::from_path(request.transcript_path.clone()),
                 agent_transcript_path: NullableString::from_path(agent_transcript_path),
+                workspace_roots: None,
                 cwd: request.cwd.display().to_string(),
                 hook_event_name: "SubagentStop".to_string(),
                 model: request.model.clone(),
@@ -371,6 +373,12 @@ fn parse_completed(
         },
     }
 
+    if let Some(reason) = common::apply_failure_policy(handler, &mut status, &mut entries) {
+        should_block = true;
+        block_reason = Some(reason.clone());
+        continuation_prompt = Some(reason);
+    }
+
     let completed = HookCompletedEvent {
         turn_id,
         run: dispatcher::completed_summary(handler, &run_result, status, entries),
@@ -435,13 +443,26 @@ fn aggregate_results<'a>(
 }
 
 fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> StopOutcome {
+    let block_reason = common::failure_block_reason(&hook_events);
+    let continuation_fragments = hook_events
+        .iter()
+        .filter(|event| event.run.status == HookRunStatus::Blocked)
+        .map(|event| HookPromptFragment {
+            text: format!(
+                "{:?} hook failed. This hook is configured to block continuation on failure.",
+                event.run.event_name
+            ),
+            hook_run_id: event.run.id.clone(),
+            metadata: codex_protocol::models::ContentItemMetadata::harness(),
+        })
+        .collect();
     StopOutcome {
         hook_events,
         should_stop: false,
         stop_reason: None,
-        should_block: false,
-        block_reason: None,
-        continuation_fragments: Vec::new(),
+        should_block: block_reason.is_some(),
+        block_reason,
+        continuation_fragments,
     }
 }
 
@@ -688,6 +709,8 @@ mod tests {
             matcher: None,
             timeout_sec: 600,
             status_message: None,
+            on_failure: Default::default(),
+            include_workspace_roots: false,
             additional_context_limit: Default::default(),
             source_path: test_path_buf("/tmp/hooks.json").abs().into(),
             source: codex_protocol::protocol::HookSource::User,
@@ -702,6 +725,7 @@ mod tests {
 
     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
         HandlerRunResult {
+            encrypted_context: Vec::new(),
             structured_content: None,
             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
             started_at: 1,

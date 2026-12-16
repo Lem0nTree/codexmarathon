@@ -23,7 +23,7 @@ use crate::resume_picker::SessionSelection;
 use crate::tui::FrameRequester;
 use crate::tui::TuiEvent;
 
-fn startup_test_pump<I>(events: I) -> StartupDraftPump
+pub(crate) fn startup_test_pump<I>(events: I) -> StartupDraftPump
 where
     I: Iterator<Item = TuiEvent> + Send + 'static,
 {
@@ -32,9 +32,11 @@ where
     blossom.start_fresh();
     let header = startup_session_header(/*cwd*/ None);
     StartupDraftPump {
+        command_center: None,
         header,
         blossom: std::cell::RefCell::new(blossom),
         motion: crate::motion::MotionMode::Animated,
+        max_conversation_width: None,
         bottom_pane: startup_draft_bottom_pane(
             AppEventSender::new(tx),
             FrameRequester::test_dummy(),
@@ -49,7 +51,7 @@ where
         pending_paste_newline: None,
         submission_pending: false,
         key_chord_matcher: Default::default(),
-        key_chords: crate::keymap::RuntimeKeymap::defaults().chords,
+        key_chords: crate::keymap::RuntimeKeymap::defaults().chords.clone(),
     }
 }
 
@@ -262,15 +264,15 @@ fn startup_draft_renders_full_empty_and_multiline_composer_frames() {
 }
 
 #[test]
-fn terminal_app_ssh_fallback_renders_inline_startup() {
+fn ssh_fallback_renders_inline_startup() {
     let pump = startup_test_pump(std::iter::empty());
     let owned_layout = super::layout::OwnedStartupLayout::new(&pump);
     let mut frames = Vec::new();
-    for terminal_app_over_ssh in [false, true] {
+    for prefer_inline_screen in [false, true] {
         let owned = crate::determine_alt_screen_mode(
             /*no_alt_screen*/ false,
             codex_config::types::AltScreenMode::Auto,
-            terminal_app_over_ssh,
+            prefer_inline_screen,
         );
         let renderable = if owned {
             crate::render::renderable::RenderableItem::Borrowed(&owned_layout)
@@ -307,11 +309,11 @@ fn terminal_app_ssh_fallback_renders_inline_startup() {
             .collect::<Vec<_>>()
             .join("\n");
         frames.push(format!(
-            "terminal_app_over_ssh={terminal_app_over_ssh}, owned={owned}\n{frame}"
+            "prefer_inline_screen={prefer_inline_screen}, owned={owned}\n{frame}"
         ));
     }
     insta::assert_snapshot!(
-        "terminal_app_ssh_startup",
+        "ssh_startup",
         frames
             .join("\n---\n")
             .replace(crate::version::CODEX_CLI_VERSION, "<VERSION>")
@@ -408,6 +410,70 @@ async fn startup_draft_clears_loading_status_when_starting_fresh() {
 }
 
 #[tokio::test]
+async fn first_startup_frame_caps_the_draft_without_resizing_the_viewport() -> anyhow::Result<()> {
+    use ratatui::layout::Size;
+    use ratatui::style::Color;
+
+    let size = Size::new(/*width*/ 164, /*height*/ 57);
+    let draft = format!("{}last startup word", "draft ".repeat(15));
+    let colors = crate::terminal_probe::DefaultColors {
+        fg: (225, 225, 225),
+        bg: (32, 37, 49),
+    };
+    crate::terminal_palette::with_test_default_colors(colors, || {
+        let composer_bg = crate::style::user_message_bg(colors.bg);
+        let mut snapshots = Vec::new();
+        for (mode, owned) in [("inline", false), ("owned", true)] {
+            let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+            tui.set_owned_screen(owned)?;
+            let mut pump = quiet_startup_test_pump();
+            pump.motion = crate::motion::MotionMode::Reduced;
+            pump.max_conversation_width = Some(80);
+            for (text, line) in [("", "Ask Codex"), (&draft, "› draft")] {
+                pump.bottom_pane.insert_str(text);
+                pump.show(&mut tui)?;
+
+                let buffer = tui.terminal.previous_buffer();
+                assert_eq!(buffer.area.width, size.width);
+                let rows = buffer
+                    .content()
+                    .chunks(usize::from(size.width))
+                    .collect::<Vec<_>>();
+                let row_text = |row: &[ratatui::buffer::Cell]| {
+                    row.iter()
+                        .map(ratatui::buffer::Cell::symbol)
+                        .collect::<String>()
+                };
+                let composer_row = rows
+                    .iter()
+                    .position(|row| row_text(row).contains(line))
+                    .expect("the first frame displays the placeholder or draft");
+                assert_eq!(rows[composer_row][79].bg, composer_bg);
+                assert_eq!(rows[composer_row][80].bg, Color::Reset);
+                assert!(tui.terminal.last_known_cursor_pos.x < 80);
+                if !text.is_empty() {
+                    assert!(row_text(rows[composer_row + 1]).contains("last startup word"));
+                    assert_eq!(rows[composer_row + 1][79].bg, composer_bg);
+                    assert_eq!(rows[composer_row + 1][80].bg, Color::Reset);
+                }
+
+                for row in &rows[composer_row..composer_row + 1 + usize::from(!text.is_empty())] {
+                    let shaded = row.iter().filter(|cell| cell.bg == composer_bg).count();
+                    snapshots.push(format!(
+                        "{mode} ({shaded}/{} shaded): {}",
+                        row.len(),
+                        row_text(row).trim_end()
+                    ));
+                }
+            }
+            tui.set_owned_screen(/*owned*/ false)?;
+        }
+        insta::assert_snapshot!("startup_composer_width", snapshots.join("\n"));
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn startup_draft_hydrates_its_header_without_moving_the_composer() {
     let codex_home = tempfile::tempdir().expect("create temporary Codex home");
     let config = ConfigBuilder::default()
@@ -423,7 +489,7 @@ async fn startup_draft_hydrates_its_header_without_moving_the_composer() {
 
     assert_eq!(pump.header.raw_lines()[2].to_string(), "directory: loading");
     pump.apply_settings(
-        &crate::local_settings::LocalSettings::from(&config),
+        &crate::test_support::client_settings(&config),
         config.cwd.as_path(),
     );
     let expected_directory = crate::history_cell::SessionHeaderHistoryCell::format_directory_inner(
@@ -550,18 +616,17 @@ fn startup_draft_preserves_multiline_editing_without_submitting() {
 
 #[tokio::test(start_paused = true)]
 async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitting() {
-    let events = "first line\n\nsecond line\nthird line"
-        .chars()
-        .map(|character| {
-            TuiEvent::Key(KeyEvent::new(
-                if character == '\n' {
-                    KeyCode::Enter
-                } else {
-                    KeyCode::Char(character)
-                },
-                KeyModifiers::NONE,
-            ))
-        });
+    let payload = "有几个问题:\n问:\nfirst line\n\nsecond line\nthird line";
+    let events = payload.chars().map(|character| {
+        TuiEvent::Key(KeyEvent::new(
+            if character == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(character)
+            },
+            KeyModifiers::NONE,
+        ))
+    });
     let mut pump = startup_test_pump(events);
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
 
@@ -570,10 +635,7 @@ async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitti
         .expect("preserve multiline non-bracketed paste");
     assert!(!pump.submission_pending);
 
-    assert_eq!(
-        pump.bottom_pane.composer_text(),
-        "first line\n\nsecond line\nthird line"
-    );
+    assert_eq!(pump.bottom_pane.composer_text(), payload);
     assert!(pump.app_event_rx.try_recv().is_err());
 
     pump.handle_event(
@@ -581,10 +643,7 @@ async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitti
         TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
     )
     .expect("ignore standalone Enter after the paste finishes");
-    assert_eq!(
-        pump.bottom_pane.composer_text(),
-        "first line\n\nsecond line\nthird line"
-    );
+    assert_eq!(pump.bottom_pane.composer_text(), payload);
     assert!(pump.app_event_rx.try_recv().is_err());
 }
 
@@ -762,7 +821,7 @@ async fn startup_draft_applies_paste_burst_preferences_without_losing_buffered_i
         .build()
         .await
         .expect("build startup configuration");
-    let mut settings = crate::local_settings::LocalSettings::from(&config);
+    let mut settings = crate::test_support::client_settings(&config);
     let mut pump = startup_test_pump(std::iter::empty());
 
     handle_startup_draft_key(
@@ -811,7 +870,7 @@ async fn startup_draft_applies_super_editor_keymap_without_inserting_pending_new
         .build()
         .await
         .expect("build startup configuration");
-    let mut settings = crate::local_settings::LocalSettings::from(&config);
+    let mut settings = crate::test_support::client_settings(&config);
     settings.tui.vim_mode_default = true;
     settings.tui.keymap.editor.move_line_start = Some(codex_config::types::KeybindingsSpec::One(
         codex_config::types::KeybindingSpec("super-z".to_string()),
@@ -909,20 +968,16 @@ async fn startup_draft_waits_for_onboarding_before_accepting_input() {
         codex_home.path().join("system.toml"),
     )
     .expect("resolve missing system configuration");
-    let search_override = [("web_search".to_string(), toml::Value::String("live".into()))];
-    pump.initial_screen =
-        if crate::startup_preflight::has_only_search_config_override(&search_override)
-            && crate::startup_preflight::should_delay_startup_composer_for_first_login(
-                codex_home.path(),
-                Ok(system_config_path),
-                || Ok(false),
-                |name| (name == "CODEX_HOME").then(|| codex_home.path().as_os_str().to_os_string()),
-            )
-        {
-            StartupDraftInitialScreen::Onboarding
-        } else {
-            StartupDraftInitialScreen::Composer
-        };
+    pump.initial_screen = if crate::startup_preflight::should_delay_startup_composer_for_first_login(
+        codex_home.path(),
+        Ok(system_config_path),
+        || Ok(false),
+        |name| (name == "CODEX_HOME").then(|| codex_home.path().as_os_str().to_os_string()),
+    ) {
+        StartupDraftInitialScreen::Onboarding
+    } else {
+        StartupDraftInitialScreen::Composer
+    };
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
     pump.redraw_if_visible(&mut tui)
         .expect("keep the composer hidden until onboarding finishes");

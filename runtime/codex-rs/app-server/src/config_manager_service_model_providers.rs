@@ -16,17 +16,14 @@ use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerStack;
 use codex_config::LoaderOverrides;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
-use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_NAME;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
-use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME;
 use codex_model_provider_info::GCP_PROVIDER_ID;
-use codex_model_provider_info::GCP_PROVIDER_NAME;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
-use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_model_provider_info::built_in_model_providers;
+use codex_model_provider_info::uses_builtin_auth;
 use std::collections::BTreeSet;
 
 fn string_field(config: Option<&TomlValue>, key: &str) -> Option<String> {
@@ -89,6 +86,7 @@ impl ConfigManager {
                 .and_then(|providers| providers.get(&provider_id))
                 .is_none()
         {
+            super::check_provider_selection(&layers, &provider_id)?;
             return Err(ConfigManagerError::write(
                 ConfigWriteErrorCode::ConfigValidationError,
                 format!("Model provider `{provider_id}` is not configured."),
@@ -142,6 +140,7 @@ impl ConfigManager {
             // Local OSS built-ins cannot have configured provider tables.
             .filter(|id| !matches!(*id, OLLAMA_OSS_PROVIDER_ID | LMSTUDIO_OSS_PROVIDER_ID))
             .chain([OPENAI_PROVIDER_ID])
+            .filter(|id| layers.requirements_toml().allows_model_provider(id))
             .collect();
         let data = ids
             .into_iter()
@@ -228,16 +227,6 @@ pub(super) fn summarize_provider(
     }
 }
 
-pub(super) fn uses_builtin_auth(name: &str) -> bool {
-    matches!(
-        name,
-        OPENAI_PROVIDER_NAME
-            | AMAZON_BEDROCK_PROVIDER_NAME
-            | AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME
-            | GCP_PROVIDER_NAME
-    )
-}
-
 pub(super) fn writable_user_layer<'a>(
     layers: &'a ConfigLayerStack,
     overrides: &LoaderOverrides,
@@ -278,7 +267,8 @@ pub(super) fn field_is_writable(
     let Some(user) = writable_user_layer else {
         return false;
     };
-    if id.is_empty()
+    if layers.requirements_toml().allowed_model_providers.is_some()
+        || id.is_empty()
         || layers
             .requirements_toml()
             .model_providers

@@ -8,6 +8,7 @@ use codex_guardian_context::ContextProfile;
 use codex_guardian_context::ContextTarget;
 use codex_guardian_context::ConversationTranscriptConfig;
 use codex_guardian_context::ConversationTranscriptOptions;
+use codex_guardian_context::ElasticBudgetConfig;
 use codex_guardian_context::GuardianRootMessage;
 #[cfg(test)]
 use codex_guardian_context::MANUAL_APPROVAL_DEVELOPER_PREFIX;
@@ -15,6 +16,7 @@ use codex_guardian_context::PlannedAction;
 use codex_guardian_context::PreviousReviews;
 use codex_guardian_context::SectionError;
 use codex_guardian_context::SectionHistory;
+use codex_guardian_context::SectionHistoryItem;
 use codex_guardian_context::SectionInput;
 use codex_guardian_context::TranscriptCursor;
 use codex_guardian_context::TranscriptEntryLimits;
@@ -26,6 +28,7 @@ use codex_guardian_context::TranscriptSelection;
 use codex_guardian_context::TrustedTool;
 use codex_guardian_context::default_registry;
 use codex_guardian_context::prepare_async_context;
+use codex_history::RetainedContext;
 
 const DEFAULT_PROFILE: &ContextProfile = &ContextProfile::asynchronous();
 pub(crate) const MAX_MESSAGE_ENTRY_TOKENS: usize =
@@ -56,7 +59,7 @@ pub(crate) struct ContextInput<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TranscriptConfig {
     pub(crate) format: TranscriptFormat,
-    pub(crate) elastic: Option<codex_guardian_context::ElasticBudgetConfig>,
+    pub(crate) elastic: Option<ElasticBudgetConfig>,
     pub(crate) sources: Vec<TranscriptSource>,
     pub(crate) include_images: bool,
     pub(crate) max_message_entry_tokens: usize,
@@ -83,9 +86,11 @@ impl Default for TranscriptConfig {
 }
 
 impl TranscriptConfig {
-    pub(super) fn collect_context(
+    pub(super) fn collect_with_retained(
         &self,
         input: ContextInput<'_>,
+        retained_context: Option<&RetainedContext>,
+        exec_output_matches: impl Fn(&ResponseItem, &[String]) -> bool + Sync,
     ) -> Result<CollectedTranscript, SectionError> {
         let ContextInput {
             target,
@@ -101,7 +106,7 @@ impl TranscriptConfig {
             node_repl_images,
         } = input;
         let history_version = history.review_history_version();
-        let history = SnapshotHistory(history);
+        let history = SnapshotHistory(history, retained_context);
         let profile = ContextProfile {
             target: ContextTarget::Async,
             transcript_format: self.format,
@@ -125,11 +130,17 @@ impl TranscriptConfig {
                 },
             },
         };
+        let selected_tools = self
+            .elastic
+            .as_ref()
+            .map_or(&[][..], ElasticBudgetConfig::selected_exec_tools);
+        let select_exec_output =
+            |output: &ResponseItem| exec_output_matches(output, selected_tools);
         let context = default_registry().prepare(&SectionInput {
             target,
             history: &history,
             transcript: &profile.transcript,
-            is_selected_exec_output: None,
+            is_selected_exec_output: (!selected_tools.is_empty()).then_some(&select_exec_output),
             root_conversation,
             root_conversation_candidates,
             trusted_user_answers,
@@ -157,9 +168,9 @@ impl TranscriptConfig {
 /// Captured evidence stays typed until the owning conversation selects its delta.
 pub(super) struct CollectedTranscript {
     context: CollectedContext,
-    profile: ContextProfile,
+    pub(super) profile: ContextProfile,
     history_version: u64,
-    pub(super) elastic: Option<codex_guardian_context::ElasticBudgetConfig>,
+    pub(super) elastic: Option<ElasticBudgetConfig>,
 }
 
 impl CollectedTranscript {
@@ -198,21 +209,29 @@ impl CollectedTranscript {
     }
 }
 
-struct SnapshotHistory<'a>(&'a dyn ConversationHistorySnapshot);
+struct SnapshotHistory<'a>(
+    &'a dyn ConversationHistorySnapshot,
+    Option<&'a RetainedContext>,
+);
 
 impl SectionHistory for SnapshotHistory<'_> {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = codex_guardian_context::AudioTranscript<'a>> + Send + 'a> {
+        self.0.audio_transcripts_for(item, metadata)
+    }
+
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
-        self.0.retained_context()
+        self.1
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         self.0.review_items_with_sources()
     }
 

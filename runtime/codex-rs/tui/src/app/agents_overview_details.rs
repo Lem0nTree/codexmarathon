@@ -17,7 +17,7 @@ use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadStatus;
 use codex_protocol::ThreadId;
-use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use std::collections::HashMap;
@@ -40,7 +40,7 @@ pub(super) struct AgentsOverviewDetails {
     pub(super) latest_prompt: Option<String>,
     pub(super) lines: Vec<Line<'static>>,
     pub(super) usage_lines: Vec<Line<'static>>,
-    pub(super) last_message: Option<(String, AbsolutePathBuf)>,
+    pub(super) last_message: Option<(String, LegacyAppPathString)>,
 }
 
 pub(super) fn preview_text(text: &str) -> String {
@@ -72,10 +72,25 @@ impl App {
         thread_id: ThreadId,
         notification: &ServerNotification,
     ) {
-        if !self.agents_overview.threads.contains_key(&thread_id) {
+        if !self.threads.overview.threads.contains_key(&thread_id) {
             return;
         }
-        let activity = self.agents_overview.activity.entry(thread_id).or_default();
+        // An unopened Cloud stream can deliver text before the worker validates selection.
+        if let Some(owner) = self.backend_registry.owner(thread_id)
+            && self.backend_registry.is_cloud(owner)
+        {
+            let key = owner.thread(thread_id);
+            let channel = self.threads.thread_event_channels.get(&thread_id);
+            let view = self.thread_views.get(key);
+            let attached = channel.is_some_and(|c| match c.backend_id {
+                Some(id) => id == owner,
+                None => view.is_some_and(|v| v.receives_from(&c.store)),
+            });
+            if !attached && !self.threads.parked_stores.contains_key(&key) {
+                return;
+            }
+        }
+        let activity = self.threads.overview.activity.entry(thread_id).or_default();
         let changed = match notification {
             ServerNotification::ReasoningSummaryTextDelta(delta) => {
                 let had_header = activity
@@ -114,7 +129,7 @@ impl App {
                         ..
                     },
                 ..
-            }) if self.agents_overview.threads[&thread_id]
+            }) if self.threads.overview.threads[&thread_id]
                 .as_ref()
                 .is_some_and(|thread| thread.history_mode == ThreadHistoryMode::Legacy) =>
             {
@@ -163,11 +178,13 @@ impl App {
             let has_detail = ThreadId::from_string(&thread.id).is_ok_and(|id| match group {
                 AgentsOverviewGroup::NeedsYou => self.agents_overview_request_preview(id).is_some(),
                 AgentsOverviewGroup::Working => {
-                    self.thread_event_channels
+                    self.threads
+                        .thread_event_channels
                         .get(&id)
                         .is_none_or(|channel| channel.attachment() == ThreadEventAttachment::Live)
                         && self
-                            .agents_overview
+                            .threads
+                            .overview
                             .activity
                             .get(&id)
                             .and_then(|activity| activity.reasoning.as_ref())
@@ -189,7 +206,7 @@ impl App {
         let Ok(thread_id) = ThreadId::from_string(&source.id) else {
             return AgentsOverviewDetails::default();
         };
-        let channel = self.thread_event_channels.get(&thread_id);
+        let channel = self.threads.thread_event_channels.get(&thread_id);
         let is_child = source.id != root.id;
         if is_child {
             let name = source
@@ -221,7 +238,7 @@ impl App {
                 ThreadStatus::NotLoaded | ThreadStatus::Idle => {}
             }
         }
-        let activity = self.agents_overview.activity.get(&thread_id).filter(|_| {
+        let activity = self.threads.overview.activity.get(&thread_id).filter(|_| {
             channel.is_none_or(|channel| channel.attachment() == ThreadEventAttachment::Live)
         });
         if matches!(source.status, ThreadStatus::Active { .. })
@@ -236,13 +253,14 @@ impl App {
         }
         let last_message = activity
             .and_then(|activity| activity.last_message.as_ref())
-            .or_else(|| self.agents_overview.last_messages.get(&thread_id))
+            .or_else(|| self.threads.overview.last_messages.get(&thread_id))
             .filter(|message| !message.trim().is_empty())
             .map(|message| (message.clone(), source.cwd.clone()));
         let root_id = ThreadId::from_string(&root.id).ok();
         AgentsOverviewDetails {
             latest_prompt: root_id.and_then(|id| {
-                self.agents_overview
+                self.threads
+                    .overview
                     .activity
                     .get(&id)?
                     .latest_prompt
@@ -253,9 +271,9 @@ impl App {
                 .filter(|id| {
                     self.backend_registry
                         .owner(*id)
-                        .is_none_or(|owner| self.app_server_backend_id == Some(owner))
+                        .is_none_or(|owner| self.selected_backend_id() == owner)
                 })
-                .and_then(|id| self.agents_overview.usage.get(&id))
+                .and_then(|id| self.threads.overview.usage.get(&id))
                 .map(|usage| {
                     super::agents_overview_usage::usage_lines(
                         usage,
@@ -268,7 +286,8 @@ impl App {
     }
 
     fn agents_overview_request_preview(&self, thread_id: ThreadId) -> Option<String> {
-        self.agents_overview
+        self.threads
+            .overview
             .dispatched_requests
             .get(&thread_id)
             .and_then(|requests| {
@@ -278,6 +297,7 @@ impl App {
             })
             .or_else(|| {
                 let channel = self
+                    .threads
                     .thread_event_channels
                     .get(&thread_id)
                     .filter(|channel| channel.attachment() == ThreadEventAttachment::Live)?;

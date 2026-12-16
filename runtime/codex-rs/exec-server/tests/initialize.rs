@@ -15,7 +15,7 @@ use codex_exec_server_protocol::JSONRPCMessage;
 use codex_exec_server_protocol::JSONRPCResponse;
 use common::TEST_BUILD_COMMIT;
 use common::exec_server::ExecServerHarness;
-use common::exec_server::exec_server_with_env;
+use common::exec_server::exec_server;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -29,7 +29,8 @@ async fn exec_server_accepts_initialize(version: Option<&str>) -> anyhow::Result
     let bin_dir = package.path().join("bin");
     std::fs::create_dir(&bin_dir)?;
     let executable = bin_dir.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
-    codex_utils_cargo_bin::copy_executable(&std::env::current_exe()?, &executable)?;
+    let (helper, _) = common::current_test_binary_helper_paths()?;
+    codex_utils_cargo_bin::copy_executable(&helper, &executable)?;
     let manifest = package.path().join("codex-package.json");
     if let Some(version) = version {
         std::fs::write(
@@ -196,6 +197,7 @@ async fn discovery_prewarms_before_initialize_and_recovers_without_client_opt_in
         .send_request(
             CAPABILITIES_DISCOVER_V2_METHOD,
             serde_json::to_value(DiscoverV2CapabilitiesRequest {
+                force_reload: false,
                 cwd: info.cwd.context("startup cwd")?,
                 sandbox: None,
             })?,
@@ -218,11 +220,7 @@ async fn discovery_prewarms_before_initialize_and_recovers_without_client_opt_in
 /// Requests retain their wire-order initialization errors even when later handshake messages are pipelined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_server_rejects_pipelined_requests_before_initialized() -> anyhow::Result<()> {
-    let mut server = exec_server_with_env(
-        std::iter::empty::<(&str, &str)>(),
-        &["--concurrent-requests", "32"],
-    )
-    .await?;
+    let mut server = exec_server().await?;
     let before_initialize_id = server
         .send_request("environment/info", serde_json::json!({}))
         .await?;

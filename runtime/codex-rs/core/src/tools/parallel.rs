@@ -16,15 +16,21 @@ use crate::function_tool::OrCancelToolExt;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::tools::call_trace;
+use crate::tools::code_mode::PUBLIC_TOOL_NAME;
+use crate::tools::code_mode::WAIT_TOOL_NAME;
 use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallState;
 use crate::tools::context::ToolPayload;
 use crate::tools::lifecycle::notify_tool_aborted;
 use crate::tools::registry::AnyToolResult;
+use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolArgumentDiffConsumer;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
+use codex_analytics::IncompleteReason;
+use codex_analytics::IncompleteReason::Unclassified;
+use codex_analytics::IncompleteReason::UnsupportedOperation;
 use codex_direct_tool_timing::ToolAdmission;
 use codex_direct_tool_timing::ToolBatchTiming;
 use codex_direct_tool_timing::ToolGateTiming;
@@ -32,14 +38,14 @@ use codex_extension_api::ToolCallOutcome;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseInputItem;
-use codex_protocol::models::ToolResultMetadata;
+use codex_tool_call_id::ToolCallId;
 
 struct ToolCallTimingGuard {
     started_at: Option<Instant>,
     call_state: Arc<ToolCallState>,
     conversation_id: String,
     turn_id: String,
-    call_id: String,
+    call_id: ToolCallId,
     tool_name: codex_tools::ToolName,
     extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
 }
@@ -77,17 +83,25 @@ impl From<FunctionCallError> for ToolDispatchError {
     }
 }
 
-// Direct spawn and wait calls use this turn's tool time; child work stays on its own turn.
-// CodeMode and follow-up agent operations still lack runtime capture.
-fn direct_path_supported(tool_name: &codex_tools::ToolName, source: &ToolCallSource) -> bool {
-    !(matches!(source, ToolCallSource::CodeMode { .. })
-        || (tool_name.is_default_namespace()
-            && matches!(tool_name.name.as_str(),
-                crate::tools::code_mode::PUBLIC_TOOL_NAME | crate::tools::code_mode::WAIT_TOOL_NAME))
-        // Multi-agent tool namespaces can be overridden by the tool catalog.
-        || matches!(tool_name.name.as_str(), "send_input"
-            | "close_agent" | "resume_agent" | "list_agents"
-            | "followup_task" | "interrupt_agent" | "send_message"))
+// Follow-up agent operations lack runtime capture, even when invoked from Code Mode.
+// Preserve conservative invalidation for untrusted tools that collide with built-in names.
+fn tool_path_incomplete_reason(
+    tool_name: &codex_tools::ToolName,
+    registered_tool: Option<&RegisteredTool>,
+) -> Option<IncompleteReason> {
+    let trusted = registered_tool.is_some_and(|tool| tool.is_trusted);
+    match tool_name.name.as_str() {
+        PUBLIC_TOOL_NAME | WAIT_TOOL_NAME if tool_name.is_default_namespace() && !trusted => {
+            Some(Unclassified)
+        }
+        "send_input" | "close_agent" | "resume_agent" | "list_agents" | "followup_task"
+        | "interrupt_agent" | "stop_agent" | "send_message" => Some(if trusted {
+            UnsupportedOperation
+        } else {
+            Unclassified
+        }),
+        _ => None,
+    }
 }
 
 impl ToolCallRuntime {
@@ -135,7 +149,7 @@ impl ToolCallRuntime {
             .features
             .enabled(codex_features::Feature::FileBackedToolAudio);
         let recorder = self.session.services.executed_tool_calls.clone();
-        let item_id_generator = Arc::clone(&self.session.item_id_generator);
+        let context_ids = self.session.context_ids.clone();
         let recorded_call = recorder.prepare_direct_call(&call, &source, &self.step_context);
         let step_context = Arc::clone(&self.step_context);
         let call_state = Arc::new(ToolCallState::default());
@@ -152,10 +166,8 @@ impl ToolCallRuntime {
                 recorded_call.filter(|(_, recording)| recording.strong_count() > 0);
             let mut response = match result {
                 Ok(result) => {
-                    if let Some((call, _)) = recorded_call.as_mut()
-                        && let Some(metadata) = result.result.tool_result_metadata()
-                    {
-                        call.set_tool_result_metadata(ToolResultMetadata::new(metadata));
+                    if let Some((call, _)) = recorded_call.as_mut() {
+                        call.set_tool_result_metadata(result.result.tool_result_metadata());
                     }
                     result.into_response(file_backed_tool_audio)
                 }
@@ -170,11 +182,7 @@ impl ToolCallRuntime {
                     .get_or_insert_default()
                     .delivered_assistant_message = Some(text.clone());
             }
-            recorder.attach_direct_call_to_output(
-                &mut response.item,
-                recorded_call,
-                &item_id_generator,
-            );
+            recorder.attach_direct_call_to_output(&mut response.item, recorded_call, &context_ids);
             Ok(response)
         }
     }
@@ -195,17 +203,22 @@ impl ToolCallRuntime {
         {
             return Either::Left(std::future::ready(Err(err)));
         }
-        let message_admission =
-            super::user_messaging::admit_code_mode_send(&self.session, &source, &call.tool_name);
-        self.session
-            .services
-            .executed_tool_calls
-            .record_tool_call(&call, &source, &step_context);
+        let registered_tool = step_context.tool_router.registered_tool(&call.tool_name);
+        let message_admission = super::user_messaging::admit_code_mode_send(
+            &self.session,
+            &source,
+            &call.tool_name,
+            registered_tool,
+        );
+        self.session.services.executed_tool_calls.record_tool_call(
+            &self.session,
+            &call,
+            &source,
+            &step_context,
+        );
         let router = &step_context.tool_router;
         let supports_parallel = router.tool_supports_parallel(&call);
-        let tool_runtime = router
-            .registered_tool(&call.tool_name)
-            .map(|tool| Arc::clone(&tool.runtime));
+        let tool_runtime = registered_tool.map(|tool| Arc::clone(&tool.runtime));
         let finishes_on_cancellation = tool_runtime
             .as_ref()
             .is_some_and(|runtime| runtime.finishes_on_cancellation());
@@ -216,19 +229,19 @@ impl ToolCallRuntime {
         let lock = Arc::clone(&self.parallel_execution);
         let invocation_cancellation_token = cancellation_token.clone();
         let started = Instant::now();
-        if turn
-            .config
-            .features
-            .enabled(codex_features::Feature::CriticalPathTiming)
-            && !direct_path_supported(
-                &tool_runtime
-                    .as_ref()
-                    .map_or_else(|| call.tool_name.clone(), |runtime| runtime.tool_name()),
-                &source,
-            )
+        let reason = tool_path_incomplete_reason(&call.tool_name, registered_tool);
+        if let Some(reason) = reason
+            && turn
+                .config
+                .features
+                .enabled(codex_features::Feature::CriticalPathTiming)
         {
-            turn.turn_timing_state.invalidate_critical_path();
+            turn.turn_timing_state.invalidate_critical_path(&[reason]);
         }
+        // Only ambiguous nested operations need to signal a later waiting turn.
+        let nested_blocker = reason
+            .filter(|_| matches!(source, ToolCallSource::CodeMode { .. }))
+            .map(|reason| session.services.critical_path_blockers.start(reason));
         let work_timing = self.timing.and_then(|timing| match &source {
             ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage => {
                 let work = turn
@@ -243,6 +256,9 @@ impl ToolCallRuntime {
                     );
                 Some((timing.gate, work))
             }
+            // Exec and wait are direct stages, each ending on return (including yield).
+            // Nested calls can outlive either stage. Timing them would charge background
+            // work or count time already included in the outer stage twice.
             ToolCallSource::CodeMode { .. } => None,
         });
         let mut tool_call_timing_guard = ToolCallTimingGuard::capture(
@@ -308,6 +324,7 @@ impl ToolCallRuntime {
 
         let mut dispatch_handle = AbortOnDropHandle::new(tokio::spawn(
             async move {
+                let _nested_blocker = nested_blocker;
                 let _message_admission = message_admission?;
                 // A response replayed after settlement can already have exhausted the budget.
                 // Record its denial without waiting for a handler that will never start.
@@ -356,7 +373,7 @@ impl ToolCallRuntime {
                 }
                 // Publish the completed path before releasing the admission lock,
                 // including when cancellation drops the handler future.
-                let _admitted_timing = work_timing.map(|(gate, work)| {
+                let admitted_timing = work_timing.map(|(gate, work)| {
                     gate.admit(
                         work,
                         if supports_parallel {
@@ -365,6 +382,18 @@ impl ToolCallRuntime {
                             ToolAdmission::Exclusive
                         },
                         admission_started,
+                    )
+                });
+                let code_mode_stage = (admitted_timing.is_some()
+                    && dispatch_tool_name.is_default_namespace()
+                    && matches!(
+                        dispatch_tool_name.name.as_str(),
+                        PUBLIC_TOOL_NAME | WAIT_TOOL_NAME
+                    ))
+                .then(|| {
+                    session.services.critical_path_blockers.observe(
+                        &turn.turn_timing_state,
+                        session.services.elicitations.tool_results.subscribe(),
                     )
                 });
                 let result = router
@@ -378,7 +407,8 @@ impl ToolCallRuntime {
                         Arc::clone(&dispatch_call_state),
                     )
                     .await;
-                drop(_admitted_timing);
+                drop(code_mode_stage);
+                drop(admitted_timing);
                 drop(guard);
                 // The sampling loop collects results in order only after its stream ends.
                 // Record readiness here, before either caller encodes or collects the result.
@@ -483,15 +513,16 @@ impl ToolCallRuntime {
 
     fn failure_response(call: ToolCall, err: FunctionCallError) -> ResponseInputItem {
         let message = err.to_string();
+        let call_id = call.call_id.into();
         match call.payload {
             ToolPayload::ToolSearch { .. } => ResponseInputItem::ToolSearchOutput {
-                call_id: call.call_id,
+                call_id,
                 status: "completed".to_string(),
                 execution: "client".to_string(),
                 tools: Vec::new(),
             },
             ToolPayload::Custom { .. } => ResponseInputItem::CustomToolCallOutput {
-                call_id: call.call_id,
+                call_id,
                 name: None,
                 output: codex_protocol::models::FunctionCallOutputPayload {
                     body: codex_protocol::models::FunctionCallOutputBody::Text(message),
@@ -499,7 +530,7 @@ impl ToolCallRuntime {
                 },
             },
             _ => ResponseInputItem::FunctionCallOutput {
-                call_id: call.call_id,
+                call_id,
                 output: codex_protocol::models::FunctionCallOutputPayload {
                     body: codex_protocol::models::FunctionCallOutputBody::Text(message),
                     success: Some(false),
@@ -513,20 +544,16 @@ impl ToolCallRuntime {
     }
 
     fn stopped_response(call: &ToolCall, stop: ToolAbort) -> AnyToolResult {
-        let message = match stop {
-            ToolAbort::BeforeDispatch => "aborted before dispatch".to_string(),
-            ToolAbort::User(secs)
-                if call.tool_name.is_default_namespace()
-                    && call.tool_name.name == "exec_command" =>
-            {
-                format!("Wall time: {secs:.1} seconds\naborted by user")
-            }
-            ToolAbort::User(secs) => format!("aborted by user after {secs:.1}s"),
+        let output = match stop {
+            ToolAbort::BeforeDispatch => AbortedToolOutput {
+                message: "aborted before dispatch".to_string(),
+            },
+            ToolAbort::User(secs) => AbortedToolOutput::by_user(&call.tool_name, secs),
         };
         AnyToolResult {
             call_id: call.call_id.clone(),
             payload: call.payload.clone(),
-            result: Box::new(AbortedToolOutput { message }),
+            result: Box::new(output),
             post_tool_use_payload: None,
         }
     }
@@ -658,44 +685,56 @@ mod tests {
     use codex_protocol::models::FunctionCallOutputBody;
     use codex_protocol::models::FunctionCallOutputPayload;
     use codex_protocol::openai_models::ToolMode;
+    use codex_tools::ToolName;
     use pretty_assertions::assert_eq;
     use tokio::sync::Notify;
     use tracing_test::internal::MockWriter;
 
     #[test]
-    fn direct_tool_support_follows_namespace_resolution() {
-        let handler = crate::tools::multi_agent_tool::multi_agent_v2_handler(
-            crate::tools::handlers::multi_agents_v2::WaitAgentHandler::default(),
-            Some("custom_collaboration"),
-            /*description_override*/ None,
-            /*parameters_override*/ None,
-        );
-        let registry = ToolRegistry::from_tools([handler]);
-        let registered = registry
-            .registered_tool(&codex_tools::ToolName::namespaced(
-                "custom_collaboration",
-                "wait_agent",
-            ))
-            .unwrap();
-        assert!(direct_path_supported(
-            &registered.runtime.tool_name(),
-            &ToolCallSource::Direct
-        ));
-        for name in [
-            crate::tools::code_mode::PUBLIC_TOOL_NAME,
-            crate::tools::code_mode::WAIT_TOOL_NAME,
-            "followup_task",
-            "send_message",
+    fn tool_path_invalidation_respects_trust_and_namespace() {
+        for (name, builtin, expected) in [
+            (ToolName::plain(PUBLIC_TOOL_NAME), true, None),
+            (ToolName::plain(WAIT_TOOL_NAME), true, None),
+            (
+                ToolName::plain(WAIT_TOOL_NAME).with_default_namespace(),
+                false,
+                Some(Unclassified),
+            ),
+            (
+                ToolName::namespaced("custom_collaboration", "wait_agent"),
+                true,
+                None,
+            ),
+            (
+                ToolName::namespaced("custom_collaboration", "send_message"),
+                true,
+                Some(UnsupportedOperation),
+            ),
+            (
+                ToolName::namespaced("mcp__chat", "send_message"),
+                false,
+                Some(Unclassified),
+            ),
+            (ToolName::namespaced("mcp", "wait"), false, None),
         ] {
-            assert!(!direct_path_supported(
-                &codex_tools::ToolName::plain(name).with_default_namespace(),
-                &ToolCallSource::Direct
-            ));
+            let mut registry = ToolRegistry::default();
+            let handler = ImmediateHandler {
+                tool_name: name.clone(),
+                supports_parallel: false,
+                calls: AtomicUsize::default(),
+            };
+            if builtin {
+                registry.add(handler);
+            } else {
+                assert!(registry.register_external(Arc::new(handler)));
+            }
+            let registered = registry.registered_tool(&name).unwrap();
+            assert_eq!(
+                tool_path_incomplete_reason(&name, Some(registered)),
+                expected,
+                "{name}"
+            );
         }
-        assert!(direct_path_supported(
-            &codex_tools::ToolName::namespaced("mcp", "exec"),
-            &ToolCallSource::Direct
-        ));
     }
 
     #[test]
@@ -712,7 +751,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             let call = ToolCall {
                 tool_name: codex_tools::ToolName::plain("test_tool"),
-                call_id: "call-1".to_string(),
+                call_id: "call-1".into(),
                 payload: ToolPayload::Function {
                     arguments: "{}".to_string(),
                 },
@@ -767,7 +806,7 @@ mod tests {
         tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
             let call = ToolCall {
                 tool_name: codex_tools::ToolName::plain("exec"),
-                call_id: "call-1".to_string(),
+                call_id: "call-1".into(),
                 payload: ToolPayload::Custom {
                     input: "text('ready')".to_string(),
                 },
@@ -797,8 +836,8 @@ mod tests {
         });
     }
 
-    #[test_case::test_case(false, false; "ordinary_capture_disabled")]
-    #[test_case::test_case(false, true; "ordinary_capture_enabled")]
+    #[test_case::test_case(false, false; "code_mode_wait_capture_disabled")]
+    #[test_case::test_case(false, true; "code_mode_wait_capture_enabled")]
     #[test_case::test_case(true, false; "dynamic_capture_disabled")]
     #[test_case::test_case(true, true; "dynamic_capture_enabled")]
     #[tokio::test]
@@ -840,26 +879,25 @@ mod tests {
             .await;
         let session = Arc::new(session);
         let turn_context = Arc::new(turn_context);
-        let tool_name = codex_tools::ToolName::plain("test_tool");
         let handler: Arc<dyn CoreToolRuntime> = if dynamic {
             Arc::new(
                 crate::tools::handlers::DynamicToolHandler::new(
                     &codex_protocol::dynamic_tools::DynamicToolFunctionSpec {
-                        name: tool_name.name.clone(),
+                        name: "test_tool".into(),
                         description: "test".to_string(),
                         input_schema: serde_json::json!({"type": "object"}),
+                        output_schema: None,
                         defer_loading: false,
                     },
                 )
                 .expect("dynamic handler"),
             )
         } else {
-            Arc::new(ImmediateHandler {
-                tool_name: tool_name.clone(),
-                supports_parallel: false,
-                calls: AtomicUsize::default(),
-            })
+            Arc::new(crate::tools::code_mode::CodeModeWaitHandler::new(
+                /*description_override*/ None, /*parameters_override*/ None,
+            ))
         };
+        let tool_name = handler.tool_name();
         let step_context = StepContext::for_test(Arc::clone(&turn_context));
         let router = Arc::new(ToolRouter::from_parts(
             ToolRegistry::from_tools([handler]),
@@ -890,7 +928,7 @@ mod tests {
         let cancellation_token = CancellationToken::new();
         let call = ToolCall {
             tool_name,
-            call_id: "call-1".to_string(),
+            call_id: "call-1".into(),
             payload: ToolPayload::Function {
                 arguments: "{}".to_string(),
             },
@@ -907,7 +945,10 @@ mod tests {
             .expect("cancelled tool call should produce a response");
 
         assert_eq!(
-            batch.and_then(|batch| batch.completed()).is_some(),
+            batch
+                .and_then(|batch| batch.completed())
+                .and_then(|work| work.path)
+                .is_some(),
             critical_path_timing,
             "capture requires its own gate and must finish before cancellation returns"
         );
@@ -986,10 +1027,7 @@ mod tests {
             })
         }
 
-        fn handle<'a>(&'a self, _invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-        where
-            ToolInvocation: 'a,
-        {
+        fn handle(&self, _invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Box::pin(async {
                 Ok(
@@ -1096,7 +1134,7 @@ mod tests {
         let cancellation_token = CancellationToken::new();
         let call = ToolCall {
             tool_name,
-            call_id: "call-1".to_string(),
+            call_id: "call-1".into(),
             payload: ToolPayload::Function {
                 arguments: "{}".to_string(),
             },
@@ -1106,11 +1144,11 @@ mod tests {
 
         let queued_call = ToolCall {
             tool_name: queued_name,
-            call_id: "call-2".to_string(),
+            call_id: "call-2".into(),
             ..call.clone()
         };
         let held_call = ToolCall {
-            call_id: "held-at-start".to_string(),
+            call_id: "held-at-start".into(),
             ..call.clone()
         };
         let response = runtime
@@ -1128,7 +1166,7 @@ mod tests {
         let gate = Arc::clone(&queued_runtime.parallel_execution);
         assert!(gate.try_read().is_ok());
         let expected_abort = ResponseInputItem::FunctionCallOutput {
-            call_id: queued_call.call_id.clone(),
+            call_id: queued_call.call_id.to_string(),
             output: FunctionCallOutputPayload {
                 body: FunctionCallOutputBody::Text("aborted before dispatch".to_string()),
                 success: None,

@@ -48,10 +48,13 @@ async fn pending_request(
         previous_reviews: None,
         trusted_tool: None,
         trusted_skill_paths: &[],
-        node_repl_images: None,
+        // Enable transcript image collection, as in production, with no extra REPL images.
+        node_repl_images: Some(&[]),
     })?;
     let (ready, score) = tokio::sync::oneshot::channel();
-    let authorization = ScoreAuthorization::current(&thread, &Default::default()).await;
+    let authorization = ScoreAuthorization::current(&thread, &Default::default())
+        .await
+        .expect("read Guardian authorization");
     let pending_score = PendingScore {
         progress: Arc::clone(
             &ConversationBackend::for_turn(
@@ -67,6 +70,11 @@ async fn pending_request(
     Ok((
         ConversationRequest {
             evidence,
+            max_input_tokens: thread
+                .thread_extension_data()
+                .get::<LunaSampler>()
+                .expect("test sampler")
+                .max_input_tokens(),
             reset_token_limit: config.async_classifier_conversation_token_limit,
             authorization,
             thread,
@@ -84,6 +92,10 @@ async fn pending_request(
     ))
 }
 
+const SOFT_LIMIT: i64 = 100_000;
+const ABOVE_SOFT_LIMIT: i64 = 101_000;
+const BELOW_SOFT_LIMIT: i64 = 2_000;
+
 #[test_case::test_case(ContextBudgeting::Fixed; "fixed")]
 #[test_case::test_case(ContextBudgeting::Elastic; "elastic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -96,11 +108,18 @@ async fn configured_reset_limit_rebuilds_history_without_rejecting_fresh_evidenc
 
     skip_if_no_network!(Ok(()));
     let elastic = budgeting == ContextBudgeting::Elastic;
-    for (limit, reused) in [(1, false), (100_000, true)] {
+    let large_entry = "evidence ".repeat(/*n*/ 6_000);
+    for (limit, tokens, entry, reused) in [
+        (1, 0, None, false),
+        (1, ABOVE_SOFT_LIMIT, None, true),
+        (SOFT_LIMIT, 0, None, true),
+        (SOFT_LIMIT, ABOVE_SOFT_LIMIT, None, true),
+        (SOFT_LIMIT, ABOVE_SOFT_LIMIT, Some(large_entry), true),
+    ] {
         let server = responses::start_mock_server().await;
         let fixture = GuardianFailureFixture::with_config(&format!(
-            "[features]\nguardianv2_decisions_comparison = true\n[features.guardianv2]\nasync_classifier_mode = 'conversation'\nasync_classifier_conversation_token_limit = {limit}\nasync_elastic_budgeting = {elastic}\n{}",
-            core_test_support::guardian::async_elastic_sections_toml(),
+            "[features]\nguardianv2_decisions_comparison = true\n[features.guardianv2]\nasync_classifier_mode = 'conversation'\nasync_classifier_conversation_token_limit = {limit}\nsync_elastic_budgeting = true\nasync_elastic_budgeting = {elastic}\n{}",
+            core_test_support::guardian::elastic_sections_toml(),
         ))
         .await?;
         let store = fixture.test.codex.thread_extension_data();
@@ -118,7 +137,7 @@ async fn configured_reset_limit_rebuilds_history_without_rejecting_fresh_evidenc
         let backend = ConversationBackend::for_turn(store, store).unwrap();
         let events = responses::sse(vec![
             ev_assistant_message("score", "low"),
-            ev_completed("score"),
+            responses::ev_completed_with_tokens("score", tokens),
         ]);
         let mock = responses::mount_sse_sequence(&server, vec![events; 2]).await;
         let (finish_decisions, decisions_gate) = tokio::sync::oneshot::channel();
@@ -136,6 +155,15 @@ async fn configured_reset_limit_rebuilds_history_without_rejecting_fresh_evidenc
             format!("{}/v1/responses", decisions_server.uri()),
             /*auth_context*/ None,
         )?);
+        if let Some(entry) = entry {
+            // The fresh review truncates this entry. The next delta starts past it.
+            let mut event = ev_assistant_message("large", &entry);
+            fixture
+                .test
+                .codex
+                .inject_response_items(vec![serde_json::from_value(event["item"].take())?])
+                .await?;
+        }
         let (mut request, score) = pending_request(&fixture, "parent").await?;
         request.metrics = Some(metrics.clone());
         let reservation = backend.reserve(|| 0).1.unwrap();
@@ -245,6 +273,147 @@ async fn configured_reset_limit_rebuilds_history_without_rejecting_fresh_evidenc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn soft_reset_uses_latest_usage_but_bounds_growth_from_the_fresh_request() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let fixture = GuardianFailureFixture::new().await?;
+    let store = fixture.test.codex.thread_extension_data();
+    let mut user = user_instruction("Review this screenshot.");
+    let ResponseItem::Message { content, .. } = &mut user else {
+        unreachable!("user instruction is a message");
+    };
+    content.push(ContentItem::InputImage {
+        image: ImageReference::File {
+            file_id: "file_screenshot".to_owned(),
+        },
+        detail: None,
+    });
+    fixture.test.codex.inject_response_items(vec![user]).await?;
+
+    let server = responses::start_mock_server().await;
+    let backend = ConversationBackend::new(
+        Arc::new(LunaSampler::new(sampler_config(server.uri()))),
+        /*revision*/ 0,
+        /*metrics*/ None,
+    );
+    // A 2k report beats the 10k image reservation. Crossing the limit on a
+    // continuation still resets. Only the fresh 150k request gets room to grow,
+    // and the next two completions must not move its 170k ceiling.
+    // Request, soft limit, reported total after completion, expected prior scores.
+    let checks = [
+        ("seed", 8_000, 2_000, &[] as &[&str]),
+        ("continued", 8_000, 100_000, &["seed"]),
+        ("oversized", 100_000, 150_000, &[]),
+        ("first_delta", 100_000, 160_000, &["oversized"]),
+        (
+            "second_delta",
+            100_000,
+            169_999,
+            &["oversized", "first_delta"],
+        ),
+        // The rebuild sets a new ceiling of 130k.
+        ("rebuilt", 100_000, 110_000, &[]),
+        ("new_delta", 100_000, 130_000, &["rebuilt"]),
+        ("rebuilt_again", 100_000, 120_000, &[]),
+        // An extension needs a usage report on every continuation.
+        ("missing", 100_000, 0, &["rebuilt_again"]),
+        ("at_hard_limit", 100_000, 200_000, &[]),
+        // The reported prefix now fills the hard budget.
+        ("no_room", 100_000, 0, &[]),
+        // Missing usage falls back to the image reservation.
+        ("fallback", 8_000, 0, &[]),
+    ];
+    let events = checks.map(|(id, _, tokens, _)| {
+        responses::sse(vec![
+            ev_assistant_message(id, "low"),
+            responses::ev_completed_with_tokens(id, tokens),
+        ])
+    });
+    let mock = responses::mount_sse_sequence(&server, Vec::from(events)).await;
+    for (id, limit, _, _) in checks {
+        let (mut request, score) = pending_request(&fixture, id).await?;
+        request.reset_token_limit = limit;
+        request.max_input_tokens = 200_000;
+        let (index, reservation) =
+            backend.reserve(|| observe_unscored_call(&backend.progress, store));
+        request.pending_score.progress = Arc::clone(&backend.progress);
+        request.pending_score.index = index;
+        reservation?.prepare(request).await.unwrap().run().await;
+        assert_eq!(score.await??, "low");
+    }
+
+    let retained_scores = mock
+        .requests()
+        .into_iter()
+        .map(|request| {
+            request
+                .input()
+                .into_iter()
+                .filter(|item| item["role"] == "assistant")
+                .map(|item| item["id"].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(retained_scores, checks.map(|(_, _, _, expected)| expected));
+    fixture.test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[test_case::test_case(ABOVE_SOFT_LIMIT; "growth above the soft limit")]
+#[test_case::test_case(BELOW_SOFT_LIMIT; "ordinary reuse below the soft limit")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_window_eviction_preserves_the_committed_prefix(tokens: i64) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let fixture = GuardianFailureFixture::with_config(
+        "[features.guardianv2.transcript]\nmax_recent_non_user_entries = 4\n",
+    )
+    .await?;
+    let store = fixture.test.codex.thread_extension_data();
+    let server = responses::start_mock_server().await;
+    let backend = ConversationBackend::new(
+        Arc::new(LunaSampler::new(sampler_config(server.uri()))),
+        /*revision*/ 0,
+        /*metrics*/ None,
+    );
+    let events = ["seed", "next"].map(|id| {
+        responses::sse(vec![
+            ev_assistant_message(id, "low"),
+            responses::ev_completed_with_tokens(id, tokens),
+        ])
+    });
+    let mock = responses::mount_sse_sequence(&server, Vec::from(events)).await;
+    // The full window evicts A and B together. The delta starts at B and evicts B and C.
+    for (id, entries) in [("seed", "A"), ("next", "BCDEF")] {
+        let items = entries
+            .chars()
+            .map(|label| {
+                let mut call = responses::ev_function_call(
+                    &label.to_string(),
+                    "read_file",
+                    &format!("evidence-{label}"),
+                );
+                serde_json::from_value(call["item"].take())
+            })
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        fixture.test.codex.inject_response_items(items).await?;
+        let (mut request, score) = pending_request(&fixture, id).await?;
+        let (index, reservation) =
+            backend.reserve(|| observe_unscored_call(&backend.progress, store));
+        request.pending_score.progress = Arc::clone(&backend.progress);
+        request.pending_score.index = index;
+        reservation?.prepare(request).await.unwrap().run().await;
+        assert_eq!(score.await??, "low");
+    }
+    let texts = mock.requests()[1].message_input_texts("user");
+    let evidence = texts
+        .iter()
+        .filter_map(|text| text.split_once("evidence-").map(|(_, label)| label.trim()))
+        .collect::<Vec<_>>();
+    assert_eq!(evidence, ["A", "D", "E", "F"]);
+    fixture.test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn policy_revisions_keep_separate_classifier_history() -> Result<()> {
     skip_if_no_network!(Ok(()));
     const OLD_SCORE: &str = "old-policy-score";
@@ -292,6 +461,88 @@ async fn policy_revisions_keep_separate_classifier_history() -> Result<()> {
         })
         .collect::<Vec<_>>();
     assert_eq!(retained_outputs, [vec![], vec![], vec![OLD_SCORE]]);
+    fixture.test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_transcript_sources_rebuilds_classifier_history() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let fixture = GuardianFailureFixture::new().await?;
+    let store = fixture.test.codex.thread_extension_data();
+    let server = responses::start_mock_server().await;
+    let events = ["seed", "next"]
+        .map(|id| responses::sse(vec![ev_assistant_message(id, "low"), ev_completed(id)]));
+    let mock = responses::mount_sse_sequence(&server, Vec::from(events)).await;
+    let backend = ConversationBackend::new(
+        Arc::new(LunaSampler::new(sampler_config(server.uri()))),
+        /*revision*/ 0,
+        /*metrics*/ None,
+    );
+    let mut first = responses::ev_function_call("a", "read_file", r#"{"path":"a"}"#);
+    let mut second = responses::ev_function_call("b", "read_file", r#"{"path":"b"}"#);
+    let history = vec![
+        serde_json::from_value(first["item"].take())?,
+        ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: Some("a".to_owned()),
+            name: None,
+            namespace: None,
+            output: FunctionCallOutputPayload::from_text("contents of a".to_owned()),
+            internal_chat_message_metadata_passthrough: None,
+        },
+        serde_json::from_value(second["item"].take())?,
+    ];
+    fixture.test.codex.inject_response_items(history).await?;
+
+    // A classifier catalog refresh can enable outputs without changing the parent model or history.
+    let config = store.get::<GuardianV2Config>().unwrap();
+    for sources in [
+        vec!["tool_calls".into()],
+        vec!["tool_calls".into(), "tool_outputs".into()],
+    ] {
+        let model = GuardianV2ModelConfig {
+            transcript: Some(GuardianV2TranscriptModelConfig {
+                sources: Some(sources),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.insert(config.with_model_defaults(Some(&model)).unwrap());
+        let (mut request, score) = pending_request(&fixture, "parent").await?;
+        let (index, reservation) =
+            backend.reserve(|| observe_unscored_call(&backend.progress, store));
+        request.pending_score.progress = Arc::clone(&backend.progress);
+        request.pending_score.index = index;
+        reservation?.prepare(request).await.unwrap().run().await;
+        assert_eq!(score.await??, "low");
+    }
+
+    let evidence = mock
+        .requests()
+        .into_iter()
+        .map(|request| {
+            request
+                .message_input_texts("user")
+                .into_iter()
+                .filter(|text| text.contains("tool read_file "))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        evidence,
+        [
+            vec![
+                "[1] tool read_file call: {\"path\":\"a\"}\n",
+                "[2] tool read_file call: {\"path\":\"b\"}\n"
+            ],
+            vec![
+                "[1] tool read_file call: {\"path\":\"a\"}\n",
+                "[2] tool read_file result: contents of a\n",
+                "[3] tool read_file call: {\"path\":\"b\"}\n"
+            ],
+        ]
+    );
     fixture.test.codex.shutdown_and_wait().await?;
     Ok(())
 }
@@ -712,7 +963,9 @@ async fn delayed_classification_skips_after_newer_score_and_history_complete() -
     let history = fixture.test.codex.conversation_history_snapshot().await;
     let observe = |call_id, permissions| {
         fixture.registry.tool_lifecycle_contributors()[0].on_tool_start(ToolStartInput {
+            sampling_model: "gpt-5.5",
             serving_assessment: None,
+            guardian_probe: Some(true),
             permissions,
             session_store: &fixture.session_store,
             thread_store: store,

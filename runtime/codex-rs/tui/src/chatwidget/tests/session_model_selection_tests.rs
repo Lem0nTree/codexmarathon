@@ -3,7 +3,34 @@
 use super::*;
 
 #[tokio::test]
+async fn existing_thread_picker_saves_only_a_model_switch() {
+    let (mut chat, mut rx, _) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    handle_turn_started(&mut chat, "turn-1");
+    chat.open_reasoning_popup(get_available_model(&chat, "gpt-5.5"));
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    insta::assert_snapshot!(popup.trim_end().lines().last().unwrap().trim(), @"enter session · esc back");
+    while rx.try_recv().is_ok() {}
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv().unwrap(), AppEvent::SelectSessionModel { .. });
+
+    chat.open_reasoning_popup(get_available_model(&chat, "gpt-5.6-terra"));
+    while rx.try_recv().is_ok() {}
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv().unwrap(), AppEvent::ApplyModelSelection { .. });
+}
+
+#[tokio::test]
 async fn session_model_selection_accepts_final_choices_without_saving() {
+    check_session_selection(/*alternate_provider*/ false).await;
+}
+
+#[tokio::test]
+async fn enter_on_an_alternate_provider_only_changes_the_session() {
+    check_session_selection(/*alternate_provider*/ true).await;
+}
+
+async fn check_session_selection(alternate_provider: bool) {
     for picker in [
         "auto",
         "single",
@@ -31,6 +58,14 @@ async fn session_model_selection_accepts_final_choices_without_saving() {
         if picker == "default_only" {
             preset.supported_reasoning_efforts.clear();
         }
+        if alternate_provider {
+            chat.set_model_provider("alternate");
+            Arc::make_mut(&mut chat.model_catalog).set_models(vec![preset.clone()]);
+            if picker == "default_only" {
+                let plan = collaboration_modes::plan_mask(&chat.model_catalog).expect("Plan mode");
+                chat.set_collaboration_mask(plan);
+            }
+        }
         match picker {
             "auto" | "single" | "default_only" => chat.open_model_popup_with_presets(vec![preset]),
             "max" | "ultra" => chat.open_advanced_reasoning_popup(preset),
@@ -47,8 +82,27 @@ async fn session_model_selection_accepts_final_choices_without_saving() {
             _ => unreachable!(),
         }
         while rx.try_recv().is_ok() {}
-        chat.handle_key_event(KeyEvent::from(KeyCode::Char('s')));
-        let selected = rx.try_recv().expect("session-only selection");
+        if alternate_provider {
+            let popup = render_bottom_popup(&chat, /*width*/ 80);
+            assert!(
+                popup.contains("Changes apply only to this session."),
+                "{popup}"
+            );
+            assert!(popup.contains("enter session"), "{popup}");
+            if picker == "single" {
+                assert_chatwidget_snapshot!("alternate_provider_model_picker", popup);
+            }
+            chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        } else {
+            chat.handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+        }
+        let mut selected = rx.try_recv().expect("session-only selection");
+        if let AppEvent::OpenReasoningPopup { model } = selected {
+            chat.open_reasoning_popup(model);
+            selected = std::iter::from_fn(|| rx.try_recv().ok())
+                .find(|event| !matches!(event, AppEvent::SettingsSelectionClosed))
+                .expect("single-effort selection");
+        }
         assert_matches!(selected, AppEvent::SelectSessionModel { model, effort: selected_effort, service_tier: None }
             if model == expected_model && selected_effort.as_ref() == Some(&effort));
         assert!(chat.bottom_pane.no_modal_or_popup_active(), "{picker}");
@@ -119,7 +173,7 @@ async fn model_settings_only_command_accepts_the_current_hidden_model() {
     chat.thread_id = Some(ThreadId::new());
     let mut preset = get_available_model(&chat, "gpt-5.5");
     preset.show_in_picker = false;
-    chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![preset]));
+    set_test_model_catalog(&mut chat, vec![preset]);
 
     chat.handle_model_command_args("--reasoning high --speed standard");
 
@@ -137,6 +191,46 @@ async fn model_settings_only_command_accepts_the_current_hidden_model() {
             AppEvent::SelectSessionModel { .. } | AppEvent::AstraSelectedFromModelPicker { .. }
         ))
     );
+}
+
+#[tokio::test]
+async fn model_speed_completion_and_submission_follow_the_target_model() {
+    let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.4")).await;
+    chat.thread_id = Some(ThreadId::new());
+    set_fast_mode_test_catalog(&mut chat);
+    Arc::make_mut(&mut chat.model_catalog).models_mut()[1]
+        .service_tiers
+        .push(codex_protocol::openai_models::ModelServiceTier {
+            id: "flex".into(),
+            name: "Flex".into(),
+            description: String::new(),
+        });
+    chat.set_feature_enabled(Feature::FastMode, /*enabled*/ true);
+
+    chat.bottom_pane
+        .set_composer_text("/model --speed=".into(), vec![], vec![]);
+    let popup = normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 60));
+    chat.handle_model_command_args("--speed=flex");
+    let errors = drain_insert_history(&mut events);
+    let error = lines_to_single_string(&errors[0]);
+    insta::assert_snapshot!("model_speed_choices", format!("{popup}\n{error}"));
+
+    chat.bottom_pane
+        .set_composer_text("/model gpt-5.2 --speed=f".into(), vec![], vec![]);
+    chat.handle_key_event(KeyCode::Tab.into());
+    assert_eq!(
+        chat.bottom_pane.composer_text(),
+        "/model gpt-5.2 --speed=flex"
+    );
+    chat.handle_model_command_args("gpt-5.2 --speed=flex");
+    assert_matches!(events.try_recv(), Ok(AppEvent::SelectSessionModel {
+        model, service_tier: Some(tier), ..
+    }) if model == "gpt-5.2" && tier == "flex");
+
+    chat.bottom_pane
+        .set_composer_text("/model gpt-5.2 --speed=f".into(), vec![], vec![]);
+    chat.clear_account_models();
+    assert!(chat.bottom_pane.no_modal_or_popup_active());
 }
 
 #[tokio::test]

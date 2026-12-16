@@ -5,7 +5,6 @@ use codex_protocol::protocol::ConversationTextRole;
 use codex_protocol::protocol::RealtimeAudioFrame as CoreRealtimeAudioFrame;
 use codex_protocol::protocol::RealtimeConversationVersion;
 use codex_protocol::protocol::RealtimeOutputModality;
-use codex_protocol::protocol::RealtimeVoice;
 use codex_protocol::protocol::RealtimeVoicesList;
 use codex_protocol::realtime::BemItemPresentation as CoreBemItemPresentation;
 use codex_protocol::realtime::RealtimeHandoffMode as CoreRealtimeHandoffMode;
@@ -13,6 +12,7 @@ use codex_protocol::realtime::RealtimeItem as CoreRealtimeItem;
 use codex_protocol::realtime::RealtimeItemContent as CoreRealtimeItemContent;
 use codex_protocol::realtime::RealtimeSessionOutcome as CoreRealtimeSessionOutcome;
 use codex_protocol::realtime::RealtimeTranscriptRole as CoreRealtimeTranscriptRole;
+use codex_protocol::realtime::SessionInputReason as CoreSessionInputReason;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -66,7 +66,8 @@ pub enum ThreadRealtimeItemContent {
         input_item_id: String,
         input: String,
     },
-    SessionEndInputSaved {
+    SessionInputSaved {
+        reason: ThreadRealtimeSessionInputReason,
         source_event_ids: Vec<String>,
         input_item_id: String,
         input: String,
@@ -79,6 +80,14 @@ pub enum ThreadRealtimeItemContent {
 pub enum ThreadRealtimeHandoffMode {
     Start,
     Steer,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub enum ThreadRealtimeSessionInputReason {
+    Chunk,
+    SessionEnd,
 }
 
 /// EXPERIMENTAL - how an existing agent item appears in a realtime conversation.
@@ -112,7 +121,7 @@ pub enum ThreadRealtimeSessionOutcome {
 }
 
 /// A frame holds one or more payloads, at most one per channel. They share one ID,
-/// observation time, and seal. V1 requires its only channel, `voice_transcript`.
+/// observation time, and seal. Currently, `voice_transcript` is required.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[ts(export_to = "v2/")]
 pub struct ThreadRealtimeFrameChannels {
@@ -199,7 +208,7 @@ impl ThreadRealtimeItem {
                     }
                 },
             },
-            CoreRealtimeItemContent::RealtimeSessionClosed { outcome } => {
+            CoreRealtimeItemContent::RealtimeSessionClosed { outcome, .. } => {
                 ThreadRealtimeItemContent::RealtimeSessionClosed {
                     outcome: match outcome {
                         CoreRealtimeSessionOutcome::Ended => ThreadRealtimeSessionOutcome::Ended,
@@ -225,11 +234,18 @@ impl ThreadRealtimeItem {
                 input_item_id,
                 input,
             },
-            CoreRealtimeItemContent::SessionEndInputSaved {
+            CoreRealtimeItemContent::SessionInputSaved {
+                reason,
                 source_event_ids,
                 input_item_id,
                 input,
-            } => ThreadRealtimeItemContent::SessionEndInputSaved {
+            } => ThreadRealtimeItemContent::SessionInputSaved {
+                reason: match reason {
+                    CoreSessionInputReason::Chunk => ThreadRealtimeSessionInputReason::Chunk,
+                    CoreSessionInputReason::SessionEnd => {
+                        ThreadRealtimeSessionInputReason::SessionEnd
+                    }
+                },
                 source_event_ids,
                 input_item_id,
                 input,
@@ -334,8 +350,7 @@ pub struct ThreadRealtimeStartParams {
     /// Overrides the configured realtime model for this session only.
     #[ts(optional = nullable)]
     pub model: Option<String>,
-    /// Selects text or audio output for the realtime session. Transport and voice stay
-    /// independent so clients can choose how they connect separately from what the model emits.
+    /// Selects text or audio output for the realtime session.
     pub output_modality: RealtimeOutputModality,
     /// Set to false to start without Codex's startup context. Omitted or null includes it.
     #[ts(optional = nullable)]
@@ -370,8 +385,6 @@ pub struct ThreadRealtimeStartParams {
     /// Overrides the configured realtime protocol version for this session only.
     #[ts(optional = nullable)]
     pub version: Option<RealtimeConversationVersion>,
-    #[ts(optional = nullable)]
-    pub voice: Option<RealtimeVoice>,
 }
 
 /// EXPERIMENTAL - role-bearing text item included when a realtime V3 session starts.

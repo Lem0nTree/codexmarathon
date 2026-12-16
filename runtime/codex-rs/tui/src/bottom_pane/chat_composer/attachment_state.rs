@@ -13,6 +13,7 @@ use ratatui::text::Line;
 
 use super::InputResult;
 use crate::bottom_pane::LocalImageAttachment;
+use crate::bottom_pane::textarea::EditTarget;
 use crate::bottom_pane::textarea::TextArea;
 use codex_protocol::models::local_image_label_text;
 use codex_protocol::user_input::TextElement;
@@ -77,12 +78,19 @@ impl AttachmentState {
         self.relabel_local_images(textarea);
     }
 
-    pub(super) fn attach_image(&mut self, textarea: &mut TextArea, path: PathBuf) {
-        let image_number = self.remote_image_urls.len() + self.local_images.len() + 1;
-        let placeholder = local_image_label_text(image_number);
-        textarea.insert_element(&placeholder);
-        self.local_images
-            .push(LocalImageAttachment { placeholder, path });
+    pub(super) fn attach_images(
+        &mut self,
+        textarea: &mut TextArea,
+        paths: impl IntoIterator<Item = PathBuf>,
+        mut target: EditTarget,
+    ) {
+        for path in paths {
+            let image_number = self.remote_image_urls.len() + self.local_images.len() + 1;
+            let placeholder = local_image_label_text(image_number);
+            target = textarea.insert_image_at(target, &placeholder);
+            self.local_images
+                .push(LocalImageAttachment { placeholder, path });
+        }
     }
 
     pub(super) fn prune_local_images_for_submission(

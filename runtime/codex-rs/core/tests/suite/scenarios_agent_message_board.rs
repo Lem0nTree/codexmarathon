@@ -1,6 +1,8 @@
 //! Exercises board tools through the runtime, including resume and native mailbox notifications.
 
 use anyhow::Context;
+use codex_core::SleepFuture;
+use codex_core::SleepRequest;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
 use codex_message_board::PostMetadata;
@@ -55,11 +57,7 @@ impl codex_core::TimeProvider for BoardClock {
         }
     }
 
-    fn sleep(
-        &self,
-        _thread_id: codex_protocol::ThreadId,
-        _duration: std::time::Duration,
-    ) -> codex_core::SleepFuture<'_> {
+    fn sleep(&self, _: SleepRequest) -> SleepFuture<'_> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -256,10 +254,14 @@ async fn board_is_shared_with_children_and_queues_idle_notices(
     in_memory: bool,
 ) -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
-    let mut builder = test_codex().with_config(move |config| {
+    let builder = test_codex().with_config(move |config| {
         configure(config);
+        config.multi_agent_v2.disable_direct_message = true;
         config.multi_agent_v2.message_board_in_memory = in_memory;
         config.ephemeral = in_memory;
+    });
+    let mut builder = builder.with_model_info_override("gpt-5.5", |model| {
+        model.multi_agent_version = Some(MultiAgentVersion::V3);
     });
     let root = builder.build_with_auto_env(&server).await?;
     responses::mount_sse_sequence(
@@ -300,9 +302,16 @@ async fn board_is_shared_with_children_and_queues_idle_notices(
         .expect("child runtime");
     let child = root.thread_manager.get_thread(child_id).await?;
     wait_for_event(&child, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let call = |name, args| ev_function_call_with_namespace(name, "collaboration", name, args);
     let child_post = responses::mount_sse_sequence(
         &server,
         vec![
+            // A failed report must reach the worker even when it stops in the same batch.
+            sse(vec![
+                call("post", r#"{"channel_name":"missing","text":"Decision"}"#),
+                call("stop_agent", r#"{"target":"/root/worker"}"#),
+                ev_completed("report-and-stop"),
+            ]),
             tool(
                 "worker-post",
                 "post",
@@ -319,8 +328,12 @@ async fn board_is_shared_with_children_and_queues_idle_notices(
         }]))
         .await?;
     wait_for_event(&child, |event| matches!(event, EventMsg::TurnComplete(_))).await;
-    let requests = child_post.requests();
-    let output = requests[1]
+    let retry = &child_post.requests()[1];
+    assert_eq!(retry.tool_by_name("collaboration", "send_message"), None);
+    assert!(retry.body_contains_text("channel not found in this board"));
+    let stop = retry.function_call_output_text("stop_agent");
+    assert_eq!(stop.as_deref(), Some(""));
+    let output = child_post
         .function_call_output_text("worker-post")
         .expect("child post result");
     let post: Value =

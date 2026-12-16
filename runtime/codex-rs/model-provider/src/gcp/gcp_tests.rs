@@ -2,6 +2,9 @@ use codex_models_manager::ModelsManagerConfig;
 use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::openai_models::ApplyPatchToolType;
 use codex_protocol::openai_models::ModelOrigin;
+use codex_protocol::openai_models::ModelServiceTier;
+use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::openai_models::ToolMode;
 use codex_protocol::protocol::MultiAgentVersion;
 use pretty_assertions::assert_eq;
 
@@ -237,7 +240,7 @@ async fn credential_files_scope_token_caches_and_refreshes() {
 }
 
 #[tokio::test]
-async fn bundled_vertex_models_filter_catalog_and_normalize_unsupported_tool_metadata() {
+async fn bundled_vertex_models_filter_catalog_and_normalize_capabilities() {
     let provider = GcpModelProvider::new(
         ModelProviderInfo::create_gcp_provider(),
         /*auth_manager*/ None,
@@ -250,6 +253,7 @@ async fn bundled_vertex_models_filter_catalog_and_normalize_unsupported_tool_met
         .expect("bundled model catalog should deserialize")
         .models;
     let mut expected: Vec<_> = [
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
         "gpt-6-astra",
@@ -267,12 +271,23 @@ async fn bundled_vertex_models_filter_catalog_and_normalize_unsupported_tool_met
     })
     .collect();
     for model in &mut expected {
-        model.use_responses_lite = false;
-        model.tool_mode = Some(ToolMode::Direct);
         model.apply_patch_tool_type = None;
+        model.additional_speed_tiers.clear();
+        model.service_tiers.clear();
+        model.default_service_tier = None;
+        if model.slug == "gpt-6.3-astra" {
+            model.input_modalities = vec![InputModality::Text, InputModality::Image];
+            model
+                .supported_reasoning_levels
+                .retain(|level| level.effort != ReasoningEffort::Persistent);
+        }
     }
 
     assert_eq!(manager.get_remote_models().await, expected);
+    let configured = provider.models_manager_without_cache(Some(ModelsResponse {
+        models: bundled_models,
+    }));
+    assert_eq!(configured.get_remote_models().await, expected);
     assert_eq!(
         manager
             .try_list_models()
@@ -281,6 +296,7 @@ async fn bundled_vertex_models_filter_catalog_and_normalize_unsupported_tool_met
             .map(|model| (model.model, model.show_in_picker))
             .collect::<Vec<_>>(),
         vec![
+            ("gpt-6.3-astra".to_string(), true),
             ("gpt-6.2-sol".to_string(), true),
             ("gpt-6.2-astra".to_string(), true),
             ("gpt-6.1-terra".to_string(), true),
@@ -292,8 +308,11 @@ async fn bundled_vertex_models_filter_catalog_and_normalize_unsupported_tool_met
 }
 
 #[tokio::test]
-async fn configured_vertex_models_filter_catalog_and_normalize_tool_metadata_without_cache() {
-    for model in ["gpt-6.1-sol", "gpt-6.1-terra"] {
+async fn configured_vertex_models_preserve_tool_mode_response_format_and_custom_tiers() {
+    for (model, use_responses_lite, tool_mode) in [
+        ("gpt-6.1-sol", false, ToolMode::Direct),
+        ("gpt-6.1-terra", true, ToolMode::CodeModeOnly),
+    ] {
         let provider = GcpModelProvider::new(
             ModelProviderInfo::create_gcp_provider(),
             /*auth_manager*/ None,
@@ -304,14 +323,24 @@ async fn configured_vertex_models_filter_catalog_and_normalize_tool_metadata_wit
             .into_iter()
             .find(|info| info.slug == model)
             .expect("bundled model catalog should contain the supported Vertex model");
-        configured_model.use_responses_lite = true;
-        configured_model.tool_mode = Some(ToolMode::CodeModeOnly);
+        configured_model.use_responses_lite = use_responses_lite;
+        configured_model.tool_mode = Some(tool_mode);
         configured_model.apply_patch_tool_type = Some(ApplyPatchToolType::Freeform);
         configured_model.multi_agent_version = Some(MultiAgentVersion::V2);
+        let custom_tier = ModelServiceTier {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            description: "User-defined tier".to_string(),
+        };
+        configured_model.service_tiers.push(custom_tier.clone());
+        configured_model
+            .additional_speed_tiers
+            .push(custom_tier.id.clone());
+        configured_model.default_service_tier = Some(custom_tier.id.clone());
         let mut expected_model = configured_model.clone();
-        expected_model.use_responses_lite = false;
-        expected_model.tool_mode = Some(ToolMode::Direct);
         expected_model.apply_patch_tool_type = None;
+        expected_model.additional_speed_tiers = vec![custom_tier.id.clone()];
+        expected_model.service_tiers = vec![custom_tier];
         let mut unsupported_model = configured_model.clone();
         unsupported_model.slug = "gpt-6-sol".to_string();
         let mut unsupported_variant = configured_model.clone();

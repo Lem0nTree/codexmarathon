@@ -41,7 +41,7 @@ async fn viewed_image_links_follow_workspace_locality() -> Result<()> {
     let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:4500")?;
     let (mut app, _, _) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    let local_links = !crate::clipboard_copy::is_ssh_session();
+    let local_links = !crate::terminal_capabilities::is_ssh_session();
     for (target, linked) in [
         (AppServerTarget::Embedded, local_links),
         (
@@ -78,8 +78,7 @@ async fn owned_clear_resets_navigation_and_retains_one_fresh_header() -> Result<
         &mut tui,
         Box::new(PlainHistoryCell::new(vec!["old".into()])),
     );
-    app.transcript_view
-        .jump_to_entry(&app.transcript_cells, /*index*/ 0);
+    app.jump_to_transcript_entry(/*index*/ 0);
     app.reset_transcript_state_after_clear();
     app.queue_clear_ui_header(&mut tui);
     app.queue_clear_ui_header(&mut tui);

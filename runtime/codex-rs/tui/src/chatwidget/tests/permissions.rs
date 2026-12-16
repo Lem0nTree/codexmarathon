@@ -38,6 +38,83 @@ async fn remote_windows_agent_permission_uses_server_selection() {
 }
 
 #[tokio::test]
+async fn diff_profile_requires_a_matching_local_daemon_workspace() {
+    use crate::branch_summary::PullRequestLookup;
+
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_permission_profile_from_session_snapshot(PermissionProfileSnapshot::active(
+        PermissionProfile::read_only(),
+        ActivePermissionProfile::new("project"),
+    ))
+    .unwrap();
+    let cwd = chat.session_cwd().clone();
+    let mut environments = [codex_app_server_protocol::ThreadEnvironment {
+        environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.into(),
+        cwd: cwd.clone().into(),
+        runtime_workspace_roots: vec![cwd.clone().into()],
+    }];
+    chat.default_environment_cwd = crate::session_state::default_environment_cwd(&environments);
+    assert_eq!(chat.diff_permission_profile(), None);
+
+    chat.remote_connection = Some(crate::status::remote_connection::RemoteConnectionStatus {
+        address: "local".into(),
+        version: None,
+        is_local_daemon: true,
+        is_managed_daemon: false,
+    });
+    chat.thread_settings_confirmed = false;
+    assert_eq!(chat.diff_permission_profile(), None);
+    chat.thread_settings_confirmed = true;
+    assert_eq!(chat.diff_permission_profile().as_deref(), Some("project"));
+    assert_eq!(
+        chat.pull_request_lookup(),
+        PullRequestLookup::Profile("project".into())
+    );
+
+    environments[0]
+        .runtime_workspace_roots
+        .push(cwd.join("nested").unwrap().into());
+    chat.default_environment_cwd = crate::session_state::default_environment_cwd(&environments);
+    assert_eq!(chat.diff_permission_profile(), None);
+
+    environments[0].runtime_workspace_roots.pop();
+    environments[0].environment_id = "remote".into();
+    chat.default_environment_cwd = crate::session_state::default_environment_cwd(&environments);
+    assert_eq!(chat.diff_permission_profile(), None);
+    assert_eq!(chat.pull_request_lookup(), PullRequestLookup::DaemonDefault);
+    environments[0].environment_id = codex_exec_server::LOCAL_ENVIRONMENT_ID.into();
+    chat.default_environment_cwd = crate::session_state::default_environment_cwd(&environments);
+    chat.config.config_layer_stack = codex_config::ConfigLayerStack::new(
+        vec![codex_config::ConfigLayerEntry::new(
+            codex_config::ConfigLayerSource::SessionFlags,
+            toml::from_str(
+                r#"[permissions.project.filesystem]
+":root" = "read""#,
+            )
+            .unwrap(),
+        )],
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(chat.diff_permission_profile(), None);
+    assert_eq!(chat.pull_request_lookup(), PullRequestLookup::DaemonDefault);
+
+    chat.config.config_layer_stack = requirements_stack(Default::default());
+    chat.set_permission_profile_from_session_snapshot(PermissionProfileSnapshot::legacy(
+        PermissionProfile::Disabled,
+    ))
+    .unwrap();
+    assert_eq!(
+        chat.pull_request_lookup(),
+        PullRequestLookup::Profile(":danger-full-access".into())
+    );
+    chat.config.config_layer_stack =
+        requirements_stack(toml::from_str("[application.network]\nenabled = true").unwrap());
+    assert_eq!(chat.pull_request_lookup(), PullRequestLookup::Skip);
+}
+
+#[tokio::test]
 async fn permission_discovery_uses_server_catalog_for_remote_custom_selection() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.config.explicit_permission_profile_mode = false;
@@ -323,19 +400,17 @@ async fn permission_discovery_discards_stale_results_and_preserves_covering_moda
     chat.permission_discovery = None;
     chat.open_permissions_popup();
     let request_id = chat.permission_popup_request_id.unwrap();
-    chat.on_request_user_input(ToolRequestUserInputParams {
-        thread_id: "thread-1".into(),
-        turn_id: "turn-1".into(),
-        item_id: "question".into(),
+    chat.on_request_user_input(crate::bottom_pane::UserInputRequest {
+        request_id: codex_app_server_protocol::RequestId::String("question".into()),
+        thread_id: codex_protocol::ThreadId::new(),
         questions: Vec::new(),
         is_blocking: true,
-        auto_resolution_ms: None,
     });
     chat.on_permission_profiles_loaded(request_id, Ok(Discovery::local(&chat.config)));
     assert!(chat.bottom_pane.has_active_view());
     while rx.try_recv().is_ok() {}
     chat.dismiss_app_server_request(&ResolvedAppServerRequest::UserInput {
-        call_id: "question".into(),
+        request_id: codex_app_server_protocol::RequestId::String("question".into()),
     });
     assert!(!chat.bottom_pane.has_active_view());
     assert!(
@@ -1164,7 +1239,8 @@ async fn required_windows_sandbox_setup_defers_configured_initial_prompt() {
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -1178,7 +1254,7 @@ async fn required_windows_sandbox_setup_defers_configured_initial_prompt() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::workspace_write(),
         active_permission_profile: None,
-        cwd: test_project_path().abs(),
+        cwd: test_project_path().abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: None,
@@ -1617,7 +1693,8 @@ async fn permissions_selection_marks_auto_review_current_after_session_configure
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -1631,7 +1708,7 @@ async fn permissions_selection_marks_auto_review_current_after_session_configure
         approvals_reviewer: ApprovalsReviewer::AutoReview,
         permission_profile: PermissionProfile::workspace_write(),
         active_permission_profile: None,
-        cwd: test_project_path().abs(),
+        cwd: test_project_path().abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: None,
@@ -1674,7 +1751,8 @@ async fn permissions_selection_marks_auto_review_current_with_custom_workspace_w
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -1688,7 +1766,7 @@ async fn permissions_selection_marks_auto_review_current_with_custom_workspace_w
         approvals_reviewer: ApprovalsReviewer::AutoReview,
         permission_profile,
         active_permission_profile: None,
-        cwd,
+        cwd: cwd.into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: None,

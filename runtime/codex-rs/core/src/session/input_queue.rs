@@ -7,6 +7,7 @@ use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::turn_input::TurnStartOptions;
 use codex_user_input::ResolvedUserInput;
 use serde::Deserialize;
@@ -15,6 +16,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -22,6 +24,9 @@ use tokio_util::task::AbortOnDropHandle;
 /// Host capture metadata belonging to one input, including steers within another turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInputMetadata {
+    /// Never restore a trusted live attachment from a persisted queue or caller metadata.
+    #[serde(skip)]
+    pub native_realtime_origin: codex_extension_api::NativeRealtimeOrigin,
     /// Private extension data carried with this queued input through completion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extension_data: BTreeMap<String, serde_json::Value>,
@@ -30,6 +35,9 @@ pub struct UserInputMetadata {
     /// Optional host-assigned UUID for this particular Responses user item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_item_uuid: Option<uuid::Uuid>,
+    /// Core-assigned handoff identity carried through the input queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime_handoff_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_dictation: Option<bool>,
     #[serde(
@@ -53,6 +61,35 @@ pub enum TurnInput {
     // through the in-memory queue.
     ResponseItem(#[serde(with = "turn_input_response_item")] ResponseItemEnvelope),
     InterAgentCommunication(crate::PendingAgentMessage),
+}
+
+/// Client context attached to one submitted input.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SubmittedAdditionalContext(pub(crate) BTreeMap<String, AdditionalContextEntry>);
+
+/// The sampler owns a batch that handoff can no longer save from the queue.
+pub(super) struct PendingInputInFlight;
+
+/// An existing input and the optional client context submitted with it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct InputQueueEntry {
+    pub(crate) input: TurnInput,
+    pub(crate) additional_context: Option<SubmittedAdditionalContext>,
+}
+
+impl InputQueueEntry {
+    pub(crate) fn input_and_context(&self) -> (&TurnInput, Option<&SubmittedAdditionalContext>) {
+        (&self.input, self.additional_context.as_ref())
+    }
+}
+
+impl From<TurnInput> for InputQueueEntry {
+    fn from(input: TurnInput) -> Self {
+        Self {
+            input,
+            additional_context: None,
+        }
+    }
 }
 
 mod turn_input_response_item {
@@ -123,7 +160,8 @@ impl TurnInput {
 /// Turn-local pending input storage owned by the input queue flow.
 #[derive(Default)]
 pub(crate) struct TurnInputQueue {
-    items: Vec<TurnInput>,
+    items: Vec<InputQueueEntry>,
+    pub(super) queued_steer: Option<Arc<crate::elicitation::QueuedSteer>>,
     /// Activity from notifying writes. Passive response items do not wake a wait.
     notified_activity: Option<InputQueueActivity>,
 }
@@ -133,12 +171,25 @@ pub(crate) struct InputQueue {
     activity_tx: watch::Sender<InputQueueActivity>,
     controller: Option<(ThreadId, Arc<dyn AgentControl>, watch::Receiver<bool>)>,
     mailbox_pending_mails: Mutex<VecDeque<PendingMailboxCommunication>>,
+    pub(super) pending_work_wake: Notify,
 }
 
 pub(crate) struct PendingMailboxCommunication {
     pub(crate) communication: crate::PendingAgentMessage,
     start_options: TurnStartOptions,
+    injected_after: Vec<ResponseItemEnvelope>,
     _diagnostics_guard: GaugeGuard,
+}
+
+impl PendingMailboxCommunication {
+    fn new(communication: crate::PendingAgentMessage, start_options: TurnStartOptions) -> Self {
+        Self {
+            communication,
+            start_options,
+            injected_after: Vec::new(),
+            _diagnostics_guard: PENDING_MAILBOX_MESSAGES.track(),
+        }
+    }
 }
 
 impl InputQueue {
@@ -148,6 +199,7 @@ impl InputQueue {
             activity_tx,
             controller: None,
             mailbox_pending_mails: Mutex::new(VecDeque::new()),
+            pending_work_wake: Notify::new(),
         }
     }
 
@@ -175,10 +227,8 @@ impl InputQueue {
                 control
                     .take_mailbox(*thread_id)
                     .into_iter()
-                    .map(|communication| PendingMailboxCommunication {
-                        communication,
-                        start_options: TurnStartOptions::default(),
-                        _diagnostics_guard: PENDING_MAILBOX_MESSAGES.track(),
+                    .map(|communication| {
+                        PendingMailboxCommunication::new(communication, TurnStartOptions::default())
                     }),
             );
         }
@@ -215,12 +265,54 @@ impl InputQueue {
         let mut pending = self.mailbox_pending_mails.lock().await;
         // Mail retained while unloaded precedes new submissions to the loaded session.
         self.read_mailbox(&mut pending);
-        pending.push_back(PendingMailboxCommunication {
+        pending.push_back(PendingMailboxCommunication::new(
             communication,
             start_options,
-            _diagnostics_guard: PENDING_MAILBOX_MESSAGES.track(),
-        });
+        ));
         self.activity_tx.send_replace(InputQueueActivity::Mailbox);
+    }
+
+    /// Turn-local input drains before the mailbox. Keep queue-only mail behind a
+    /// pending task, even if that task has to wait for the next turn.
+    pub(super) async fn try_enqueue_after_followup(
+        &self,
+        items: &mut Vec<ResponseItemEnvelope>,
+    ) -> bool {
+        let mut pending = self.mailbox_pending_mails.lock().await;
+        if pending.iter().any(|mail| mail.communication.trigger_turn)
+            && items.iter().all(|item| item.metadata.is_none())
+            && super::inject::plaintext_agent_messages(items.iter().map(|item| &item.item))
+                .is_some()
+        {
+            // Between turns the mailbox is the only owner of these IDs.
+            items.retain(|item| {
+                let Some(id) = item.item.id() else {
+                    return true;
+                };
+                !pending
+                    .iter()
+                    .flat_map(|mail| &mail.injected_after)
+                    .any(|queued| queued.item.id() == Some(id))
+            });
+            if !items.is_empty()
+                && let Some(tail) = pending.back_mut()
+            {
+                // Keep these as injected items so interruption and shutdown can save them.
+                tail.injected_after.append(items);
+                self.notify_mailbox();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) async fn take_injected_mail(&self) -> Vec<ResponseItemEnvelope> {
+        self.mailbox_pending_mails
+            .lock()
+            .await
+            .iter_mut()
+            .flat_map(|mail| std::mem::take(&mut mail.injected_after))
+            .collect()
     }
 
     pub(crate) async fn has_pending_mailbox_items(&self) -> bool {
@@ -231,38 +323,44 @@ impl InputQueue {
                 .is_some_and(|(_, _, updates)| *updates.borrow())
     }
 
-    /// Native mailbox backlog qualifies regardless of turn ID or delivery phase.
-    /// Injected mail qualifies only while its matching turn still accepts mail.
+    /// Native and injected mail qualify only while the matching turn still accepts mail.
     pub(crate) async fn should_preempt_sampling_for_mail(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
         sub_id: &str,
     ) -> bool {
-        if self.has_pending_mailbox_items().await {
-            return true;
-        }
+        let native_mail_pending = self.has_pending_mailbox_items().await;
         let Some(turn_state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
             return false;
         };
         let turn_state = turn_state.lock().await;
         turn_state.accepts_mailbox_delivery_for_current_turn()
-            && turn_state.pending_input.items.iter().any(|input| {
-                matches!(
-                    input,
-                    TurnInput::ResponseItem(ResponseItemEnvelope {
-                        item: ResponseItem::AgentMessage { .. },
-                        ..
-                    })
-                )
-            })
+            && (native_mail_pending
+                || turn_state.pending_input.items.iter().any(|entry| {
+                    matches!(
+                        &entry.input,
+                        TurnInput::ResponseItem(ResponseItemEnvelope {
+                            item: ResponseItem::AgentMessage { .. },
+                            ..
+                        })
+                    )
+                }))
     }
 
     pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {
+        self.has_mailbox_items_matching(|mail| mail.trigger_turn)
+            .await
+    }
+
+    pub(crate) async fn has_mailbox_items_matching(
+        &self,
+        predicate: impl Fn(&crate::PendingAgentMessage) -> bool,
+    ) -> bool {
         self.mailbox_pending_mails
             .lock()
             .await
             .iter()
-            .any(|mail| mail.communication.trigger_turn)
+            .any(|mail| predicate(&mail.communication))
     }
 
     pub(crate) async fn drain_mailbox(&self) -> Vec<PendingMailboxCommunication> {
@@ -317,7 +415,10 @@ impl InputQueue {
         let start_options = Self::trigger_turn_options(&pending_mails).unwrap_or_default();
         let items = pending_mails
             .drain(..)
-            .map(|mail| TurnInput::InterAgentCommunication(mail.communication))
+            .flat_map(|mail| {
+                std::iter::once(TurnInput::InterAgentCommunication(mail.communication))
+                    .chain(mail.injected_after.into_iter().map(TurnInput::ResponseItem))
+            })
             .collect();
         (items, start_options)
     }
@@ -335,6 +436,17 @@ impl InputQueue {
                 .is_some_and(|task| task.turn_context.sub_id == sub_id)
                 .then(|| Arc::clone(&active_turn.turn_state))
         })
+    }
+
+    pub(crate) async fn has_pending_user_input(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) -> bool {
+        let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
+            return false;
+        };
+        state.lock().await.pending_input.has_user_input()
     }
 
     /// Signal once a user message is queued for this sampling request.
@@ -365,29 +477,26 @@ impl InputQueue {
         // Pending mail can own extension attachments whose destructors need the lock released.
         let pending_input = {
             let mut turn_state = active_turn.turn_state.lock().await;
+            active_turn.prompts.clear();
             turn_state.clear_pending_waiters();
-            std::mem::take(&mut turn_state.pending_input)
+            std::mem::take(&mut turn_state.pending_input).items
         };
         // A terminal result still in the queue has no writer yet. Keep it available
         // to the next turn or to the source writer during a graceful drain.
         let results: Vec<_> = pending_input
-            .items
             .into_iter()
-            .filter_map(|input| match input {
-                TurnInput::InterAgentCommunication(message) if message.is_terminal_result() => {
-                    Some(message)
-                }
+            .filter_map(|entry| match entry.input {
+                TurnInput::InterAgentCommunication(message) => message.into_unread_result(),
                 _ => None,
             })
             .collect();
         if !results.is_empty() {
             let mut pending = self.mailbox_pending_mails.lock().await;
             for communication in results.into_iter().rev() {
-                pending.push_front(PendingMailboxCommunication {
+                pending.push_front(PendingMailboxCommunication::new(
                     communication,
-                    start_options: TurnStartOptions::default(),
-                    _diagnostics_guard: PENDING_MAILBOX_MESSAGES.track(),
-                });
+                    TurnStartOptions::default(),
+                ));
             }
         }
     }
@@ -408,7 +517,7 @@ impl InputQueue {
             .pending_input
             .items
             .iter()
-            .any(|input| !input.is_queue_only_mail())
+            .any(|entry| !entry.input.is_queue_only_mail())
         {
             return;
         }
@@ -441,18 +550,25 @@ impl InputQueue {
     pub(super) async fn extend_pending_input_and_notify_for_turn_state(
         &self,
         turn_state: &Mutex<TurnState>,
-        input: Vec<TurnInput>,
+        input: Vec<impl Into<InputQueueEntry>>,
     ) {
-        let activity = input.iter().map(TurnInput::wait_activity).max();
-        let queue_only_mail = !input.is_empty() && input.iter().all(TurnInput::is_queue_only_mail);
-        {
-            let mut turn_state = turn_state.lock().await;
-            turn_state.pending_input.notified_activity =
-                turn_state.pending_input.notified_activity.max(activity);
-            turn_state.pending_input.items.extend(input);
-            if !queue_only_mail {
-                turn_state.accept_mailbox_delivery_for_current_turn();
-            }
+        let input: Vec<InputQueueEntry> = input.into_iter().map(Into::into).collect();
+        self.enqueue_and_notify(&mut *turn_state.lock().await, input);
+    }
+
+    pub(super) fn enqueue_and_notify(
+        &self,
+        turn_state: &mut TurnState,
+        input: Vec<InputQueueEntry>,
+    ) {
+        let activity = input.iter().map(|entry| entry.input.wait_activity()).max();
+        let queue_only_mail =
+            !input.is_empty() && input.iter().all(|entry| entry.input.is_queue_only_mail());
+        turn_state.pending_input.notified_activity =
+            turn_state.pending_input.notified_activity.max(activity);
+        turn_state.pending_input.items.extend(input);
+        if !queue_only_mail {
+            turn_state.accept_mailbox_delivery_for_current_turn();
         }
         self.activity_tx
             .send_replace(activity.unwrap_or(InputQueueActivity::Steer));
@@ -461,15 +577,16 @@ impl InputQueue {
     pub(crate) async fn extend_pending_input_for_turn_state(
         &self,
         turn_state: &Mutex<TurnState>,
-        input: Vec<TurnInput>,
+        input: Vec<impl Into<InputQueueEntry>>,
     ) {
+        let input = input.into_iter().map(Into::into);
         turn_state.lock().await.pending_input.items.extend(input);
     }
 
     pub(crate) async fn take_pending_input_for_turn_state(
         &self,
         turn_state: &Mutex<TurnState>,
-    ) -> Vec<TurnInput> {
+    ) -> Vec<InputQueueEntry> {
         std::mem::take(&mut turn_state.lock().await.pending_input).items
     }
 
@@ -480,7 +597,7 @@ impl InputQueue {
     pub(crate) async fn get_pending_input(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
-    ) -> (Vec<TurnInput>, TurnStartOptions) {
+    ) -> (Vec<InputQueueEntry>, TurnStartOptions) {
         let (pending_input, accepts_mailbox_delivery) = {
             let mut active = active_turn.lock().await;
             match active.as_mut() {
@@ -489,6 +606,14 @@ impl InputQueue {
                     let accepts_mailbox_delivery =
                         turn_state.accepts_mailbox_delivery_for_current_turn();
                     let pending_input = if accepts_mailbox_delivery {
+                        // Claim the batch under the same lock that suspension checks.
+                        if let Some(task) = &active_turn.task
+                            && task.turn_context.config.multi_agent_v2.disable_native_tools
+                        {
+                            task.turn_context
+                                .extension_data
+                                .insert(PendingInputInFlight);
+                        }
                         std::mem::take(&mut turn_state.pending_input).items
                     } else {
                         Vec::new()
@@ -502,13 +627,9 @@ impl InputQueue {
             return (pending_input, TurnStartOptions::default());
         }
         let (mailbox_items, start_options) = self.drain_mailbox_input_items().await;
-        if pending_input.is_empty() {
-            (mailbox_items, start_options)
-        } else {
-            let mut pending_input = pending_input;
-            pending_input.extend(mailbox_items);
-            (pending_input, start_options)
-        }
+        let mut pending_input = pending_input;
+        pending_input.extend(mailbox_items.into_iter().map(InputQueueEntry::from));
+        (pending_input, start_options)
     }
 
     #[expect(
@@ -543,7 +664,7 @@ impl TurnInputQueue {
     pub(crate) fn has_user_input(&self) -> bool {
         self.items
             .iter()
-            .any(|input| matches!(input, TurnInput::UserInput { .. }))
+            .any(|entry| matches!(entry.input, TurnInput::UserInput { .. }))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -556,8 +677,8 @@ impl TurnInputQueue {
         }
         self.items
             .iter()
-            .filter(|input| !matches!(input, TurnInput::ResponseItem(_)))
-            .map(TurnInput::wait_activity)
+            .filter(|entry| !matches!(entry.input, TurnInput::ResponseItem(_)))
+            .map(|entry| entry.input.wait_activity())
             .chain(self.notified_activity)
             .max()
     }

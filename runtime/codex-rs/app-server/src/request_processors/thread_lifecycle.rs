@@ -1,27 +1,39 @@
+use super::mcp_processor::McpRequests;
 use super::thread_processor::THREAD_ITEMS_MAX_LIMIT;
 use super::thread_processor::thread_turns_page_size;
 use super::*;
-use crate::bespoke_event_handling::complete_command_execution_item;
 use crate::extensions::send_thread_warning;
+use crate::notification_media::without_notification_media;
 use crate::thread_state::ListenerStateCandidate;
-use codex_app_server_protocol::CommandExecutionStatus;
+use crate::thread_state::SubscriptionRetention;
+use crate::thread_state::SubscriptionState;
+use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadQueueChangedNotification;
 use codex_core::ThreadEvictionOutcome;
+use codex_core::ThreadEvictionPolicy;
 use codex_core::ThreadRegistration;
 use codex_extension_api::ThreadIdleCause;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
+use codex_thread_store::ThreadHistoryHead;
 use std::borrow::Cow;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 #[cfg(test)]
 #[path = "thread_listener_shutdown_tests.rs"]
 mod listener_shutdown_tests;
 
+#[cfg(test)]
+#[path = "thread_replay_tests.rs"]
+mod replay_tests;
+
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
     pub(super) thread_manager: Arc<ThreadManager>,
+    pub(super) thread_store: Arc<dyn ThreadStore>,
     pub(super) thread_state_manager: ThreadStateManager,
     pub(super) outgoing: Arc<OutgoingMessageSender>,
     pub(super) pending_thread_unloads: PendingThreadUnloads,
@@ -33,10 +45,12 @@ pub(super) struct ListenerTaskContext {
         Arc<std::sync::OnceLock<Arc<crate::marathon_service::MarathonService>>>,
 }
 
+// The active listener watches retaining subscriptions. After shutdown the relay
+// watches all notification recipients, including passive observers.
 struct UnloadingState {
     delay: Duration,
-    has_subscribers_rx: watch::Receiver<bool>,
-    has_subscribers: (bool, Instant),
+    subscribers: watch::Receiver<(SubscriptionState, Instant)>,
+    relay_only: bool,
     thread_status_rx: watch::Receiver<ThreadStatus>,
     is_active: (bool, Instant),
 }
@@ -44,60 +58,56 @@ struct UnloadingState {
 impl UnloadingState {
     fn new(
         delay: Duration,
-        has_subscribers_rx: watch::Receiver<bool>,
+        subscribers: watch::Receiver<(SubscriptionState, Instant)>,
         thread_status_rx: watch::Receiver<ThreadStatus>,
     ) -> Self {
-        let has_subscribers = (*has_subscribers_rx.borrow(), Instant::now());
         let is_active = (
             matches!(*thread_status_rx.borrow(), ThreadStatus::Active { .. }),
             Instant::now(),
         );
         Self {
             delay,
-            has_subscribers_rx,
-            has_subscribers,
+            subscribers,
+            relay_only: false,
             thread_status_rx,
             is_active,
         }
     }
 
-    fn unloading_target(&self) -> Option<Instant> {
-        match (self.has_subscribers, self.is_active) {
-            ((false, has_no_subscribers_since), (false, is_inactive_since)) => {
-                std::cmp::max(has_no_subscribers_since, is_inactive_since).checked_add(self.delay)
-            }
-            _ => None,
-        }
-    }
-
-    fn sync_receiver_values(&mut self) {
-        let has_subscribers = *self.has_subscribers_rx.borrow();
-        if self.has_subscribers.0 != has_subscribers {
-            self.has_subscribers = (has_subscribers, Instant::now());
-        }
-
+    fn unloading_target(&mut self) -> Option<(Instant, ThreadEvictionPolicy)> {
         let is_active = matches!(*self.thread_status_rx.borrow(), ThreadStatus::Active { .. });
         if self.is_active.0 != is_active {
             self.is_active = (is_active, Instant::now());
         }
+        if is_active {
+            return None;
+        }
+        let (state, since) = *self.subscribers.borrow();
+        let policy = match state {
+            SubscriptionState::Owned => return None,
+            SubscriptionState::Observed if self.relay_only => return None,
+            SubscriptionState::Observed => ThreadEvictionPolicy::PreserveSessionState,
+            SubscriptionState::Unsubscribed => ThreadEvictionPolicy::Standard,
+        };
+        Some((since.max(self.is_active.1).checked_add(self.delay)?, policy))
     }
 
-    fn should_unload_now(&mut self) -> bool {
-        self.sync_receiver_values();
-        self.unloading_target()
-            .is_some_and(|target| target <= Instant::now())
+    fn due_policy(&mut self) -> Option<ThreadEvictionPolicy> {
+        let (target, policy) = self.unloading_target()?;
+        (target <= Instant::now()).then_some(policy)
     }
 
     fn note_thread_activity_observed(&mut self) {
         if !self.is_active.0 {
-            self.is_active = (false, Instant::now());
+            // A zero delay still needs backoff when a live resource prevents eviction.
+            let backoff = Duration::from_secs(/*secs*/ 1).saturating_sub(self.delay);
+            self.is_active = (false, Instant::now() + backoff);
         }
     }
 
     async fn wait_for_unloading_trigger(&mut self) -> bool {
         loop {
-            self.sync_receiver_values();
-            let unloading_target = self.unloading_target();
+            let unloading_target = self.unloading_target().map(|(target, _)| target);
             if let Some(target) = unloading_target
                 && target <= Instant::now()
             {
@@ -106,24 +116,22 @@ impl UnloadingState {
             }
             let unloading_sleep = async {
                 if let Some(target) = unloading_target {
-                    tokio::time::sleep_until(target.into()).await;
+                    tokio::time::sleep_until(target).await;
                 } else {
                     futures::future::pending::<()>().await;
                 }
             };
             tokio::select! {
                 _ = unloading_sleep => return true,
-                changed = self.has_subscribers_rx.changed() => {
+                changed = self.subscribers.changed() => {
                     if changed.is_err() {
                         return false;
                     }
-                    self.sync_receiver_values();
                 },
                 changed = self.thread_status_rx.changed() => {
                     if changed.is_err() {
                         return false;
                     }
-                    self.sync_receiver_values();
                 },
             }
         }
@@ -201,11 +209,8 @@ pub(super) async fn attach_created_thread_listener(
         !connection_ids.is_empty()
             && listener_task_context
                 .thread_state_manager
-                .thread_state(parent_thread_id)
+                .raw_events_enabled(parent_thread_id)
                 .await
-                .lock()
-                .await
-                .experimental_raw_events
     } else {
         false
     };
@@ -218,7 +223,9 @@ pub(super) async fn attach_created_thread_listener(
             continue;
         }
         if connection_ids.is_empty()
-            && (thread.multi_agent_version() != Some(MultiAgentVersion::V2)
+            && (!thread
+                .multi_agent_version()
+                .is_some_and(MultiAgentVersion::uses_v2_runtime)
                 || config_snapshot.ephemeral)
         {
             return;
@@ -351,9 +358,11 @@ async fn start_listener(
             &environments,
         )
         .await;
-    let is_v2_child = conversation.multi_agent_version() == Some(MultiAgentVersion::V2)
+    let is_v2_child = conversation
+        .multi_agent_version()
+        .is_some_and(MultiAgentVersion::uses_v2_runtime)
         && matches!(config_snapshot.session_source, SessionSource::SubAgent(_));
-    let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot);
+    let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot).ok();
     let thread_state = Arc::clone(listener_state.state());
     let (mut listener_command_rx, listener_generation, mut unloading_state, attached) = {
         let (created, connection_ids, raw_events_enabled) = match &startup {
@@ -370,6 +379,32 @@ async fn start_listener(
                 connection_ids,
                 raw_events_enabled,
             } => (true, *connection_ids, *raw_events_enabled),
+        };
+        // Child creation notifications run concurrently. Core already knows the ancestry
+        // even when a nested parent's listener has not been installed yet.
+        let mut ancestors = Vec::new();
+        let retention = if created
+            && is_v2_child
+            && !config_snapshot.ephemeral
+            && let Some(parent) = config_snapshot.parent_thread_id
+        {
+            ancestors.push(parent);
+            // The agent registry retains paths even after a parent loses its resident slot.
+            if let Some(path) = conversation.session_source().get_agent_path()
+                && let Some((mut ancestor, _)) = path.rsplit_once('/')
+            {
+                while let Some((next, _)) = ancestor.rsplit_once('/')
+                    && !next.is_empty()
+                {
+                    if let Ok(id) = conversation.resolve_agent_reference(next).await {
+                        ancestors.push(id);
+                    }
+                    ancestor = next;
+                }
+            }
+            SubscriptionRetention::InheritFromAncestors(&ancestors)
+        } else {
+            SubscriptionRetention::Retain
         };
         // Publish the drain receiver before a cold resume can start a replacement.
         let _admission_guard = if created {
@@ -424,6 +459,7 @@ async fn start_listener(
                 conversation_id,
                 &listener_state,
                 connection_ids,
+                retention,
                 |attached| {
                     let listener_matches = state.listener_matches(&conversation);
                     if !created && conversation.has_shutdown_status() {
@@ -465,15 +501,12 @@ async fn start_listener(
                 },
             )
             .await;
-        let ((listener_command_rx, listener_generation), has_subscribers_rx, attached) =
-            match installed {
-                Ok(Some((Some(listener), has_subscribers_rx, attached))) => {
-                    (listener, has_subscribers_rx, attached)
-                }
-                Ok(Some((None, _, attached))) => return ListenerStartOutcome::Started { attached },
-                Ok(None) => return ListenerStartOutcome::Stale,
-                Err(()) => return ListenerStartOutcome::Rejected,
-            };
+        let ((listener_command_rx, listener_generation), subscribers, attached) = match installed {
+            Ok(Some((Some(listener), subscribers, attached))) => (listener, subscribers, attached),
+            Ok(Some((None, _, attached))) => return ListenerStartOutcome::Started { attached },
+            Ok(None) => return ListenerStartOutcome::Stale,
+            Err(()) => return ListenerStartOutcome::Rejected,
+        };
         drop(pending);
         // A cold V2 resume can install the child's listener before its creation callback runs.
         if created || is_v2_child {
@@ -489,17 +522,14 @@ async fn start_listener(
         (
             listener_command_rx,
             listener_generation,
-            UnloadingState::new(
-                config.thread_unload_delay,
-                has_subscribers_rx,
-                thread_status_rx,
-            ),
+            UnloadingState::new(config.thread_unload_delay, subscribers, thread_status_rx),
             attached,
         )
     };
     let ListenerTaskContext {
         outgoing,
         thread_manager,
+        thread_store,
         thread_state_manager,
         pending_thread_unloads,
         thread_watch_manager,
@@ -509,7 +539,13 @@ async fn start_listener(
         ..
     } = listener_task_context;
     let outgoing_for_task = Arc::clone(&outgoing);
+    let verify_mcp_results = config_snapshot.history_mode
+        == codex_protocol::protocol::ThreadHistoryMode::Paginated
+        && conversation.rollout_path().is_some();
     tokio::spawn(async move {
+        let mut replays = JoinSet::new();
+        let mut mcp_turn_id = String::new();
+        let mut mcp_result_ids = Vec::new();
         let shutdown_complete = loop {
             tokio::select! {
                 biased;
@@ -530,9 +566,15 @@ async fn start_listener(
                         &thread_watch_manager,
                         &outgoing_for_task,
                         &pending_thread_unloads,
+                        Some(&mut replays),
                         listener_command,
                     )
                     .await;
+                }
+                Some(result) = replays.join_next(), if !replays.is_empty() => {
+                    if let Err(error) = result {
+                        warn!("thread resume replay task failed: {error}");
+                    }
                 }
                 event = conversation.next_event() => {
                     let event = match event {
@@ -591,6 +633,25 @@ async fn start_listener(
                         ).await;
                     }
                     let is_shutdown_complete = matches!(event.msg, EventMsg::ShutdownComplete);
+                    let batch = if verify_mcp_results
+                        && let EventMsg::McpToolCallEnd(call) = &event.msg
+                        && call.is_success() && !call.turn_id.is_empty()
+                    {
+                        if mcp_turn_id != call.turn_id {
+                            mcp_turn_id.clone_from(&call.turn_id);
+                            mcp_result_ids.clear();
+                        }
+                        mcp_result_ids.push(call.call_id.clone());
+                        (mcp_result_ids.len() == THREAD_ITEMS_MAX_LIMIT).then(|| ThreadItemsReadParams {
+                            thread_id: conversation_id.to_string(),
+                            turn_id: mcp_turn_id.clone(),
+                            item_ids: std::mem::take(&mut mcp_result_ids),
+                            defer_images: false,
+                            defer_output: None,
+                        })
+                    } else {
+                        None
+                    };
                     apply_bespoke_event_handling(
                         event,
                         conversation_id,
@@ -605,6 +666,15 @@ async fn start_listener(
                     if is_shutdown_complete {
                         break true;
                     }
+                    // Storage may hold only a preview. A failed lookup leaves the live results intact.
+                    if let Some(batch) = batch
+                        && let Ok(saved) = ThreadRequestProcessor::read_thread_items(thread_store.as_ref(), batch).await
+                    {
+                        let mut state = thread_state.lock().await;
+                        if state.listener_generation == listener_generation {
+                            state.release_saved_mcp_results(&saved.data);
+                        }
+                    }
                 }
                 idle_guard = async {
                     if unloading_state.wait_for_unloading_trigger().await {
@@ -617,25 +687,44 @@ async fn start_listener(
                     let Some(_idle_guard) = idle_guard else {
                         break false;
                     };
-                    if !unloading_state.should_unload_now() {
+                    if unloading_state.due_policy().is_none() {
                         continue;
                     }
                     if matches!(conversation.agent_status().await, AgentStatus::Running) {
                         unloading_state.note_thread_activity_observed();
                         continue;
                     }
-                    {
+                    let policy = {
                         let mut pending_thread_unloads = pending_thread_unloads.lock().await;
                         if pending_thread_unloads.contains_key(&conversation_id) {
                             continue;
                         }
-                        if !unloading_state.should_unload_now() {
+                        let Some(policy) = unloading_state.due_policy() else {
                             continue;
-                        }
+                        };
                         pending_thread_unloads.insert(conversation_id, watch::channel(()).0);
-                    }
+                        policy
+                    };
                     if is_v2_child {
-                        let eviction = thread_manager.try_evict_v2_thread(Arc::clone(&conversation));
+                        let _requests = if policy == ThreadEvictionPolicy::PreserveSessionState {
+                            let requests = conversation.thread_extension_data().get_or_init(tokio::sync::RwLock::<McpRequests>::default);
+                            // Only this listener starts response handlers. Keep delivering
+                            // their queued resolutions while any observer is subscribed.
+                            let pending_responses = {
+                                let state = thread_state.lock().await;
+                                !state.response_tasks.is_empty() || !state.network_approvals.is_empty()
+                            };
+                            let guard = requests.try_write_owned();
+                            if pending_responses || guard.is_err() {
+                                pending_thread_unloads.lock().await.remove(&conversation_id);
+                                unloading_state.note_thread_activity_observed();
+                                continue;
+                            }
+                            guard.ok()
+                        } else {
+                            None
+                        };
+                        let eviction = thread_manager.try_evict_v2_thread_with_policy(Arc::clone(&conversation), policy);
                         tokio::pin!(eviction);
                         let result = match tokio::time::timeout(
                             Duration::from_secs(/*secs*/ 10), &mut eviction,
@@ -662,59 +751,7 @@ async fn start_listener(
                         };
                         {
                             let mut pending = pending_thread_unloads.lock().await;
-                            if !thread_state_manager.remove_unsubscribed_listener(
-                                conversation_id, &thread_state, listener_generation,
-                            ).await {
-                                pending.remove(&conversation_id);
-                                break false;
-                            }
-                        }
-                        outgoing_for_task
-                            .cancel_requests_for_thread(conversation_id, /*error*/ None)
-                            .await;
-                        // A runtime removed by someone else may already have a replacement.
-                        if outcome == ThreadEvictionOutcome::Evicted {
-                            thread_watch_manager
-                                .remove_thread(&conversation_id.to_string())
-                                .await;
-                            outgoing_for_task
-                                .send_server_notification(ServerNotification::ThreadClosed(
-                                    ThreadClosedNotification { thread_id: conversation_id.to_string() },
-                                ))
-                                .await;
-                        }
-                        pending_thread_unloads.lock().await.remove(&conversation_id);
-                        return;
-                    }
-                    if is_v2_child {
-                        let eviction = thread_manager.try_evict_v2_thread(Arc::clone(&conversation));
-                        tokio::pin!(eviction);
-                        let result = match tokio::time::timeout(
-                            Duration::from_secs(/*secs*/ 10), &mut eviction,
-                        ).await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                warn!(event.name = "codex.app_server.thread_shutdown_slow", "thread {conversation_id} shutdown is taking longer than expected; continuing to wait");
-                                eviction.await
-                            }
-                        };
-                        let outcome = match result {
-                            Ok(ThreadEvictionOutcome::Busy) => {
-                                pending_thread_unloads.lock().await.remove(&conversation_id);
-                                unloading_state.note_thread_activity_observed();
-                                continue;
-                            }
-                            Ok(outcome @ (ThreadEvictionOutcome::Evicted | ThreadEvictionOutcome::NotCurrent)) => outcome,
-                            Err(err) => {
-                                warn!("failed to evict thread {conversation_id}: {err}");
-                                pending_thread_unloads.lock().await.remove(&conversation_id);
-                                unloading_state.note_thread_activity_observed();
-                                continue;
-                            }
-                        };
-                        {
-                            let mut pending = pending_thread_unloads.lock().await;
-                            if !thread_state_manager.remove_unsubscribed_listener(
+                            if !thread_state_manager.remove_unowned_listener(
                                 conversation_id, &thread_state, listener_generation,
                             ).await {
                                 pending.remove(&conversation_id);
@@ -752,6 +789,8 @@ async fn start_listener(
                 }
             }
         };
+        // Dropping the set aborts replay workers before this listener retires.
+        drop(replays);
         // The thread owns its event sender, so waiting for channel closure retains
         // the runtime. Keep only the notification relay after ShutdownComplete.
         drop(conversation);
@@ -790,11 +829,14 @@ async fn start_listener(
                     &thread_watch_manager,
                     &outgoing_for_task,
                     &pending_thread_unloads,
+                    /*replays*/ None,
                     command,
                 )
             };
-            // Preserve the existing queue for late request resolutions and ordered
-            // notifications until normal listener cancellation or replacement.
+            // The relay no longer holds the runtime. Every recipient, including an
+            // automatic observer, can still be waiting for a late request resolution.
+            unloading_state.relay_only = true;
+            unloading_state.is_active = (false, Instant::now());
             loop {
                 tokio::select! {
                     biased;
@@ -823,7 +865,7 @@ async fn start_listener(
                                 continue;
                             }
                             let mut pending = pending_thread_unloads.lock().await;
-                            if !unloading_state.should_unload_now() {
+                            if unloading_state.due_policy().is_none() {
                                 continue;
                             }
                             if let Some(existing) = pending.get(&conversation_id) {
@@ -835,7 +877,7 @@ async fn start_listener(
                                     _ = completion.changed() => continue,
                                 }
                             }
-                            if !thread_state_manager.remove_unsubscribed_listener(
+                            if !thread_state_manager.remove_unowned_listener(
                                 conversation_id, &thread_state, listener_generation,
                             ).await {
                                 break;
@@ -947,7 +989,7 @@ pub(super) async fn unload_thread_without_subscribers(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_thread_listener_command(
+async fn handle_thread_listener_command(
     conversation_id: ThreadId,
     conversation: Option<&Arc<CodexThread>>,
     codex_home: &Path,
@@ -956,6 +998,7 @@ pub(super) async fn handle_thread_listener_command(
     thread_watch_manager: &ThreadWatchManager,
     outgoing: &Arc<OutgoingMessageSender>,
     pending_thread_unloads: &PendingThreadUnloads,
+    replays: Option<&mut JoinSet<()>>,
     listener_command: ThreadListenerCommand,
 ) {
     match listener_command {
@@ -963,7 +1006,7 @@ pub(super) async fn handle_thread_listener_command(
             request: resume_request,
             completion_tx,
         } => {
-            let Some(conversation) = conversation else {
+            let (Some(conversation), Some(replays)) = (conversation, replays) else {
                 // Dropping the completion sender returns the closing error.
                 return;
             };
@@ -976,9 +1019,11 @@ pub(super) async fn handle_thread_listener_command(
                 thread_watch_manager,
                 outgoing,
                 pending_thread_unloads,
+                replays,
                 *resume_request,
             )
             .await;
+            // The resume response is complete even if its replay is later cancelled.
             let _ = completion_tx.send(());
         }
         ThreadListenerCommand::EmitThreadGoalUpdated { turn_id, goal } => {
@@ -1024,31 +1069,6 @@ pub(super) async fn handle_thread_listener_command(
         ThreadListenerCommand::EmitThreadGoalSnapshot { state_db } => {
             send_thread_goal_snapshot_notification(outgoing, conversation_id, &state_db).await;
         }
-        ThreadListenerCommand::CompleteLateCommandApproval {
-            turn_id,
-            item_id,
-            completion_item,
-        } => {
-            let subscribers = thread_state_manager
-                .subscribed_connection_ids(conversation_id)
-                .await;
-            let outgoing = ThreadScopedOutgoingMessageSender::new(
-                Arc::clone(outgoing),
-                subscribers,
-                conversation_id,
-            );
-            complete_command_execution_item(
-                &conversation_id,
-                turn_id,
-                item_id,
-                *completion_item,
-                CommandExecutionStatus::Declined,
-                /*completed_at_ms*/ None,
-                &outgoing,
-                thread_state,
-            )
-            .await;
-        }
         ThreadListenerCommand::ResolveServerRequest {
             request_id,
             completion_tx,
@@ -1070,7 +1090,7 @@ pub(super) async fn handle_thread_listener_command(
     clippy::await_holding_invalid_type,
     reason = "running-thread resume subscription must be serialized against pending unloads"
 )]
-pub(super) async fn handle_pending_thread_resume_request(
+async fn handle_pending_thread_resume_request(
     conversation_id: ThreadId,
     conversation: &Arc<CodexThread>,
     _codex_home: &Path,
@@ -1079,10 +1099,12 @@ pub(super) async fn handle_pending_thread_resume_request(
     thread_watch_manager: &ThreadWatchManager,
     outgoing: &Arc<OutgoingMessageSender>,
     pending_thread_unloads: &PendingThreadUnloads,
+    replays: &mut JoinSet<()>,
     mut pending: crate::thread_state::PendingThreadResumeRequest,
 ) {
-    let (active_turn_metadata, mut active_turn, active_page_params) = {
+    let (mut active_turn, active_page_params, evicted_agent_ids, mut in_progress_items) = {
         let state = thread_state.lock().await;
+        let projection = state.live_thread_projection();
         let active_page_params = pending.initial_turns_page.as_ref().filter(|params| {
             pending
                 .paginated_initial_turns_page
@@ -1091,22 +1113,35 @@ pub(super) async fn handle_pending_thread_resume_request(
                     params.sort_direction != Some(SortDirection::Asc)
                         || (page.next_cursor.is_none()
                             && page.data.len() < thread_turns_page_size(params.limit))
-                        || state.active_turn_id().is_some_and(|active_turn_id| {
+                        || projection.current_turn_id().is_some_and(|active_turn_id| {
                             page.data.iter().any(|turn| turn.id == active_turn_id)
                         })
                 })
         });
         let items_view = if pending.include_turns {
-            Some(TurnItemsView::Full)
+            TurnItemsView::Full
+        } else if let Some(params) = active_page_params {
+            params.items_view.unwrap_or(TurnItemsView::Summary)
         } else {
-            active_page_params.map(|params| params.items_view.unwrap_or(TurnItemsView::Summary))
+            TurnItemsView::NotLoaded
         };
-        let active_turn =
-            items_view.and_then(|view| state.active_turn_snapshot_with_items_view(view));
+        // A legacy page is sliced later and may omit the current turn even with full items.
+        let includes_full_active_turn = pending.include_turns
+            || (pending.paginated_initial_turns_page.is_some()
+                && items_view == TurnItemsView::Full);
         (
-            state.active_turn_metadata_snapshot(),
-            active_turn,
+            projection.current_turn_snapshot(items_view),
             active_page_params,
+            if items_view == TurnItemsView::Full {
+                projection.evicted_agent_message_ids()
+            } else {
+                HashSet::new()
+            },
+            if includes_full_active_turn {
+                Vec::new()
+            } else {
+                projection.in_progress_items()
+            },
         )
     };
     if let Some(store) = pending.resume_cursor_store.as_deref()
@@ -1119,7 +1154,9 @@ pub(super) async fn handle_pending_thread_resume_request(
                 .iter_mut()
                 .flat_map(|page| &mut page.data),
         );
-        if let Err(error) = restore_evicted_agent_text(store, conversation_id, turn, stored).await {
+        if let Err(error) =
+            restore_evicted_payloads(store, conversation_id, turn, &evicted_agent_ids, stored).await
+        {
             outgoing.send_error(pending.request_id, error).await;
             return;
         }
@@ -1127,14 +1164,14 @@ pub(super) async fn handle_pending_thread_resume_request(
     tracing::debug!(
         thread_id = %conversation_id,
         request_id = ?pending.request_id,
-        active_turn_present = active_turn_metadata.is_some(),
-        active_turn_id = ?active_turn_metadata.as_ref().map(|turn| turn.turn_id.as_str()),
-        active_turn_status = ?active_turn_metadata.as_ref().map(|turn| &turn.status),
+        active_turn_present = active_turn.is_some(),
+        active_turn_id = ?active_turn.as_ref().map(|turn| turn.id.as_str()),
+        active_turn_status = ?active_turn.as_ref().map(|turn| &turn.status),
         "composing running thread resume response"
     );
     let has_live_in_progress_turn =
         matches!(conversation.agent_status().await, AgentStatus::Running)
-            || active_turn_metadata
+            || active_turn
                 .as_ref()
                 .is_some_and(|turn| matches!(turn.status, TurnStatus::InProgress));
 
@@ -1151,8 +1188,13 @@ pub(super) async fn handle_pending_thread_resume_request(
                 /*active_turn*/ None,
             );
         }
-        if let Some(active_turn) = active_turn.as_ref() {
-            merge_turn_history_with_active_turn(&mut thread.turns, active_turn.clone());
+        let full_turn = if pending.initial_turns_page.is_some() {
+            active_turn.clone()
+        } else {
+            active_turn.take()
+        };
+        if let Some(turn) = full_turn {
+            merge_turn_history_with_active_turn(&mut thread.turns, turn);
         }
     }
 
@@ -1165,6 +1207,8 @@ pub(super) async fn handle_pending_thread_resume_request(
         thread_status.clone(),
         has_live_in_progress_turn,
     );
+    // Inline review pages use the delegate's ID, while replayed items use the parent's ID.
+    let active_turn_id = active_turn.as_ref().map(|turn| turn.id.clone());
     let mut initial_turns_page = if let Some(mut page) = pending.paginated_initial_turns_page.take()
     {
         if let (Some(active_turn), Some(params)) = (active_turn, active_page_params) {
@@ -1211,11 +1255,32 @@ pub(super) async fn handle_pending_thread_resume_request(
         initial_turns_page = None;
     }
     if pending.redact_resume_payloads {
+        in_progress_items.retain_mut(|item| retain_redacted_resume_item(&mut item.item));
         redact_thread_resume_payloads(&mut thread.turns);
         if let Some(initial_turns_page) = initial_turns_page.as_mut() {
             redact_thread_resume_payloads(&mut initial_turns_page.data);
         }
     }
+
+    if let Some(id) = active_turn_id
+        && let Some(turn) = initial_turns_page
+            .as_ref()
+            .and_then(|page| page.data.iter().find(|turn| turn.id == id))
+    {
+        in_progress_items.retain(|started| {
+            turn.items_view != TurnItemsView::Full
+                && !turn.items.iter().any(|item| item.id() == started.item.id())
+        });
+    }
+    let omit_notification_media = conversation.enabled(Feature::OmitAppServerNotificationMedia);
+    let in_progress_notifications = in_progress_items.into_iter().map(|item| {
+        let notification = ServerNotification::ItemStarted(item);
+        if omit_notification_media {
+            without_notification_media(notification)
+        } else {
+            notification
+        }
+    });
 
     {
         let pending_thread_unloads = pending_thread_unloads.lock().await;
@@ -1241,28 +1306,32 @@ pub(super) async fn handle_pending_thread_resume_request(
         }
     }
 
-    let (turns_backwards_cursor, items_backwards_cursor) = if let Some(thread_store) =
-        pending.resume_cursor_store.as_ref()
-    {
-        match super::thread_processor::ThreadRequestProcessor::paginated_resume_backwards_cursors(
+    let history_head = if let Some(thread_store) = pending.resume_cursor_store.as_ref() {
+        match super::thread_processor::ThreadRequestProcessor::read_history_head(
             thread_store.as_ref(),
             conversation_id,
         )
         .await
         {
-            Ok(cursors) => cursors,
+            Ok(history_head) => history_head,
             Err(error) => {
                 outgoing.send_error(request_id, error).await;
                 return;
             }
         }
     } else {
-        (None, None)
+        ThreadHistoryHead::default()
     };
 
     let config_snapshot = pending.config_snapshot;
     let sandbox = config_snapshot.sandbox_policy().into();
-    let cwd = config_snapshot.cwd().clone();
+    let cwd = match thread_cwd_for_api(config_snapshot.cwd()) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            outgoing.send_error(request_id, error).await;
+            return;
+        }
+    };
     let ThreadConfigSnapshot {
         model,
         disabled_plugin_ids,
@@ -1290,7 +1359,9 @@ pub(super) async fn handle_pending_thread_resume_request(
         model_provider: model_provider_id,
         service_tier,
         cwd,
-        runtime_workspace_roots: workspace_roots,
+        runtime_workspace_roots: codex_utils_path_uri::LegacyAppPathString::from_abs_paths(
+            &workspace_roots,
+        ),
         instruction_sources,
         approval_policy: approval_policy.into(),
         approvals_reviewer: approvals_reviewer.into(),
@@ -1300,12 +1371,23 @@ pub(super) async fn handle_pending_thread_resume_request(
         collaboration_mode: Some(collaboration_mode),
         multi_agent_mode: MultiAgentMode::ExplicitRequestOnly,
         initial_turns_page,
-        turns_backwards_cursor,
-        items_backwards_cursor,
+        turns_backwards_cursor: history_head.turns_backwards_cursor,
+        items_backwards_cursor: history_head.items_backwards_cursor,
+        items_revision: history_head.items_revision,
     };
+    // Retire the previous replay before the new response can reach this client.
+    // The connection retains the receipt for any write already queued.
+    let stopped = thread_state_manager
+        .begin_resume_replay(conversation_id, connection_id)
+        .await;
     outgoing
         .send_response_with_thread_originator(request_id, response, originator)
         .await;
+    for notification in in_progress_notifications {
+        outgoing
+            .send_server_notification_to_connections(&[connection_id], notification)
+            .await;
+    }
     // Warm metadata-only resumes skip history reconstruction. Cold paginated children can
     // replay usage using attribution captured before the listener was attached.
     if let Some(token_usage_turn_id) = token_usage_turn_id {
@@ -1330,11 +1412,18 @@ pub(super) async fn handle_pending_thread_resume_request(
             );
         }
     }
-    outgoing
-        .replay_requests_to_connection_for_thread(connection_id, conversation_id)
-        .await;
-    // App-server owns resume response and snapshot ordering, so wait until
-    // replay completes before letting extensions react to the idle thread.
+    let requests = outgoing.pending_requests_for_thread(conversation_id).await;
+    if let Some(mut stopped) = stopped.filter(|_| !requests.is_empty()) {
+        let outgoing = Arc::clone(outgoing);
+        replays.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {}
+                _ = outgoing.replay_requests_to_connection(connection_id, requests) => {}
+            }
+        });
+    }
+    // Give queued input a chance to start before releasing the next same-thread RPC.
     conversation
         .emit_thread_idle_lifecycle_if_idle(ThreadIdleCause::Completed)
         .await;
@@ -1407,18 +1496,32 @@ pub(super) async fn resolve_pending_server_request(
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct HistoryItemId<'a>(Cow<'a, str>);
 
+pub(super) async fn restore_evicted_payloads<'a>(
+    store: &dyn ThreadStore,
+    thread_id: ThreadId,
+    turn: &mut Turn,
+    evicted_agent_ids: &HashSet<String>,
+    stored: impl Iterator<Item = &'a mut Turn>,
+) -> Result<(), JSONRPCErrorError> {
+    restore_evicted_mcp_results(store, thread_id, turn).await?;
+    restore_evicted_agent_text(store, thread_id, turn, evicted_agent_ids, stored).await
+}
+
 async fn restore_evicted_agent_text<'a>(
     store: &dyn ThreadStore,
     thread_id: ThreadId,
     turn: &mut Turn,
+    evicted_agent_ids: &HashSet<String>,
     stored: impl Iterator<Item = &'a mut Turn>,
 ) -> Result<(), JSONRPCErrorError> {
-    // Live history skips empty assistant completions, so every empty slot was evicted.
+    if evicted_agent_ids.is_empty() {
+        return Ok(());
+    }
     let mut missing: HashMap<_, _> = turn
         .items
         .iter_mut()
         .filter_map(|item| match &mut item.payload {
-            ThreadItemPayload::AgentMessage { id, text, .. } if text.is_empty() => {
+            ThreadItemPayload::AgentMessage { id, text, .. } if evicted_agent_ids.contains(id) => {
                 Some((HistoryItemId(Cow::Borrowed(id)), text))
             }
             _ => None,
@@ -1436,12 +1539,7 @@ async fn restore_evicted_agent_text<'a>(
     // The prepared page can predate some of the listener's items. Fetch only those gaps.
     let ids: Vec<_> = missing.keys().cloned().collect();
     for chunk in ids.chunks(THREAD_ITEMS_MAX_LIMIT) {
-        let params = ThreadItemsReadParams {
-            thread_id: thread_id.to_string(),
-            turn_id: turn.id.clone(),
-            item_ids: chunk.iter().map(|id| id.0.to_string()).collect(),
-        };
-        let saved = ThreadRequestProcessor::read_thread_items(store, params).await?;
+        let saved = read_evicted_items(store, thread_id, &turn.id, chunk).await?;
         fill_agent_text(&mut missing, saved.data.into_iter().map(|entry| entry.item));
     }
     if missing.is_empty() {
@@ -1466,6 +1564,67 @@ fn fill_agent_text(
             *slot = text;
         }
     }
+}
+
+async fn restore_evicted_mcp_results(
+    store: &dyn ThreadStore,
+    thread_id: ThreadId,
+    turn: &mut Turn,
+) -> Result<(), JSONRPCErrorError> {
+    let mut missing: HashMap<_, _> = turn
+        .items
+        .iter_mut()
+        .filter_map(|item| match &mut item.payload {
+            ThreadItemPayload::McpToolCall {
+                id,
+                status: McpToolCallStatus::Completed,
+                result,
+                ..
+            } if result.is_none() => Some((HistoryItemId(Cow::Borrowed(id)), result)),
+            _ => None,
+        })
+        .collect();
+    // A prepared page may contain a stale result for the same call ID.
+    let ids: Vec<_> = missing.keys().cloned().collect();
+    for chunk in ids.chunks(THREAD_ITEMS_MAX_LIMIT) {
+        let saved = read_evicted_items(store, thread_id, &turn.id, chunk).await?;
+        for entry in saved.data {
+            if let ThreadItemPayload::McpToolCall {
+                id,
+                status: McpToolCallStatus::Completed,
+                result: Some(result),
+                ..
+            } = entry.item.payload
+                && let Some(slot) = missing.remove(&HistoryItemId(Cow::Owned(id)))
+            {
+                *slot = Some(result);
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(internal_error(format!(
+            "saved history is missing completed MCP results for turn {}",
+            turn.id
+        )))
+    }
+}
+
+async fn read_evicted_items(
+    store: &dyn ThreadStore,
+    thread_id: ThreadId,
+    turn_id: &str,
+    ids: &[HistoryItemId<'_>],
+) -> Result<codex_app_server_protocol::ThreadItemsReadResponse, JSONRPCErrorError> {
+    let params = ThreadItemsReadParams {
+        thread_id: thread_id.to_string(),
+        turn_id: turn_id.to_owned(),
+        item_ids: ids.iter().map(|id| id.0.to_string()).collect(),
+        defer_images: false,
+        defer_output: None,
+    };
+    ThreadRequestProcessor::read_thread_items(store, params).await
 }
 
 pub(super) fn merge_turn_history_with_active_turn(turns: &mut Vec<Turn>, active_turn: Turn) {

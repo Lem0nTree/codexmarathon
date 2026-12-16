@@ -1,8 +1,30 @@
-//! Persist the user's Daybreak selection for the active thread and new threads.
+//! Resolve per-turn Daybreak access and persist the user's selection.
 
 use super::*;
+use codex_protocol::turn_input::CyberAccessProgram;
 
 impl App {
+    pub(super) fn daybreak_program_for_turn(
+        &self,
+        thread_id: ThreadId,
+        model: &str,
+    ) -> Result<Option<CyberAccessProgram>, String> {
+        let side_chat = self.chat_widget.side_conversation_active()
+            || self.threads.side_threads.contains_key(&thread_id);
+        // Omission allows the server to pick Daybreak, even when the side chat shows Off.
+        if side_chat && self.chat_widget.catalog_requires_daybreak(model) {
+            return Err(format!(
+                "{model} requires Daybreak. Side chats need a model with Standard access."
+            ));
+        }
+        crate::daybreak::program_for_turn(
+            self.chat_widget.model_catalog().models(),
+            model,
+            self.chat_widget.daybreak_account_eligible(),
+            !side_chat && self.chat_widget.daybreak_enabled_for_model(model),
+        )
+    }
+
     pub(super) async fn persist_daybreak_selection(
         &mut self,
         app_server: &mut AppServerSession,
@@ -14,13 +36,13 @@ impl App {
             .config_ref()
             .features
             .enabled(Feature::CliDaybreak)
-            || self.active_thread_id != Some(thread_id)
+            || self.active_thread_id() != Some(thread_id)
         {
             return false;
         }
         if enabled
             && (!self.chat_widget.daybreak_account_eligible()
-                || !crate::daybreak::available(&self.chat_widget.model_catalog().models))
+                || !crate::daybreak::available(self.chat_widget.model_catalog().models()))
         {
             self.chat_widget.add_error_message(
                 "Daybreak availability could not be confirmed for this account.".into(),
@@ -62,12 +84,7 @@ impl App {
             }
         }
         self.chat_widget.set_daybreak_enabled(enabled);
-        if self.primary_thread_id == Some(thread_id)
-            && let Some(session) = self.primary_session_configured.as_mut()
-        {
-            session.daybreak_enabled = enabled;
-        }
-        if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+        if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
                 session.daybreak_enabled = enabled;

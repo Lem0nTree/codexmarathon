@@ -11,9 +11,13 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadForkParams;
+use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadStartParams;
@@ -27,7 +31,6 @@ use codex_app_server_protocol::WebSearchItem;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
 use codex_models_manager::model_info::model_info_from_slug;
-use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use core_test_support::responses;
 use core_test_support::responses::strip_response_item_ids_from_json;
@@ -35,6 +38,7 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
+use test_case::test_case;
 use tokio::time::timeout;
 use wiremock::Mock;
 use wiremock::MockServer;
@@ -51,6 +55,122 @@ mod routing;
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(any(target_os = "macos", windows)))]
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn search_mcp_falls_back_to_hosted_search_for_a_custom_provider() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![responses::ev_completed("done")]),
+    )
+    .await;
+    let home = TempDir::new()?;
+    // A ChatGPT auth fixture would also override chatgpt_base_url and mask the provider check.
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config(r#"web_search = "live""#)
+        .disable_feature(Feature::StandaloneWebSearch)
+        .write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    assert_web_run_denied(&mut app, &thread.thread.id, "selected native").await?;
+    app.start_turn_and_wait_for_completion(TurnStartParams {
+        thread_id: thread.thread.id,
+        input: vec![V2UserInput::Text {
+            text: "Can you search?".into(),
+            text_elements: Vec::new(),
+        }],
+        ..Default::default()
+    })
+    .await?;
+    assert!(has_hosted_web_search(&mock.single_request().body_json()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_mcp_selection_applies_at_runtime_launch() -> Result<()> {
+    let home = TempDir::new()?;
+    let saved = app_test_support::create_fake_rollout(
+        home.path(),
+        "2025-01-05T12-00-00",
+        "2025-01-05T12:00:00Z",
+        "Saved user message",
+        Some("openai"),
+        /*git_info*/ None,
+    )?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let start = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    assert_web_run_denied(&mut app, &start.thread.id, "executing model step").await?;
+
+    // Cold resume selects MCP. A subsequent warm resume cannot switch it to native.
+    for use_search_mcp in [true, false] {
+        let id = app
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: saved.clone(),
+                use_search_mcp: Some(use_search_mcp),
+                ..Default::default()
+            })
+            .await?;
+        let _: ThreadResumeResponse = app.read_response(id).await?;
+        assert_web_run_denied(&mut app, &saved, "executing model step").await?;
+    }
+
+    let fork = app
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: saved,
+            use_search_mcp: Some(true),
+            config: Some(HashMap::from([(
+                "tools.web_search.context_size".into(),
+                json!("high"),
+            )])),
+            ..Default::default()
+        })
+        .await?;
+    let fork: ThreadForkResponse = app.read_response(fork).await?;
+    assert_web_run_denied(&mut app, &fork.thread.id, "selected native").await?;
+    Ok(())
+}
+
+// The direct-call guard reveals the runtime choice without a model request or
+// a mock endpoint, which would itself force the native path.
+async fn assert_web_run_denied(
+    app: &mut TestAppServer,
+    thread_id: &str,
+    expected: &str,
+) -> Result<()> {
+    let id = app
+        .send_mcp_server_tool_call_request(codex_app_server_protocol::McpServerToolCallParams {
+            thread_id: thread_id.into(),
+            server: "codex_apps".into(),
+            tool: "search_service.web_run".into(),
+            environment_id: None,
+            arguments: Some(json!({})),
+            meta: None,
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_error_message(codex_app_server_protocol::RequestId::Integer(id)),
+    )
+    .await??;
+    assert!(error.error.message.contains(expected), "{error:?}");
+    Ok(())
+}
 
 #[tokio::test]
 async fn standalone_web_search_round_trips_output() -> Result<()> {
@@ -85,8 +205,29 @@ enum WebSearchProvider {
     CustomResponses,
 }
 
+#[test_case(
+    r#"web_search = "cached""#, /*indexed_default*/ false, "",
+    [json!(false), json!(false), json!(true)]; "explicit_cached"
+)]
+#[test_case(
+    "", /*indexed_default*/ true, "",
+    [json!("indexed"), json!("indexed"), json!(true)]; "implicit_indexed"
+)]
+#[test_case(
+    r#"web_search = "indexed""#, /*indexed_default*/ true, "",
+    [json!("indexed"), json!("indexed"), json!("indexed")]; "explicit_indexed"
+)]
+#[test_case(
+    "", /*indexed_default*/ true, r#"allowed_web_search_modes = ["cached", "indexed"]"#,
+    [json!("indexed"), json!("indexed"), json!("indexed")]; "implicit_indexed_without_live"
+)]
 #[tokio::test]
-async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn() -> Result<()> {
+async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn(
+    root_config: &str,
+    indexed_default: bool,
+    requirements: &str,
+    expected: [Value; 3],
+) -> Result<()> {
     let server = responses::start_mock_server().await;
     let search_path = "/v1/alpha/search";
     mount_search_response(&server, search_path, /*expected_calls*/ 3).await;
@@ -131,13 +272,19 @@ async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn() -> R
     .await;
 
     let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&server.uri())
-        .with_root_config(r#"web_search = "cached""#)
+    let mut config = MockResponsesConfig::new(&server.uri())
+        .with_root_config(root_config)
         .enable_feature(Feature::StandaloneWebSearch)
         .enable_feature(Feature::DefaultModeRequestUserInput)
         .with_provider_config("supports_websockets = false")
-        .with_provider_config("supports_standalone_web_search = true")
-        .write(codex_home.path())?;
+        .with_provider_config("supports_standalone_web_search = true");
+    if indexed_default {
+        config = config.enable_feature(Feature::WebSearchIndexedDefault);
+    }
+    config.write(codex_home.path())?;
+    if !requirements.is_empty() {
+        std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
+    }
     let mut app = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
@@ -218,7 +365,7 @@ async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn() -> R
             observed.push(body["settings"]["external_web_access"].clone());
         }
     }
-    assert_eq!(observed, vec![json!(false), json!(false), json!(true)]);
+    assert_eq!(observed, expected);
     Ok(())
 }
 
@@ -226,6 +373,7 @@ async fn assert_standalone_web_search_round_trips_output(
     provider: WebSearchProvider,
     literature_search: bool,
 ) -> Result<()> {
+    let indexed_by_default = matches!(provider, WebSearchProvider::ChatGpt);
     let call_id = "web-run-1";
     let (model, query, commands) = if literature_search {
         (
@@ -339,12 +487,17 @@ async fn assert_standalone_web_search_round_trips_output(
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&env_overrides)
+        .without_managed_config()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
     let thread_req = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             service_name: Some("chatgpt_cca".to_string()),
+            config: Some(HashMap::from([(
+                "features.web_search_indexed_default".to_string(),
+                json!(indexed_by_default),
+            )])),
             ..Default::default()
         })
         .await?;
@@ -389,8 +542,8 @@ async fn assert_standalone_web_search_round_trips_output(
         .tool_by_name("web", "run")
         .context("web.run should be sent to the model")?;
     assert_eq!(
-        web_run.pointer("/parameters/properties/time/description"),
-        Some(&json!("Get time for the given UTC offsets."))
+        web_run.pointer("/parameters/properties/click/description"),
+        Some(&json!("Open links from previously opened pages."))
     );
     assert_eq!(
         web_run
@@ -446,6 +599,14 @@ async fn assert_standalone_web_search_round_trips_output(
     assert_eq!(
         search_body["settings"]["allowed_callers"],
         json!(["direct"])
+    );
+    assert_eq!(
+        search_body["settings"]["external_web_access"],
+        if indexed_by_default {
+            json!("indexed")
+        } else {
+            json!(false)
+        }
     );
     assert_eq!(
         search_body["input"]
@@ -529,6 +690,7 @@ async fn assert_standalone_web_search_round_trips_output(
     let mut reloaded_mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&env_overrides)
+        .without_managed_config()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let read_req = reloaded_mcp
@@ -611,419 +773,99 @@ async fn search_request(server: &MockServer, search_path: &str) -> Result<wiremo
         .context("expected standalone search request")
 }
 
-const XATU_V99: &str = "SonicBrowserToolV99";
-const PAPER_MODEL_TOOLS: &[&str] = &["literature_search_query", "other_model_tool"];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SearchPolicy {
-    Standard,
-    HostedOnly,
-    RequireNative,
-    RequireNativeClientMcp,
-    RequireNativeCached,
-    RequireNativeTelemetry,
-    RequireNativeDomainPolicy,
-    HostAllowedDomains(&'static [&'static str]),
-    Standalone(WebSearchMode),
-    Disabled,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiscoveryFailure {
-    Rpc(i32),
-    Http(u16),
-}
-
-/// Model Lab selection is resolved for the active turn on the same app-server used by both clients.
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::Standard, false; "xatu_literature_treatment")]
-#[test_case::test_case(XATU_V99, (&[], false), None, SearchPolicy::Standard, false; "xatu_control")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), Some(DiscoveryFailure::Rpc(-32603)), SearchPolicy::Standard, false; "critical_discovery_error")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), Some(DiscoveryFailure::Rpc(-32602)), SearchPolicy::Standard, false; "invalid_discovery_request")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), Some(DiscoveryFailure::Http(503)), SearchPolicy::Standard, false; "service_unavailable_after_retries_allows_fallback")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), Some(DiscoveryFailure::Http(403)), SearchPolicy::Standard, false; "forbidden_discovery_disables_search")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::HostedOnly, false; "work_hosted_only")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), Some(DiscoveryFailure::Rpc(-32603)), SearchPolicy::HostedOnly, false; "work_prohibits_native_fallback")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::Standard, true; "failed_invocation_never_replays_on_native")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, false), None, SearchPolicy::Standard, false; "host_disables_literature_only")]
-#[test_case::test_case(XATU_V99, (&["other_model_tool"], false), None, SearchPolicy::Standard, false; "model_with_other_supported_tools")]
-#[test_case::test_case("SonicBrowserToolV66", (PAPER_MODEL_TOOLS, false), None, SearchPolicy::Standard, false; "inherit_connector_version")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::RequireNative, false; "managed_native_requirement")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::RequireNativeClientMcp, false; "native_requirement_overrides_client_mcp_without_model_preference")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::RequireNativeCached, false; "native_requirement_enforces_cached_turn")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::RequireNativeTelemetry, false; "native_requirement_with_telemetry_and_no_search_connector")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::RequireNativeDomainPolicy, false; "native_requirement_cannot_bypass_connector_domain_policy")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::Standalone(WebSearchMode::Cached), false; "standalone_model_honors_cached_turn")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::Standalone(WebSearchMode::Live), false; "desktop_installation_id_preserves_standalone_search")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), Some(DiscoveryFailure::Rpc(-32603)), SearchPolicy::HostAllowedDomains(&[]), false; "empty_host_and_native_domain_lists_deny_fallback")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), Some(DiscoveryFailure::Rpc(-32603)), SearchPolicy::HostAllowedDomains(&["example.com"]), false; "matching_query_filter_cannot_authorize_cached_navigation")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::Standalone(WebSearchMode::Disabled), false; "standalone_model_honors_disabled_turn")]
-#[test_case::test_case(XATU_V99, (PAPER_MODEL_TOOLS, true), None, SearchPolicy::Disabled, false; "metadata_cannot_authorize_search")]
+#[test_case(Some(false), "", "selected native"; "native")]
+#[test_case(None, r#"allowed_web_search_modes = ["disabled"]"#, "disabled by admin"; "omitted_managed_off")]
 #[tokio::test]
-async fn model_lab_search_provider(
-    pinned_type: &str,
-    (supported_tools, pinned_literature): (&[&str], bool),
-    error: Option<DiscoveryFailure>,
-    policy: SearchPolicy,
-    invocation_error: bool,
+async fn search_mcp_direct_calls_obey_ordinary_search_policy(
+    choice: Option<bool>,
+    requirements: &str,
+    expected_error: &str,
 ) -> Result<()> {
+    use codex_app_server_protocol::McpServerToolCallParams;
+    use codex_app_server_protocol::McpServerToolCallResponse;
+    use codex_app_server_protocol::RequestId;
     use core_test_support::apps_test_server::AppsTestServer;
-    use std::sync::Arc;
-    use std::sync::Mutex;
+    use core_test_support::apps_test_server::recorded_apps_tool_calls;
+
     let server = responses::start_mock_server().await;
-    let tool = json!({
-        "name": "search_service.web_run", "description": "Search", "annotations": {"readOnlyHint": true},
-        "inputSchema": {"type":"object","properties":{"system2_search_query":{"type":"array"},"open":{"type":"array"}}},
-        "_meta": {"connector_id": codex_mcp::SEARCH_CONNECTOR, "connector_name":"search_service"}
-    });
-    let catalog_tools = if policy == SearchPolicy::RequireNativeTelemetry {
-        vec![]
-    } else {
-        vec![tool.clone()]
-    };
-    let apps =
-        AppsTestServer::mount_with_tools(&server, Arc::new(Mutex::new(catalog_tools))).await?;
-    let mut pinned = tool;
-    let search_query = if pinned_type == "SonicBrowserToolV66" {
-        let properties = pinned["inputSchema"]["properties"]
-            .as_object_mut()
-            .context("search schema")?;
-        let query = properties
-            .remove("system2_search_query")
-            .context("query schema")?;
-        properties.insert("system1_search_query".into(), query);
-        "system1_search_query"
-    } else {
-        "system2_search_query"
-    };
-    if pinned_literature {
-        pinned["inputSchema"]["properties"]["literature_search_query"] =
-            json!({"type":"array","items":{"type":"object"}});
-    }
-    let profile =
-        json!({"config":{"tool_type":pinned_type,"allow_literature_search":pinned_literature}});
-    pinned["_meta"]["_codex_apps"] = json!({"invocation_context":profile});
-    Mock::given(method("POST"))
-        .and(wiremock::matchers::body_partial_json(json!({
-            "method":"tools/list","params":{"_meta":{"x-codex-turn-metadata":{"mcp_request_meta":{
-                "openai/search_context":{"model_supported_tools":supported_tools}
-            }}}}
-        })))
-        .respond_with(move |r: &wiremock::Request| {
-            let req: Value = r.body_json().expect("JSON-RPC request");
-            let mut response = json!({"jsonrpc":"2.0","id":req["id"]});
-            match error {
-                Some(DiscoveryFailure::Http(status)) => return ResponseTemplate::new(status),
-                Some(DiscoveryFailure::Rpc(code)) => {
-                    response["error"] = json!({"code":code,"message":"discovery failed"});
-                }
-                None => response["result"] = json!({"tools":[pinned]}),
-            }
-            ResponseTemplate::new(200).set_body_json(response)
-        })
-        .with_priority(1)
-        .mount(&server)
-        .await;
-    let namespace = "mcp__codex_apps__search_service";
-    let key = if pinned_literature {
-        "literature_search_query"
-    } else {
-        search_query
-    };
-    let commands = json!({(key): [{"q":"plasma biomarkers"}]});
-    let mut steps = Vec::new();
-    let native = matches!(
-        policy,
-        SearchPolicy::RequireNative
-            | SearchPolicy::RequireNativeClientMcp
-            | SearchPolicy::RequireNativeCached
-            | SearchPolicy::RequireNativeTelemetry
-            | SearchPolicy::Standalone(WebSearchMode::Cached | WebSearchMode::Live)
-    ) || (matches!(
-        error,
-        Some(DiscoveryFailure::Rpc(-32603) | DiscoveryFailure::Http(503))
-    ) && policy == SearchPolicy::Standard);
-    if let SearchPolicy::HostAllowedDomains(domains) = policy
-        && !domains.is_empty()
-    {
-        // A stale model call must not reach native, even for a URL already in its cache.
-        steps.push(responses::sse(vec![
-            responses::ev_function_call_with_namespace(
-                "outside",
-                "web",
-                "run",
-                &json!({"open":[{"ref_id":"https://outside.example/paper"}]}).to_string(),
-            ),
-            responses::ev_completed("outside"),
-        ]));
-    }
-    if native {
-        mount_search_response(&server, "/v1/alpha/search", /*expected_calls*/ 1).await;
-        steps.push(responses::sse(vec![
-            responses::ev_function_call_with_namespace(
-                "native-search",
-                "web",
-                "run",
-                &commands.to_string(),
-            ),
-            responses::ev_completed("native"),
-        ]));
-    }
-    let allow_hosted = matches!(
-        policy,
-        SearchPolicy::Standard | SearchPolicy::HostedOnly | SearchPolicy::HostAllowedDomains(_)
-    );
-    let hosted = allow_hosted && error.is_none();
-    if hosted {
-        steps.push(responses::sse(vec![
-            responses::ev_tool_search_call(
-                "find-search",
-                &json!({"query": "search_service web_run"}),
-            ),
-            responses::ev_completed("discovered"),
-        ]));
-        steps.push(responses::sse(vec![
-            responses::ev_function_call_with_namespace(
-                "search-1",
-                namespace,
-                "_web_run",
-                &commands.to_string(),
-            ),
-            responses::ev_completed("resp-1"),
-        ]));
-        Mock::given(method("POST"))
-            .and(wiremock::matchers::body_partial_json(json!({
-                "method": "tools/call",
-                "params": {"name": "search_service.web_run"}
-            })))
-            .respond_with(move |r: &wiremock::Request| {
-                let body: Value = r.body_json().expect("JSON-RPC request");
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "jsonrpc": "2.0",
-                    "id": body["id"],
-                    "result": {
-                        "isError": invocation_error,
-                        "content": [{"type": "text", "text": "search result"}]
-                    }
-                }))
-            })
-            .with_priority(1)
-            .mount(&server)
-            .await;
-    }
-    steps.push(responses::sse(vec![
-        responses::ev_assistant_message("msg", "Done"),
-        responses::ev_completed("resp-final"),
-    ]));
-    let responses = responses::mount_sse_sequence(&server, steps).await;
+    AppsTestServer::mount(&server).await?;
     let home = TempDir::new()?;
-    let mut model = model_info_from_slug("mock-model");
-    model.web_search_provider = match policy {
-        SearchPolicy::RequireNativeClientMcp => None,
-        SearchPolicy::Standalone(_) => {
-            Some(codex_protocol::openai_models::WebSearchProvider::Standalone)
-        }
-        _ => Some(codex_protocol::openai_models::WebSearchProvider::SearchMcp),
-    };
-    model.supports_search_tool = true;
-    model.use_responses_lite = true;
-    model.experimental_supported_tools = supported_tools
-        .iter()
-        .map(|tool| (*tool).to_owned())
-        .collect();
-    let catalog = home.path().join("models.json");
-    std::fs::write(&catalog, serde_json::to_vec(&json!({"models":[model]}))?)?;
-    let mode = if matches!(policy, SearchPolicy::HostedOnly | SearchPolicy::Disabled) {
-        "disabled"
-    } else {
-        "live"
-    };
-    if matches!(
-        policy,
-        SearchPolicy::RequireNative
-            | SearchPolicy::RequireNativeClientMcp
-            | SearchPolicy::RequireNativeCached
-            | SearchPolicy::RequireNativeTelemetry
-            | SearchPolicy::RequireNativeDomainPolicy
-    ) {
-        std::fs::write(
-            home.path().join("requirements.toml"),
-            "[feature_requirements]\nstandalone_web_search = true\n",
-        )?;
-    }
-    let client_provider = if policy == SearchPolicy::RequireNativeClientMcp {
-        "search_mcp"
-    } else {
-        "standalone"
-    };
-    let domain_config = match policy {
-        SearchPolicy::HostAllowedDomains(domains) => format!(
-            "\ntools.web_search.allowed_domains = {}",
-            serde_json::to_string(domains)?
-        ),
-        _ => String::new(),
-    };
     MockResponsesConfig::new(&server.uri())
         .with_root_config(&format!(
-            "chatgpt_base_url = {}\nmodel_catalog_json = {}\nweb_search = \"{mode}\"\ntools.client_search_provider = \"{client_provider}\"{domain_config}",
-            serde_json::to_string(&apps.chatgpt_base_url)?,
-            serde_json::to_string(&catalog)?,
+            "chatgpt_base_url = \"{}\"\nweb_search = \"cached\"",
+            server.uri()
         ))
-        .with_model_provider("openai-custom")
-        .with_provider_name("OpenAI")
-        .with_provider_config("requires_openai_auth = true")
-        .with_features(&[
-            (Feature::Apps, !matches!(policy, SearchPolicy::Standalone(_))),
-            (Feature::StandaloneWebSearch, true),
-            (Feature::HostedSearchPolicy, policy == SearchPolicy::HostedOnly),
-        ].into())
-        .with_provider_config("supports_websockets = false")
-        .with_provider_config("supports_standalone_web_search = true")
+        .enable_feature(Feature::Apps)
         .write(home.path())?;
+    if !requirements.is_empty() {
+        std::fs::write(home.path().join("requirements.toml"), requirements)?;
+    }
     write_chatgpt_auth(
         home.path(),
-        ChatGptAuthFixture::new("test-account-token").account_id("account-123"),
+        ChatGptAuthFixture::new("access-chatgpt"),
         AuthCredentialsStoreMode::File,
     )?;
     let mut app = TestAppServer::builder()
         .with_codex_home(home.path())
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
-        .build_initialized()
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
-    let thread = app.start_thread(ThreadStartParams::default()).await?.thread;
-    if allow_hosted {
-        // A binding captured during MCP startup need not be cached: its catalogs can
-        // still change. Measure per-turn discovery reuse with an already stable binding.
-        timeout(
+    let thread = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: choice,
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    let connector = "connector_openai_search_service";
+    // Request metadata can route to an action even when the supplied tool name differs.
+    for (name, meta) in [
+        ("search_service__service2.web_run", None),
+        (
+            "search_service.legal_search",
+            Some(json!({
+                "_codex_apps": {"resource_uri": format!("/{connector}/link_search/web_run")},
+            })),
+        ),
+    ] {
+        let id = app
+            .send_mcp_server_tool_call_request(McpServerToolCallParams {
+                thread_id: thread.id.clone(),
+                server: "codex_apps".into(),
+                tool: name.into(),
+                meta,
+                environment_id: None,
+                arguments: Some(json!({})),
+            })
+            .await?;
+        let error = timeout(
             DEFAULT_READ_TIMEOUT,
-            app.read_stream_until_matching_notification("search connector ready", |notification| {
-                notification.method == "mcpServer/startupStatus/updated"
-                    && notification.params.as_ref().is_some_and(|params| {
-                        params["threadId"] == thread.id
-                            && params["name"] == codex_mcp::CODEX_APPS_MCP_SERVER_NAME
-                            && params["status"] == "ready"
-                    })
-            }),
+            app.read_stream_until_error_message(RequestId::Integer(id)),
         )
         .await??;
+        assert!(error.error.message.contains(expected_error), "{error:?}");
     }
-    app.start_turn_and_wait_for_completion(TurnStartParams {
-        thread_id: thread.id,
-        responsesapi_client_metadata: match policy {
-            SearchPolicy::HostedOnly | SearchPolicy::Disabled => Some(json!({"mode":"live"})),
-            SearchPolicy::RequireNativeCached => Some(json!({"mode":"cached"})),
-            SearchPolicy::RequireNativeTelemetry => {
-                Some(json!({"telemetry_attributes":{"source":"test"}}))
-            }
-            SearchPolicy::RequireNativeDomainPolicy => {
-                Some(json!({"allowed_domains":["example.org"]}))
-            }
-            SearchPolicy::HostAllowedDomains([]) => Some(json!({"allowed_domains":[]})),
-            SearchPolicy::HostAllowedDomains(domains) => {
-                Some(json!({"mode":"cached","allowed_domains":domains}))
-            }
-            SearchPolicy::Standalone(mode) => Some(json!({"mode":mode})),
-            _ => None,
-        }
-        .map(|context| {
-            let mut meta = json!({"openai/search_context":context});
-            if matches!(
-                policy,
-                SearchPolicy::Standalone(_) | SearchPolicy::RequireNativeTelemetry
-            ) {
-                meta["openai/codex_installation_id"] = json!("desktop-installation");
-            }
-            [("mcp_request_meta".to_string(), meta.to_string())].into()
-        }),
-        input: vec![V2UserInput::Text {
-            text: "Search papers".into(),
-            text_elements: vec![],
-        }],
-        ..Default::default()
-    })
-    .await?;
-    let requests = responses.requests();
-    let received = server
-        .received_requests()
-        .await
-        .context("recorded search requests")?;
-    let rpc: Vec<Value> = received
-        .iter()
-        .filter_map(|r| r.body_json::<Value>().ok())
-        .filter(|r| r.get("method").is_some())
-        .collect();
-    let scoped_lists = rpc
-        .iter()
-        .filter(|r| r["method"] == "tools/list")
-        .filter_map(|r| {
-            r.pointer("/params/_meta/x-codex-turn-metadata/mcp_request_meta/openai~1search_context")
+    assert!(recorded_apps_tool_calls(&server).await.is_empty());
+
+    let legal = app
+        .send_mcp_server_tool_call_request(McpServerToolCallParams {
+            thread_id: thread.id,
+            server: "codex_apps".into(),
+            tool: "search_service.legal_search".into(),
+            meta: Some(json!({
+                "_codex_apps": {"resource_uri": format!("/{connector}/link_search/legal_search")},
+                "legal_request_marker": "preserved",
+            })),
+            environment_id: None,
+            arguments: Some(json!({})),
         })
-        .filter(|ctx| ctx["model_supported_tools"] == json!(supported_tools))
-        .count();
-    if error == Some(DiscoveryFailure::Http(503)) {
-        assert!(scoped_lists > 1, "fallback should follow a discovery retry");
-    } else {
-        assert_eq!(scoped_lists, usize::from(allow_hosted));
-    }
-    let request = requests[0].body_json();
-    let tools = request["input"]
-        .as_array()
-        .context("Lite input")?
-        .iter()
-        .find(|item| item["type"] == "additional_tools")
-        .context("Lite additional_tools")?;
-    let find_tool = |ns: &str, name: &str| responses::namespace_child_tool(tools, ns, name);
-    assert_eq!(find_tool("web", "run").is_some(), native);
-    assert!(!has_hosted_web_search(&request));
-    assert!(find_tool(namespace, "_web_run").is_none());
-    if hosted {
-        let found = requests[1].tool_search_output("find-search");
-        let tool = responses::namespace_child_tool(&found, namespace, "_web_run")
-            .context("profiled search tool in the lookup result")?;
-        assert_eq!(
-            tool.pointer("/parameters/properties/literature_search_query")
-                .is_some(),
-            pinned_literature
-        );
-        assert!(
-            requests[2]
-                .function_call_output("search-1")
-                .to_string()
-                .contains("search result")
-        );
-    }
+        .await?;
+    let _: McpServerToolCallResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(legal)).await??;
+    let calls = recorded_apps_tool_calls(&server).await;
+    assert_eq!(calls.len(), 1);
     assert_eq!(
-        received
-            .iter()
-            .filter(|r| r.url.path().ends_with("/alpha/search"))
-            .count(),
-        usize::from(native)
+        calls[0]["params"]["_meta"]["legal_request_marker"],
+        "preserved"
     );
-    if matches!(
-        policy,
-        SearchPolicy::Standalone(WebSearchMode::Cached)
-            | SearchPolicy::RequireNativeCached
-            | SearchPolicy::RequireNativeTelemetry
-    ) {
-        let body = search_request(&server, "/v1/alpha/search")
-            .await?
-            .body_json::<Value>()?;
-        assert_eq!(
-            body["settings"]["external_web_access"],
-            policy == SearchPolicy::RequireNativeTelemetry
-        );
-    }
-    let calls = core_test_support::apps_test_server::recorded_apps_tool_calls(&server).await;
-    assert_eq!(calls.len(), usize::from(hosted));
-    if let Some(call) = calls.first() {
-        assert_eq!(call["params"]["arguments"], commands);
-        assert_eq!(
-            call.pointer("/params/_meta/x-codex-turn-metadata/mcp_request_meta/openai~1search_context/model_supported_tools"),
-            Some(&json!(supported_tools))
-        );
-        assert_eq!(
-            call.pointer("/params/_meta/_codex_apps/invocation_context"),
-            Some(&profile)
-        );
-    }
     Ok(())
 }

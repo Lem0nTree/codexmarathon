@@ -11,9 +11,11 @@ use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
 use ratatui::layout::Rect;
 use ratatui::layout::Size;
+use std::io::Write;
 use std::process::Command;
 
 const CHILD_ENV: &str = "CODEX_TUI_OWNED_SCREEN_CHILD";
+const SIXEL_RESIZE_MODE_ENV: &str = "CODEX_TUI_SIXEL_RESIZE_MODE";
 
 #[test]
 fn owned_screen_preserves_inline_viewport_across_overlay_handoff_and_resume() {
@@ -75,7 +77,7 @@ async fn owned_screen_lifecycle_child() {
     let mut pager = Overlay::new_static_with_lines(
         vec!["static pager".into()],
         "DETAILS".to_string(),
-        crate::keymap::RuntimeKeymap::defaults().pager,
+        crate::keymap::RuntimeKeymap::defaults().pager.clone(),
     );
     pager
         .handle_event(&mut tui, TuiEvent::FocusLost)
@@ -108,7 +110,7 @@ async fn owned_screen_lifecycle_child() {
     let mut pager = Overlay::new_static_with_lines(
         vec!["static pager".into()],
         "DETAILS".to_string(),
-        crate::keymap::RuntimeKeymap::defaults().pager,
+        crate::keymap::RuntimeKeymap::defaults().pager.clone(),
     );
     pager
         .handle_event(&mut tui, TuiEvent::FocusLost)
@@ -123,12 +125,7 @@ async fn owned_screen_lifecycle_child() {
         .leave(tui.terminal.backend_mut())
         .expect("suspend static pager");
     super::job_control::PreparedResumeAction::RestoreAltScreen
-        .apply(
-            &mut tui.terminal,
-            Size::new(/*width*/ 80, /*height*/ 24),
-            /*owned*/ false,
-            tui.mouse_capture.captures_mouse(/*owned_screen*/ false),
-        )
+        .apply(&mut tui, Size::new(/*width*/ 80, /*height*/ 24))
         .expect("resume static pager");
     pager
         .handle_event(
@@ -173,12 +170,7 @@ async fn owned_screen_lifecycle_child() {
         .expect("suspend screen");
     let resumed = Size::new(/*width*/ 100, /*height*/ 30);
     super::job_control::PreparedResumeAction::RestoreAltScreen
-        .apply(
-            &mut tui.terminal,
-            resumed,
-            /*owned*/ true,
-            /*capture_mouse*/ true,
-        )
+        .apply(&mut tui, resumed)
         .expect("resume owned screen");
     assert_eq!(
         (
@@ -206,14 +198,147 @@ async fn owned_screen_lifecycle_child() {
         .expect("release session screen");
     assert_eq!(tui.terminal.viewport_area, inline);
 
+    // Resuming inline must still purge the old rows before replaying history.
+    tui.queue_history_replay(Vec::new(), super::HistoryLineWrapPolicy::PreWrap);
+    super::job_control::PreparedResumeAction::RealignViewport(Rect::default())
+        .apply(&mut tui, resumed)
+        .expect("resume inline");
+    tui.apply_deferred_clear().expect("clear before replay");
+    assert_eq!(tui.terminal.viewport_area, Rect { y: 0, ..inline });
+
     // A fresh fullscreen launch defers terminal entry until its first frame.
-    tui.terminal.tmux_kitty_image_base = Some(0x80_0100);
-    let support =
-        crate::pets::PetImageSupport::Unsupported(crate::pets::PetImageUnsupportedReason::Tmux);
+    tui.terminal.virtual_image_base = Some(0x80_0100);
+    let support = crate::pets::PetImageSupport::Unsupported(
+        crate::pets::PetImageUnsupportedReason::RequiresVirtualPlacement,
+    );
     tui.prepare_owned_screen(/*owned*/ true)
         .expect("prepare fullscreen");
     assert_eq!(support.protocol(), Some(crate::pets::ImageProtocol::Kitty));
     tui.set_owned_screen(/*owned*/ false)
         .expect("return to scrollback");
     assert_eq!(support.protocol(), None);
+}
+
+#[test]
+fn owned_screen_resize_preserves_text_under_the_previous_sixel_pet() {
+    let resized = sixel_resize_output("direct");
+    assert_sixel_resize_preserves_text(&resized);
+}
+
+#[test]
+fn owned_screen_editor_return_after_resize_preserves_text_under_the_previous_sixel_pet() {
+    let resized = sixel_resize_output("editor-handoff");
+    assert_sixel_resize_preserves_text(&resized);
+}
+
+fn sixel_resize_output(mode: &str) -> String {
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "tui::owned_screen_tests::owned_screen_sixel_resize_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(SIXEL_RESIZE_MODE_ENV, mode)
+        .output()
+        .expect("run isolated Sixel resize child");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let output = String::from_utf8(output.stdout).expect("terminal output");
+    let (_, resized) = output
+        .split_once("BEGIN SIXEL RESIZE\n")
+        .expect("resize marker");
+    let (resized, _) = resized
+        .split_once("END SIXEL RESIZE\n")
+        .expect("end marker");
+    resized.to_owned()
+}
+
+fn assert_sixel_resize_preserves_text(resized: &str) {
+    let mut terminal = vt100::Parser::new(
+        /*rows*/ 24, /*cols*/ 40, /*scrollback_len*/ 0,
+    );
+    terminal.process(resized.as_bytes());
+    let row = terminal
+        .screen()
+        .rows(/*start*/ 25, /*width*/ 15)
+        .nth(3)
+        .expect("text row");
+    assert_eq!(row, "Ask Codex");
+    let (before_text, _) = resized.split_once("Ask Codex").expect("prompt text");
+    assert!(
+        before_text.contains("\x1b[2J"),
+        "missing full-screen erase before the prompt"
+    );
+    // A redraw and a subsequent hide both clear the new sprite's cells.
+    assert_eq!(resized.matches("\x1b[4;3H    ").count(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "spawned by the owned-screen Sixel resize test"]
+async fn owned_screen_sixel_resize_child() {
+    use crate::pets::AmbientPetDraw;
+    use crate::pets::ImageProtocol;
+    use ratatui::style::Style;
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("pet cache");
+    std::fs::write(dir.path().join("frame_h75_v2.six"), b"\x1bPq\x1b\\")
+        .expect("cached Sixel frame");
+    let mut sprite = AmbientPetDraw {
+        frame: dir.path().join("frame.png"),
+        protocol: ImageProtocol::Sixel,
+        x: 25,
+        y: 3,
+        clear_top_y: 3,
+        columns: 4,
+        rows: 2,
+        height_px: 75,
+        sixel_dir: dir.path().into(),
+    };
+    let mut tui = super::test_support::make_test_tui().expect("test tui");
+    tui.prepare_owned_screen(/*owned*/ true)
+        .expect("owned screen");
+    let wide = Size::new(/*width*/ 80, /*height*/ 24);
+    tui.screen_size_for_event(&TuiEvent::Resize(wide))
+        .expect("wide size");
+    tui.draw(wide.height, |_| {}).expect("wide frame");
+    tui.draw_ambient_pet_image(Some(sprite.clone()))
+        .expect("old sprite");
+
+    std::io::stdout()
+        .write_all(b"BEGIN SIXEL RESIZE\n")
+        .expect("write begin resize marker");
+    let narrow = Size::new(/*width*/ 40, /*height*/ 24);
+    let event = if std::env::var(SIXEL_RESIZE_MODE_ENV).as_deref() == Ok("editor-handoff") {
+        tui.leave_alt_screen_for_handoff().expect("yield to editor");
+        tui.terminal.set_screen_size_for_test(narrow);
+        tui.enter_alt_screen().expect("return from editor");
+        assert_eq!(tui.terminal.last_known_screen_size, narrow);
+        TuiEvent::Resume
+    } else {
+        TuiEvent::Resize(narrow)
+    };
+    tui.screen_size_for_event(&event).expect("narrow size");
+    tui.draw(narrow.height, |frame| {
+        frame
+            .buffer
+            .set_string(/*x*/ 25, /*y*/ 3, "Ask Codex", Style::default());
+    })
+    .expect("narrow frame");
+    sprite.x = 2;
+    tui.draw_ambient_pet_image(Some(sprite))
+        .expect("new sprite");
+    tui.clear_ambient_pet_image().expect("hide sprite");
+    std::io::stdout()
+        .write_all(b"END SIXEL RESIZE\n")
+        .expect("write end resize marker");
 }

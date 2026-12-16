@@ -63,9 +63,10 @@ async fn fresh_logo_returns_only_to_the_ordinary_composer() -> Result<()> {
     app.transcript_view.begin_search();
     draw(&mut app, &mut tui, size)?;
     assert!(!has_blossom(&tui));
-    app.transcript_view.handle_key(
+    let thread_view = app.thread_views.current_mut();
+    thread_view.transcript_view.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        &app.transcript_cells,
+        &thread_view.transcript_cells,
     );
     draw(&mut app, &mut tui, size)?;
     assert!(has_blossom(&tui));
@@ -263,13 +264,14 @@ async fn submitting_a_draft_dismisses_logo_even_after_clear() -> Result<()> {
         .apply_external_edit("first prompt".to_string());
     draw(&mut app, &mut tui, size)?;
     let drafting = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
-    assert!(!has_blossom(&tui));
+    assert!(has_blossom(&tui));
     assert!(text(drafting).contains("first prompt"));
     app.chat_widget.apply_external_edit(String::new());
     draw(&mut app, &mut tui, size)?;
     assert!(has_blossom(&tui));
-    app.chat_widget
-        .apply_external_edit("first prompt".to_string());
+    app.chat_widget.handle_paste("first prompt".to_string());
+    draw(&mut app, &mut tui, size)?;
+    assert!(has_blossom(&tui));
     app.chat_widget
         .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     draw(&mut app, &mut tui, size)?;
@@ -310,14 +312,15 @@ async fn empty_state_animation_survives_plain_transcript_clicks() -> Result<()> 
         (MouseEventKind::Drag(MouseButton::Left), 18, false),
         (MouseEventKind::Up(MouseButton::Left), 18, false),
     ] {
-        app.transcript_view.handle_mouse(
+        let thread_view = app.thread_views.current_mut();
+        thread_view.transcript_view.handle_mouse(
             MouseEvent {
                 kind,
                 column,
                 row: 1,
                 modifiers: KeyModifiers::NONE,
             },
-            &app.transcript_cells,
+            &thread_view.transcript_cells,
         );
         draw(&mut app, &mut tui, size)?;
         assert_eq!(has_blossom(&tui), visible);
@@ -325,12 +328,8 @@ async fn empty_state_animation_survives_plain_transcript_clicks() -> Result<()> 
             assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
         }
     }
-    assert!(
-        app.transcript_view
-            .selected_text(&app.transcript_cells)
-            .is_some()
-    );
-    app.transcript_view.end_selection(&app.transcript_cells);
+    assert!(app.selected_transcript_text().is_some());
+    app.end_transcript_selection();
     draw(&mut app, &mut tui, size)?;
     assert!(!has_blossom(&tui));
     app.transcript_view.jump_to_latest();

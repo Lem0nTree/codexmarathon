@@ -2,17 +2,13 @@
 //! Completions reach the shared accounting path before output replay or retry.
 
 use std::collections::VecDeque;
-use std::future::Future;
 use std::sync::Arc;
 
-use codex_async_utils::OrCancelExt;
-use codex_guardian_reviewer::DenialResample;
-use codex_guardian_reviewer::GuardianReviewResponse;
-use codex_protocol::error::Result as CodexResult;
+use codex_guardian_reviewer::ReviewResponseSelection;
 use codex_protocol::models::ResponseItem;
 use futures::StreamExt;
-use tokio_util::sync::CancellationToken;
 
+use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
 use crate::client_common::SamplingStream;
@@ -20,24 +16,34 @@ use crate::session::session::Session;
 use crate::session::turn::get_last_assistant_message_from_turn;
 use crate::tools::ToolRouter;
 
+struct BufferedReview {
+    retry_prompt: Option<Arc<Prompt>>,
+    output: Vec<ResponseItem>,
+}
+
 #[derive(Default)]
 pub(crate) struct ResponseResampling {
-    policy: Option<Arc<DenialResample>>,
-    buffered_output: Option<Vec<ResponseItem>>,
+    selection: Option<Arc<ReviewResponseSelection>>,
+    review: Option<BufferedReview>,
     pub(crate) accepted_output: VecDeque<ResponseItem>,
-    pub(crate) retry_pending: bool,
     pub(crate) update_usage_boundary: bool,
 }
 
 impl ResponseResampling {
-    pub(crate) fn new(session: &Session) -> Self {
-        let policy = session
+    pub(crate) fn new(session: &Session, prompt: &Arc<Prompt>) -> Self {
+        let selection = session
             .services
             .thread_extension_data
-            .get::<DenialResample>();
+            .get::<ReviewResponseSelection>();
         Self {
-            buffered_output: policy.as_ref().map(|_| Vec::new()),
-            policy,
+            review: selection
+                .as_ref()
+                .filter(|selection| selection.reconsider_denials())
+                .map(|_| BufferedReview {
+                    retry_prompt: Some(Arc::clone(prompt)),
+                    output: Vec::new(),
+                }),
+            selection,
             ..Self::default()
         }
     }
@@ -54,17 +60,18 @@ impl ResponseResampling {
         event: ResponseEvent,
         router: &ToolRouter,
     ) -> Option<ResponseEvent> {
-        let (Some(policy), Some(output)) = (&self.policy, self.buffered_output.as_mut()) else {
+        let Some(review) = self.review.as_mut() else {
             return Some(event);
         };
         match event {
             ResponseEvent::OutputItemDone(item) => {
                 let dispatch = !matches!(router.build_tool_call(item.clone()), Ok(None));
-                output.push(item);
+                review.output.push(item);
                 if dispatch {
                     // Tool calls proceed immediately, with their preceding reasoning.
-                    self.accepted_output.extend(std::mem::take(output));
-                    self.buffered_output = None;
+                    self.accepted_output
+                        .extend(std::mem::take(&mut review.output));
+                    self.review = None;
                 }
                 return None;
             }
@@ -75,27 +82,8 @@ impl ResponseResampling {
             | ResponseEvent::ReasoningSummaryDone { .. }
             | ResponseEvent::ReasoningContentDelta { .. }
             | ResponseEvent::ReasoningSummaryPartAdded { .. } => return None,
-            ResponseEvent::Completed {
-                end_turn,
-                ref token_usage,
-                ..
-            } => {
-                let output = std::mem::take(output);
-                self.buffered_output = None;
-                if end_turn != Some(false)
-                    && policy.should_resample(GuardianReviewResponse::new(
-                        get_last_assistant_message_from_turn(output.iter()).unwrap_or_default(),
-                    ))
-                {
-                    self.retry_pending = true;
-                } else {
-                    self.accepted_output.extend(output);
-                }
-                // Account for this completion before replaying any buffered output.
-                self.update_usage_boundary =
-                    token_usage.is_some() && !self.accepted_output.is_empty();
-            }
             ResponseEvent::Created { .. }
+            | ResponseEvent::Completed { .. }
             | ResponseEvent::SafetyBuffering(_)
             | ResponseEvent::ServerModel(_)
             | ResponseEvent::ModelVerifications(_)
@@ -108,14 +96,29 @@ impl ResponseResampling {
         Some(event)
     }
 
-    /// Called after the denied completion has been accounted for, with the unchanged request.
-    pub(crate) async fn retry(
+    /// Accepts buffered output or returns the original prompt to retry after accounting.
+    pub(crate) fn finish_response(
         &mut self,
-        request: impl Future<Output = CodexResult<SamplingStream>> + Send,
-        cancellation_token: &CancellationToken,
-    ) -> CodexResult<SamplingStream> {
-        self.retry_pending = false;
-        self.buffered_output = Some(Vec::new());
-        request.or_cancel(cancellation_token).await?
+        end_turn: Option<bool>,
+        has_usage: bool,
+        request_id: Option<&str>,
+        response_id: &str,
+    ) -> Option<Arc<Prompt>> {
+        let selection = self.selection.as_ref()?;
+        let candidate = self
+            .review
+            .as_ref()
+            .filter(|review| review.retry_prompt.is_some() && end_turn != Some(false))
+            .and_then(|review| get_last_assistant_message_from_turn(review.output.iter()));
+        if selection.record_completion(request_id, response_id, candidate) {
+            // Keep buffering until the second verdict can be replayed after accounting.
+            let review = self.review.as_mut()?;
+            review.output.clear();
+            return review.retry_prompt.take();
+        }
+        let review = self.review.take()?;
+        self.update_usage_boundary = has_usage && !review.output.is_empty();
+        self.accepted_output.extend(review.output);
+        None
     }
 }

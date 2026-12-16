@@ -1,3 +1,4 @@
+use super::UserInputRequest;
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::McpServerElicitationFormRequest;
@@ -5,7 +6,6 @@ use crate::key_hint::KeyBinding;
 use crate::keymap::KeymapContextSet;
 use crate::render::renderable::Renderable;
 use crate::terminal_program_status::ProgramStatusKind;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use crossterm::event::KeyEvent;
 use std::time::Instant;
 
@@ -68,6 +68,9 @@ pub(crate) trait BottomPaneView: Renderable {
 
     /// Observe key releases that the bottom pane otherwise filters before view dispatch.
     fn handle_key_release(&mut self, _key_event: KeyEvent) {}
+
+    /// Discard a count when the focused input's key chord is canceled.
+    fn cancel_vim_count(&mut self) {}
 
     /// Return the keymap contexts whose handlers are active in this view.
     fn keymap_contexts(&self) -> KeymapContextSet {
@@ -188,6 +191,11 @@ pub(crate) trait BottomPaneView: Renderable {
         false
     }
 
+    /// A queued prompt replaced the previous one. Ignore old input until the next draw.
+    fn queued_prompt_needs_draw(&self) -> bool {
+        false
+    }
+
     /// The patch whose inline review should end when this prompt is answered.
     fn current_patch_approval(&self) -> Option<&super::ApplyPatchApprovalRequest> {
         None
@@ -206,8 +214,8 @@ pub(crate) trait BottomPaneView: Renderable {
     /// consumed.
     fn try_consume_user_input_request(
         &mut self,
-        request: ToolRequestUserInputParams,
-    ) -> Option<ToolRequestUserInputParams> {
+        request: UserInputRequest,
+    ) -> Option<UserInputRequest> {
         Some(request)
     }
 

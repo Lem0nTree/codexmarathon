@@ -1495,6 +1495,21 @@ impl AccountDaemon {
     where
         F: Future<Output = ()> + Send,
     {
+        self.serve_observed(listener, shutdown, |_| {}).await
+    }
+
+    // The observer is a no-op in production and lets the regression exercise
+    // the real accept loop without relying on process RSS or scheduler timing.
+    async fn serve_observed<F, O>(
+        &self,
+        listener: DaemonListener,
+        shutdown: F,
+        observe_connections: O,
+    ) -> Result<(), AccountdError>
+    where
+        F: Future<Output = ()> + Send,
+        O: Fn(usize) + Send + Sync,
+    {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let scheduler_task = {
             let scheduler = self.scheduler.clone();
@@ -1511,6 +1526,10 @@ impl AccountDaemon {
                     connections.spawn(async move {
                         let _ = serve_connection(stream, daemon).await;
                     });
+                    observe_connections(connections.len());
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {
+                    observe_connections(connections.len());
                 }
             }
         }
@@ -1983,6 +2002,138 @@ mod tests {
             reset_capability: Default::default(),
             source: "test".to_string(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_connection_tasks_are_reaped_while_the_daemon_is_idle() {
+        block_on(async {
+            let directory = tempdir().expect("temporary directory");
+            make_private(directory.path());
+            let socket = directory.path().join("accountd.sock");
+            let listener = DaemonListener::bind_explicit(socket.clone())
+                .await
+                .expect("listener");
+            let daemon = AccountDaemon::open(
+                directory.path().join("quota.sqlite"),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("daemon");
+            let (counts_tx, mut counts_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                daemon
+                    .serve_observed(
+                        listener,
+                        async {
+                            let _ = shutdown_rx.await;
+                        },
+                        move |count| {
+                            let _ = counts_tx.send(count);
+                        },
+                    )
+                    .await
+            });
+            for i in 0..128 {
+                let mut stream = UnixStream::connect(&socket).await.expect("connection");
+                match i % 3 {
+                    0 => {
+                        let mut payload = serde_json::to_vec(&request("health", Value::Null))
+                            .expect("health request");
+                        payload.push(b'\n');
+                        stream.write_all(&payload).await.expect("health request");
+                        let mut line = String::new();
+                        BufReader::new(&mut stream)
+                            .read_line(&mut line)
+                            .await
+                            .expect("health response");
+                        let response: Value =
+                            serde_json::from_str(&line).expect("valid health response");
+                        assert_eq!(response["ok"], true);
+                    }
+                    1 => stream
+                        .write_all(b"not-json\n")
+                        .await
+                        .expect("invalid request"),
+                    _ => {}
+                }
+                drop(stream);
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while counts_rx.recv().await.expect("observer alive") != 0 {}
+                })
+                .await
+                .expect("completed task reaped without another connection");
+            }
+            // Two overlapping requests remain tracked until both finish.
+            let first = UnixStream::connect(&socket).await.expect("first");
+            let second = UnixStream::connect(&socket).await.expect("second");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while counts_rx.recv().await.expect("observer alive") < 2 {}
+            })
+            .await
+            .expect("concurrent connections tracked");
+            drop(first);
+            drop(second);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while counts_rx.recv().await.expect("observer alive") != 0 {}
+            })
+            .await
+            .expect("concurrent tasks reaped");
+            shutdown_tx.send(()).expect("shutdown");
+            server.await.expect("server task").expect("serve");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_connection_is_reaped_and_shutdown_remains_bounded() {
+        block_on(async {
+            let directory = tempdir().expect("temporary directory");
+            make_private(directory.path());
+            let socket = directory.path().join("accountd.sock");
+            let listener = DaemonListener::bind_explicit(socket.clone())
+                .await
+                .expect("listener");
+            let daemon = AccountDaemon::open(
+                directory.path().join("quota.sqlite"),
+                Duration::from_millis(100),
+            )
+            .await
+            .expect("daemon");
+            let (counts_tx, mut counts_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                daemon
+                    .serve_observed(
+                        listener,
+                        async {
+                            let _ = shutdown_rx.await;
+                        },
+                        move |count| {
+                            let _ = counts_tx.send(count);
+                        },
+                    )
+                    .await
+            });
+            let _idle = UnixStream::connect(&socket).await.expect("idle connection");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                assert_eq!(counts_rx.recv().await, Some(1));
+                assert_eq!(counts_rx.recv().await, Some(0));
+            })
+            .await
+            .expect("idle request timed out and was reaped");
+            let _active = UnixStream::connect(&socket)
+                .await
+                .expect("active connection");
+            assert_eq!(counts_rx.recv().await, Some(1));
+            shutdown_tx.send(()).expect("shutdown");
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("bounded shutdown")
+                .expect("server task")
+                .expect("serve");
+        });
     }
 
     #[test]

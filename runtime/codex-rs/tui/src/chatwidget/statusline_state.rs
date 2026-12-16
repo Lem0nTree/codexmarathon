@@ -7,7 +7,10 @@ use super::ChatWidget;
 use super::normalize_thread_name;
 use super::status_state::TerminalTitleStatusKind as TerminalTitleStatus;
 use super::status_surfaces::permissions_display;
+use crate::app_server_session::AppServerSession;
 use crate::bottom_pane::StatusLineItem;
+use crate::session_state::ConfirmedPermissions;
+use crate::ui_tree::UI_EXTENSIONS_VERSION;
 use crate::version::CODEX_CLI_VERSION;
 use codex_protocol::config_types::ApprovalsReviewer as ConfigReviewer;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
@@ -37,6 +40,9 @@ pub(crate) struct StatuslineState {
 )]
 struct StatuslineStateApp {
     cli_version: &'static str,
+    /// UI extensions protocol version supported by the rendering TUI. Defaults to 1 if omitted.
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    ui_extensions_version: u32,
     display_mode: crate::history_cell::HistoryRenderMode,
 }
 
@@ -219,8 +225,18 @@ enum StatuslineStateFileSystem {
     Unrestricted,
 }
 
-impl From<PermissionProfile> for StatuslineStateEnforcement {
-    fn from(profile: PermissionProfile) -> Self {
+impl StatuslineStatePermissions {
+    fn new(snapshot: &ConfirmedPermissions, profile: &PermissionProfile) -> Self {
+        Self {
+            display_name: permissions_display(snapshot),
+            profile_id: snapshot.active.as_ref().map(|active| active.id.clone()),
+            enforcement: profile.into(),
+        }
+    }
+}
+
+impl From<&PermissionProfile> for StatuslineStateEnforcement {
+    fn from(profile: &PermissionProfile) -> Self {
         match profile {
             PermissionProfile::Managed {
                 file_system,
@@ -230,10 +246,10 @@ impl From<PermissionProfile> for StatuslineStateEnforcement {
                     ManagedFileSystem::Restricted { .. } => StatuslineStateFileSystem::Restricted,
                     ManagedFileSystem::Unrestricted => StatuslineStateFileSystem::Unrestricted,
                 },
-                network,
+                network: *network,
             },
             PermissionProfile::Disabled => Self::Disabled,
-            PermissionProfile::External { network } => Self::External { network },
+            PermissionProfile::External { network } => Self::External { network: *network },
         }
     }
 }
@@ -253,15 +269,50 @@ impl ChatWidget {
         }
     }
 
+    pub(crate) async fn provider_statusline_state(
+        &self,
+        owner: &AppServerSession,
+    ) -> Option<StatuslineState> {
+        let mut state = self.statusline_state()?;
+        // Full-disk managed profiles share a legacy sandbox with external or disabled
+        // enforcement. Only the embedded server can disambiguate those projections.
+        if state.thread.permissions.is_none()
+            && let Some(snapshot) = self.confirmed_permissions.as_deref()
+            && let Ok(Some(live)) = owner.live_thread_permissions(state.thread.id).await
+            && let Ok(cwd) = snapshot.cwd.to_abs_path()
+            && let Ok(projected) = live.profile.to_legacy_sandbox_policy(cwd.as_path())
+            && Some(projected)
+                == snapshot
+                    .profile
+                    .to_legacy_sandbox_policy(cwd.as_path())
+                    .ok()
+        {
+            state.thread.permissions =
+                Some(StatuslineStatePermissions::new(snapshot, &live.profile));
+        }
+        Some(state)
+    }
+
     pub(crate) fn statusline_state(&self) -> Option<StatuslineState> {
         if self.read_only_history {
             return None;
         }
         let id = self.thread_id?;
-        let permissions = &self.config.permissions;
-        let selected_model = self.current_model();
+        let permissions = self.confirmed_permissions.as_deref();
+        let (selected_model, reasoning_level) = self.selected_model_and_effort();
+        let service_tier = self.current_service_tier();
+        let tier_display_name = self.processing_tier_display_name();
+        let tier_confirmed = self.thread_settings_confirmed
+            && selected_model == self.accepted_model()
+            && (self.cloud_picker_selection.is_none()
+                || matches!(
+                    service_tier,
+                    None | Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE)
+                )
+                || tier_display_name.is_some());
         let app = StatuslineStateApp {
             cli_version: CODEX_CLI_VERSION,
+            ui_extensions_version: UI_EXTENSIONS_VERSION,
             display_mode: self.history_render_mode(),
         };
         let config = StatuslineStateConfig {
@@ -274,53 +325,50 @@ impl ChatWidget {
         };
         let model = StatuslineStateModel {
             access_program: crate::daybreak::program_for_turn(
-                &self.model_catalog.models,
-                selected_model,
+                self.model_catalog.models(),
+                &selected_model,
                 self.daybreak_account_eligible(),
-                self.daybreak_enabled && !self.side_conversation_active(),
+                self.daybreak_enabled_for_model(&selected_model),
             )
             .ok()
             .flatten(),
-            display_name: self.model_display_name().to_owned(),
-            id: (!selected_model.is_empty()).then(|| selected_model.to_owned()),
+            display_name: self.model_display_name_for(&selected_model).to_owned(),
+            id: (!selected_model.is_empty()).then_some(selected_model),
             provider: self.config.model_provider_id.clone(),
-            reasoning_level: self.effective_reasoning_effort(),
-            service_tier: self.thread_settings_confirmed.then(|| {
-                match self.current_service_tier() {
+            reasoning_level,
+            service_tier: tier_confirmed.then(|| {
+                match service_tier {
                     None | Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE) => "normal",
                     Some("priority") => "fast",
                     Some(tier) => tier,
                 }
                 .to_owned()
             }),
-            service_tier_display_name: self
-                .processing_tier_display_name()
-                .filter(|_| self.thread_settings_confirmed)
+            service_tier_display_name: tier_display_name
+                .filter(|_| tier_confirmed)
                 .map(str::to_owned),
         };
-        let approval = self
-            .thread_settings_confirmed
-            .then(|| StatuslineStateApproval {
-                policy: match permissions.approval_policy.value() {
-                    AskForApproval::UnlessTrusted => StatuslineStateApprovalPolicy::Untrusted,
-                    AskForApproval::OnRequest => StatuslineStateApprovalPolicy::OnRequest,
-                    AskForApproval::Granular(_) => StatuslineStateApprovalPolicy::Granular,
-                    AskForApproval::Never => StatuslineStateApprovalPolicy::Never,
-                },
-                reviewer: match self.config.approvals_reviewer {
-                    ConfigReviewer::User => StatuslineStateApprovalReviewer::User,
-                    ConfigReviewer::AutoReview => StatuslineStateApprovalReviewer::AutoReview,
-                },
-            });
-        let permissions = self
-            .thread_settings_confirmed
-            .then(|| StatuslineStatePermissions {
-                display_name: permissions_display(&self.config),
-                profile_id: permissions
-                    .active_permission_profile()
-                    .map(|profile| profile.id),
-                enforcement: permissions.effective_permission_profile().into(),
-            });
+        let approval = permissions.map(|permissions| StatuslineStateApproval {
+            policy: match permissions.policy.to_core() {
+                AskForApproval::UnlessTrusted => StatuslineStateApprovalPolicy::Untrusted,
+                AskForApproval::OnRequest => StatuslineStateApprovalPolicy::OnRequest,
+                AskForApproval::Granular(_) => StatuslineStateApprovalPolicy::Granular,
+                AskForApproval::Never => StatuslineStateApprovalPolicy::Never,
+            },
+            reviewer: match permissions.reviewer {
+                ConfigReviewer::User => StatuslineStateApprovalReviewer::User,
+                ConfigReviewer::AutoReview => StatuslineStateApprovalReviewer::AutoReview,
+            },
+        });
+        let permissions = permissions
+            .filter(|snapshot| match &snapshot.profile {
+                PermissionProfile::Managed { .. } => true,
+                PermissionProfile::External { network } => network.is_enabled(),
+                PermissionProfile::Disabled => snapshot.active.as_ref().is_some_and(|active| {
+                    active.id == codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS
+                }),
+            })
+            .map(|snapshot| StatuslineStatePermissions::new(snapshot, &snapshot.profile));
         Some(StatuslineState {
             account: self.into(),
             app,
@@ -333,7 +381,7 @@ impl ChatWidget {
                 usage: self.into(),
                 workspace: StatuslineStateWorkspace {
                     cwd: codex_utils_path_uri::LegacyAppPathString::from_path(
-                        self.status_line_workspace_cwd(),
+                        &self.status_line_workspace_cwd(),
                     ),
                 },
                 approval,

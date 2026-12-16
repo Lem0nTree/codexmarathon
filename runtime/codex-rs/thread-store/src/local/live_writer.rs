@@ -16,6 +16,7 @@ use super::LocalThreadStore;
 use super::create_thread;
 use crate::AppendThreadItemsParams;
 use crate::CreateThreadParams;
+use crate::InheritedHistoryVisibility;
 use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
@@ -27,6 +28,11 @@ pub(super) async fn create_thread(
     store: &LocalThreadStore,
     params: CreateThreadParams,
 ) -> ThreadStoreResult<()> {
+    if params.inherited_history_visibility == InheritedHistoryVisibility::ModelContextOnly {
+        return Err(ThreadStoreError::Unsupported {
+            operation: "model_context_only_inherited_history",
+        });
+    }
     let thread_id = params.thread_id;
     let inherited_cursor = if params.initial_window_id.allocation().is_some()
         && let (Some(parent), Some(base)) = (params.forked_from_id, params.history_base)
@@ -197,6 +203,112 @@ pub(super) async fn append_items(
         RolloutWriteOp::AppendItems(params.items),
     )
     .await
+}
+
+pub(super) async fn seal_realtime_items(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    items: Vec<codex_protocol::realtime::RealtimeItem>,
+) -> ThreadStoreResult<()> {
+    let id = items
+        .last()
+        .filter(|item| {
+            matches!(
+                item.content,
+                codex_protocol::realtime::RealtimeItemContent::SessionInputSaved {
+                    reason: codex_protocol::realtime::SessionInputReason::SessionEnd,
+                    ..
+                }
+            )
+        })
+        .map(|item| item.id.clone());
+    let records = items.into_iter().map(RolloutItem::RealtimeItem).collect();
+    if let Some(id) = id {
+        seal_realtime_records(store, thread_id, id, records).await
+    } else {
+        append_items(
+            store,
+            AppendThreadItemsParams {
+                thread_id,
+                items: records,
+            },
+        )
+        .await?;
+        flush_thread(store, thread_id).await
+    }
+}
+
+pub(super) async fn seal_realtime_input(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    frames: Vec<codex_protocol::realtime::RealtimeItem>,
+    input: codex_rollout::ResponseItemEnvelope,
+) -> ThreadStoreResult<()> {
+    let id = input
+        .realtime_handoff_item()
+        .ok_or_else(|| ThreadStoreError::InvalidRequest {
+            message: "realtime input is missing handoff metadata".to_owned(),
+        })?
+        .id;
+    let records = frames
+        .into_iter()
+        .map(RolloutItem::RealtimeItem)
+        .chain(std::iter::once(RolloutItem::ResponseItem(input)))
+        .collect();
+    seal_realtime_records(store, thread_id, id, records).await
+}
+
+/// An uncertain flush keeps ownership of the already queued model-facing seal.
+/// Retrying confirms that batch instead of appending it again.
+async fn seal_realtime_records(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    id: String,
+    items: Vec<RolloutItem>,
+) -> ThreadStoreResult<()> {
+    let mut cursor = store.live_writer_locks.lock(thread_id).await;
+    let (recorder, rollout_id, history_mode, seals) = {
+        let entries = store.live_recorders.lock().await;
+        let entry = entries
+            .get(&thread_id)
+            .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
+        (
+            entry.recorder.clone(),
+            entry.rollout_id,
+            entry.history_mode,
+            entry.realtime_seals.clone(),
+        )
+    };
+    let mut seals = seals.lock_owned().await;
+    if let Some(pending) = seals.pending.clone() {
+        recorder.flush().await.map_err(thread_store_io_error)?;
+        seals.pending = None;
+        seals.committed.insert(pending);
+    }
+    if !seals.committed.contains(&id) {
+        let mut items = into_persisted_rollout_items(items, history_mode);
+        let next = codex_rollout::stamp_item_ordinals(*cursor, &mut items);
+        recorder
+            .record_canonical_items(&items)
+            .await
+            .map_err(thread_store_io_error)?;
+        *cursor = next;
+        seals.pending = Some(id.clone());
+        recorder.flush().await.map_err(thread_store_io_error)?;
+        seals.pending = None;
+        seals.committed.insert(id);
+    }
+    if history_mode == ThreadHistoryMode::Paginated
+        && let Err(err) = super::thread_history_materialization::materialize_to_sqlite(
+            store,
+            rollout_id,
+            recorder.rollout_path(),
+        )
+        .await
+    {
+        warn!("failed to project durable rollout for {thread_id}: {err}");
+    }
+    sync_materialized_rollout_path(store, thread_id, recorder.rollout_path()).await
 }
 
 pub(super) async fn persist_thread(
@@ -412,13 +524,6 @@ pub(super) async fn unpersisted_session_meta(
     thread_id: ThreadId,
 ) -> Option<(PathBuf, SessionMeta)> {
     let (recorder, _, _) = live_writer_parts(store, thread_id).await.ok()?;
-    // Materialized reads should not queue behind unrelated transcript writes.
-    if codex_rollout::existing_rollout_path(recorder.rollout_path())
-        .await
-        .is_some()
-    {
-        return None;
-    }
     // A writer may finish shutdown after lookup; durable reads remain the fallback.
     let meta = recorder.unpersisted_session_meta().await.ok()??;
     Some((recorder.rollout_path().to_path_buf(), meta))
@@ -454,7 +559,9 @@ async fn write_and_project(
         RolloutWriteOp::Persist => recorder.persist().await.map_err(thread_store_io_error)?,
         RolloutWriteOp::Flush => recorder.flush().await.map_err(thread_store_io_error)?,
     }
-    if matches!(history_mode, ThreadHistoryMode::Paginated) {
+    if matches!(history_mode, ThreadHistoryMode::Paginated)
+        && !store.config.sqlite.prefers_rollback_journal().await
+    {
         // SQLite is a rebuildable view and must never get ahead of canonical history.
         let rollout_path = recorder.rollout_path();
         // Only the plain file's length is a decoded JSONL byte offset.

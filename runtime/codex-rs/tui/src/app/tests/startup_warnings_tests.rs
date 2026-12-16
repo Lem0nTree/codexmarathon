@@ -3,6 +3,8 @@
 use super::*;
 use crate::history_cell::StartupWarningsCell;
 use codex_app_server_protocol::McpServerStartupFailureReason;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathConvention;
 use pretty_assertions::assert_eq;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -54,7 +56,7 @@ async fn deprecation_delivery_deduplicates_retained_transcript() -> Result<()> {
     app.chat_widget
         .handle_server_notification(notice.clone(), /*replay_kind*/ None);
     drain_history(&mut app, &mut tui, &mut events);
-    app.chat_widget.open_warnings(&app.transcript_cells);
+    app.open_warnings();
     app.chat_widget.handle_key_event(KeyCode::Esc.into());
     app.insert_history_cell(
         &mut tui,
@@ -141,10 +143,7 @@ async fn deprecation_delivery_deduplicates_retained_transcript() -> Result<()> {
 async fn startup_warnings_preserve_stream_repair_and_backtrack_selection() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    app.chat_widget.handle_thread_session(test_thread_session(
-        ThreadId::new(),
-        app.config.cwd.to_path_buf(),
-    ));
+    app.configure_test_thread(ThreadId::new());
     app.transcript_cells = vec![Arc::new(UserHistoryCell {
         message: "Selected prompt".into(),
         text_elements: Vec::new(),
@@ -203,6 +202,7 @@ async fn mcp_startup_summary_counts_servers_and_sign_in_subset() -> Result<()> {
                 thread_id: None,
                 name: name.into(),
                 status,
+                duration_ms: None,
                 error: (status == Failed).then(|| format!("MCP {name}: connection unavailable")),
                 failure_reason,
             }),
@@ -268,10 +268,16 @@ async fn startup_skill_load_order_preserves_runtime_error_recurrence() -> Result
         let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         let mut server = start_config_write_test_app_server(&app).await?;
-        let cwd = app.config.cwd.to_path_buf();
+        let server_cwd = r"/\repo";
+        let cwd =
+            LegacyAppPathString::from_string(server_cwd).to_path_uri(PathConvention::Posix)?;
+        let mut session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
+        session.cwd = cwd.clone();
+        app.chat_widget.app_server_path_convention = Some(PathConvention::Posix);
+        app.configure_test_session_quiet(session);
         let response = SkillsListResponse {
             data: vec![codex_app_server_protocol::SkillsListEntry {
-                cwd: cwd.clone(),
+                cwd: PathBuf::from(server_cwd),
                 skills: vec![],
                 errors: vec![SkillErrorInfo {
                     path: PathBuf::from("bad/SKILL.md"),

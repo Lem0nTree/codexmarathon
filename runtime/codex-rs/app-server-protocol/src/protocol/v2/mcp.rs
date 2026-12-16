@@ -10,6 +10,7 @@ use codex_protocol::mcp::Resource as McpResource;
 pub use codex_protocol::mcp::ResourceContent as McpResourceContent;
 use codex_protocol::mcp::ResourceTemplate as McpResourceTemplate;
 use codex_protocol::mcp::Tool as McpTool;
+use codex_utils_redacted_string::RedactedString;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -63,6 +64,10 @@ pub struct ListMcpServerStatusParams {
     /// Limit discovery to one server. With a thread ID, reuse that thread's MCP connection.
     #[ts(optional = nullable)]
     pub server_name: Option<String>,
+    /// Return only tools whose `_meta.connector_id` or `_meta.connectorId` equals this ID.
+    /// Selected servers with no matching tools still appear on the page.
+    #[ts(optional = nullable)]
+    pub connector_id: Option<String>,
     /// Select this environment's registration. Requires `serverName` and `threadId`.
     /// When omitted, a named request uses the same server as older clients.
     #[ts(optional = nullable)]
@@ -92,6 +97,10 @@ pub struct McpServerStatus {
     /// HTTP origin of the effective configured endpoint, including plugin servers.
     /// Excludes credentials, path, query, and fragment; null for non-HTTP transports.
     pub http_origin: Option<String>,
+    /// Full configured HTTP endpoint URL, including any path and query. Null for stdio.
+    /// Older servers omit this field.
+    #[ts(optional, as = "Option<Option<String>>")]
+    pub http_url: Option<RedactedString>,
     pub server_info: Option<McpServerInfo>,
     /// Capabilities advertised by the initialized MCP server; null when unavailable.
     pub server_capabilities: Option<serde_json::Value>,
@@ -394,6 +403,9 @@ pub struct McpServerStatusUpdatedNotification {
     /// Registration scope, not necessarily the server's execution environment.
     pub environment_id: Option<String>,
     pub status: McpServerStartupState,
+    /// Elapsed startup time for a measured attempt. Older servers omit this field.
+    #[ts(type = "number | null", optional)]
+    pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub failure_reason: Option<McpServerStartupFailureReason>,
 }
@@ -515,6 +527,7 @@ where
     if let Some(object) = value.as_object_mut() {
         for key in ["minimum", "maximum", "default"] {
             if let Some(value) = object.get_mut(key)
+                && value.is_f64()
                 && let Some(number) = value.as_f64()
                 && number.fract() == 0.0
                 && number >= i64::MIN as f64
@@ -586,13 +599,13 @@ pub struct McpElicitationNumberSchema {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub minimum: Option<f64>,
+    pub minimum: Option<serde_json::Number>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub maximum: Option<f64>,
+    pub maximum: Option<serde_json::Number>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub default: Option<f64>,
+    pub default: Option<serde_json::Number>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]

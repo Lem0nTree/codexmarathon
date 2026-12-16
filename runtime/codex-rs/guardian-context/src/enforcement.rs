@@ -37,6 +37,7 @@ pub(crate) enum BudgetPriority {
     Commentary,
     Tool,
     SelectedExecResult,
+    AudioTranscript,
     Image,
 }
 
@@ -137,7 +138,7 @@ pub enum HistoryTruncation {
 }
 
 impl ComposedContext {
-    fn planned_action_content(&mut self) -> Option<&mut Vec<Budgeted<SectionContent>>> {
+    pub(crate) fn planned_action_content(&mut self) -> Option<&mut Vec<Budgeted<SectionContent>>> {
         self.sections.iter_mut().find_map(|section| {
             if section.id == "planned_action"
                 && let SectionDelivery::UserContent(items) = &mut section.delivery
@@ -250,7 +251,7 @@ impl ComposedContext {
             .enumerate()
             .filter_map(|(index, section)| match &section.delivery {
                 SectionDelivery::Message(message) => Some((index, message)),
-                SectionDelivery::UserContent(_) => None,
+                SectionDelivery::UserContent(_) | SectionDelivery::DeveloperEntries(_) => None,
             })
             .collect::<Vec<_>>();
         pending.sort_by_key(|(_, message)| {
@@ -318,6 +319,9 @@ impl ComposedContext {
             index += 1;
             retain
         });
+        if std::mem::take(&mut self.frame_native_agent_actions) {
+            self.frame_native_agent_action();
+        }
         Ok(())
     }
 
@@ -328,12 +332,17 @@ impl ComposedContext {
         mut admit: impl FnMut(&ImageReference, &mut Option<ImageDetail>) -> bool,
     ) {
         for section in &mut self.sections {
-            retain_content(section, &mut self.truncations, |_, item| match item {
-                SectionContent::Other(ContentItem::InputImage { image, detail }) => {
-                    admit(image, detail)
-                }
-                _ => true,
-            });
+            retain_content(
+                section,
+                &mut self.truncations,
+                /*budget*/ None,
+                |_, item| match item {
+                    SectionContent::Other(ContentItem::InputImage { image, detail }) => {
+                        admit(image, detail)
+                    }
+                    _ => true,
+                },
+            );
         }
     }
 
@@ -422,11 +431,17 @@ impl ComposedContext {
                     if saved == 0 {
                         continue;
                     }
+                    let retained_bytes = item.content.evidence_bytes();
+                    self.truncated.record_budget(
+                        section.id,
+                        item.retention,
+                        original_bytes.saturating_sub(retained_bytes),
+                    );
                     self.truncations.push(TruncationObservation {
                         source: None,
                         component: section.id,
                         original_bytes,
-                        retained_bytes: item.content.evidence_bytes(),
+                        retained_bytes,
                     });
                     history_truncated = true;
                     required_tokens = required_tokens.saturating_sub(saved);
@@ -484,18 +499,24 @@ impl ComposedContext {
             if let SectionDelivery::Message(message) = &section.delivery
                 && removed.contains(&(section_index, 0))
             {
+                let original_bytes = serde_json::to_vec(&message.content.item)
+                    .map_or(usize::MAX, |bytes| bytes.len());
+                self.truncated
+                    .record_budget(section.id, message.retention, original_bytes);
                 self.truncations.push(TruncationObservation {
                     source: None,
                     component: section.id,
-                    original_bytes: serde_json::to_vec(&message.content.item)
-                        .map_or(usize::MAX, |bytes| bytes.len()),
+                    original_bytes,
                     retained_bytes: 0,
                 });
                 section.delivery = SectionDelivery::UserContent(Vec::new());
             }
-            retain_content(section, &mut self.truncations, |index, _| {
-                !removed.contains(&(section_index, index))
-            });
+            retain_content(
+                section,
+                &mut self.truncations,
+                Some(&mut self.truncated),
+                |index, _| !removed.contains(&(section_index, index)),
+            );
         }
         self.sections.push(notice);
         if self.estimated_tokens() > remaining {
@@ -511,6 +532,7 @@ impl ComposedContext {
 pub(crate) fn retain_content(
     section: &mut SectionOutput,
     truncations: &mut Vec<TruncationObservation>,
+    mut budget: Option<&mut crate::TruncatedBytes>,
     mut retain: impl FnMut(usize, &mut SectionContent) -> bool,
 ) {
     let SectionDelivery::UserContent(content) = &mut section.delivery else {
@@ -522,6 +544,9 @@ pub(crate) fn retain_content(
         index += 1;
         if !keep {
             let original_bytes = item.content.evidence_bytes();
+            if let Some(budget) = &mut budget {
+                budget.record_budget(section.id, item.retention, original_bytes);
+            }
             truncations.push(TruncationObservation {
                 source: None,
                 component: section.id,

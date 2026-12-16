@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::bottom_pane::ShortcutHud;
+use crate::bottom_pane::prompt_args::parse_slash_name;
+use crate::bottom_pane::slash_commands::builtin_command_name;
 use crate::wrapping::word_wrap_lines;
 use codex_config::types::QuickDial;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
@@ -109,7 +111,7 @@ impl ChatWidget {
     pub(super) fn current_model_quick_dial(&self) -> Result<QuickDial, &'static str> {
         let Some(model) = self
             .model_catalog
-            .models
+            .models()
             .iter()
             .find(|model| model.model == self.current_model() && model.show_in_picker)
             .filter(|_| !self.restrict_model_picker_to_luna_reserve())
@@ -135,11 +137,9 @@ impl ChatWidget {
             .current_service_tier()
             .filter(|tier| *tier != SERVICE_TIER_DEFAULT_REQUEST_VALUE)
             .unwrap_or("standard");
-        if !matches!(speed, "standard" | "flex")
-            && !model
-                .service_tiers
-                .iter()
-                .any(|tier| tier.id == speed && self.config.features.service_tier_enabled(&tier.id))
+        if speed != "standard"
+            && !self.allows_unadvertised_speed(speed)
+            && !self.model_speed_tiers(model).any(|tier| tier.id == speed)
         {
             return Err("Choose an available speed with /model before saving.");
         }
@@ -208,11 +208,20 @@ impl ChatWidget {
             return;
         }
         self.app_event_tx.send(AppEvent::FollowTranscript);
-        self.queue_user_message_with_options(
-            dial.input.into(),
-            QueuedInputAction::ParseSlash,
-            Vec::new(),
+        let action = crate::bottom_pane::slash_commands::queued_slash_action(
+            &dial.input,
+            self.builtin_command_flags(),
         );
+        if action == QueuedInputAction::Literal
+            && parse_slash_name(&dial.input).and_then(|(name, _, _)| builtin_command_name(name))
+                == Some(SlashCommand::Goal)
+        {
+            self.add_error_message(format!(
+                "Preset {slot} was not sent. Use /goal to enable persistent mode, then send the task."
+            ));
+            return;
+        }
+        self.queue_user_message_with_options(dial.input.into(), action, Vec::new());
     }
 
     fn open_quick_dials_picker(&mut self, mode: QuickDialPickerMode) {

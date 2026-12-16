@@ -67,8 +67,8 @@ async fn async_elastic_classifier_request_history() -> anyhow::Result<()> {
             .await;
     }
     let settings = format!(
-        "[features.guardianv2]\nenabled = true\nasync_elastic_budgeting = true\n{}\n[features.guardianv2.review_scope]\ncomputer_use_only = false\n",
-        core_test_support::guardian::async_elastic_sections_toml(),
+        "[features.guardianv2]\nenabled = true\nsync_elastic_budgeting = false\nasync_elastic_budgeting = true\n{}\n[features.guardianv2.review_scope]\ncomputer_use_only = false\n",
+        core_test_support::guardian::elastic_sections_toml(),
     );
     let cloud_config = CloudConfigBundleFixture::enterprise_config(settings).into_loader();
     let test = test_codex()
@@ -91,9 +91,7 @@ async fn async_elastic_classifier_request_history() -> anyhow::Result<()> {
         .with_model_info_override("gpt-5.5", |model| {
             model.guardian = None;
             model.model_messages.as_mut().unwrap().guardian_v2 = Some(GuardianV2ModelConfig {
-                classifier_instructions: Some(
-                    "Classify risk using the supplied evidence.".to_owned(),
-                ),
+                classifier_instructions: Some("Classify risk using the supplied evidence.".into()),
                 transcript: Some(GuardianV2TranscriptModelConfig {
                     max_message_entry_tokens: Some(FIXED_ENTRY_TOKENS),
                     ..Default::default()

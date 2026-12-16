@@ -29,8 +29,13 @@ use pretty_assertions::assert_ne;
 
 async fn history_fixture(
     item_counts: &[usize],
-) -> Result<(Box<App>, tempfile::TempDir, SessionTarget)> {
-    let mut app = make_test_app().await;
+) -> Result<(
+    Box<App>,
+    tempfile::TempDir,
+    SessionTarget,
+    tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+)> {
+    let (mut app, events, _ops) = make_test_app_with_channels().await;
     let codex_home = tempdir()?;
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
@@ -57,6 +62,7 @@ async fn history_fixture(
         let mut events = vec![EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: turn_id.clone(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -83,6 +89,7 @@ async fn history_fixture(
         events.push(EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id,
+            client_turn_id: None,
             last_agent_message: None,
             error: None,
             started_at: None,
@@ -110,13 +117,13 @@ async fn history_fixture(
         cwd: None,
         history_mode: Some(codex_app_server_protocol::ThreadHistoryMode::Paginated),
     };
-    Ok((app, codex_home, target))
+    Ok((app, codex_home, target, events))
 }
 
 #[tokio::test]
 async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_keep_new_request()
 -> Result<()> {
-    let (mut app, _codex_home, target) =
+    let (mut app, _codex_home, target, mut events) =
         history_fixture(&[1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1]).await?;
     app.local_settings.transcript_mode = TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
@@ -214,6 +221,7 @@ async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_k
     let mut tui = crate::tui::test_support::make_test_tui()?;
     // The response is stale even when its thread is no longer displayed. Ignore its error first.
     app.transcript_view.history = TranscriptHistoryState::LoadingOlder;
+    let key = server.backend_id().thread(target.thread_id);
     for result in [
         Err("obsolete transport failure".to_string()),
         Ok(ThreadItemsListResponse {
@@ -226,7 +234,7 @@ async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_k
             &mut tui,
             &mut server,
             AppEvent::OlderThreadHistoryLoaded {
-                thread_id: target.thread_id,
+                key,
                 cursor: old_cursor.clone(),
                 result,
             },
@@ -238,6 +246,21 @@ async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_k
             TranscriptHistoryState::LoadingOlder
         );
     }
+    // A cold resume after reconnect replaces this pending page with a fresh first cursor.
+    let settings = app.backend_settings();
+    view_routing_tests::park_root(&mut app, &mut tui, key).await?;
+    app.rotate_event_receiver(&mut events);
+    assert!(app.thread_views.get(key).is_none());
+    app.open_thread_for_navigation(
+        &mut tui,
+        &mut server,
+        (&settings.config, &settings.local_settings),
+        key.thread_id,
+        crate::app_server_session::ResumeModelSettings::RestoreFromThread,
+    )
+    .await?;
+    let page = server.begin_older_history_page(key.thread_id);
+    assert_eq!(page, Some(old_cursor));
     server.shutdown().await?;
     proxy.await??;
     Ok(())
@@ -253,11 +276,11 @@ async fn history_hydration_archived_retry_uses_first_attempt_runtime_settings() 
         SessionStartAction::Fork(crate::app_server_session::ForkPermissionMode::InheritSaved),
     ] {
         for mode in [TranscriptMode::Terminal, TranscriptMode::Owned] {
-            let (mut app, codex_home, mut target) = history_fixture(&[500]).await?;
+            let (mut app, codex_home, mut target, _events) = history_fixture(&[500]).await?;
             app.config.tui_fullscreen_transcript = !mode.is_owned();
             app.config.tui_alternate_screen = codex_config::types::AltScreenMode::Always;
             app.config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Limit(1);
-            app.local_settings = crate::local_settings::LocalSettings::from(&app.config);
+            app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
             app.local_settings.transcript_mode = mode;
             let active_path = target.path.take().unwrap();
             let archived = codex_home.path().join("archived_sessions");
@@ -271,7 +294,7 @@ async fn history_hydration_archived_retry_uses_first_attempt_runtime_settings() 
                 /*failed_thread_name*/ None,
             )
             .await?;
-            let initial = match action {
+            let initial = match action.clone() {
                 SessionStartAction::Resume(settings, _) => {
                     server
                         .resume_thread(
@@ -302,7 +325,7 @@ async fn history_hydration_archived_retry_uses_first_attempt_runtime_settings() 
                     local_settings: &app.local_settings,
                 },
                 &target,
-                action,
+                action.clone(),
                 initial,
                 async || Ok(crate::unarchive_prompt::UnarchiveChoice::Unarchive),
             )
@@ -365,6 +388,7 @@ async fn cloud_complete_transcript_includes_error_from_an_older_zero_item_turn()
         codex_app_server_client::AppServerClient::Cloud(client),
         crate::ThreadParamsMode::Cloud,
     );
+    let mut interactive_thread = thread.clone();
     let service = tokio::spawn(async move {
         let mut turn_pages = Vec::new();
         let mut item_pages = Vec::new();
@@ -373,6 +397,24 @@ async fn cloud_complete_transcript_includes_error_from_an_older_zero_item_turn()
                 panic!("expected a history read")
             };
             let response = match *request {
+                ClientRequest::ThreadTurnsList { .. } if item_pages.len() >= 4 => {
+                    json!({"data": [test_turn("middle", TurnStatus::InProgress, vec![])], "nextCursor": null})
+                }
+                ClientRequest::ThreadItemsList { params, .. } if item_pages.len() >= 4 => {
+                    item_pages.push(params.cursor.clone());
+                    match params.cursor {
+                        None => json!({"data": [{"turnId":"middle","item":{
+                            "type":"userMessage","id":"z","content":[{"type":"text","text":"Question"}]
+                        },"completedAtMs":2}],"nextCursor":"interactive"}),
+                        Some(Opaque(cursor)) if cursor == "interactive" => json!({"data":[
+                            {"turnId":"middle","item":{"type":"agentMessage","id":"b","text":""},"startedAtMs":1},
+                            {"turnId":"middle","item":{"type":"agentMessage","id":"d","text":"Visible prefix"},"startedAtMs":1},
+                            {"turnId":"middle","item":{"type":"agentMessage","id":"c","text":""},"startedAtMs":1},
+                            {"turnId":"middle","item":{"type":"agentMessage","id":"a","text":"Earlier prefix"},"startedAtMs":1}
+                        ],"nextCursor":null}),
+                        other => panic!("unexpected interactive cursor {other:?}"),
+                    }
+                }
                 ClientRequest::ThreadRead { .. } => json!({"thread": thread}),
                 ClientRequest::ThreadTurnsList { params, .. } => {
                     let page = match params.cursor.as_deref() {
@@ -399,7 +441,11 @@ async fn cloud_complete_transcript_includes_error_from_an_older_zero_item_turn()
                         other => panic!("unexpected item cursor {other:?}"),
                     }
                 }
-                _ => panic!("unexpected request"),
+                ClientRequest::PluginInstalled { .. } => json!({"marketplaces":[]}),
+                ClientRequest::ThreadBackgroundTerminalsList { .. } => {
+                    json!({"data": [], "nextCursor": null})
+                }
+                other => panic!("unexpected request: {other:?}"),
             };
             command.response.send(Ok(Ok(response))).unwrap();
         }
@@ -427,6 +473,79 @@ async fn cloud_complete_transcript_includes_error_from_an_older_zero_item_turn()
     {
         assert!(lines_to_single_string(&cell.raw_lines()).contains(expected));
     }
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.app_server_target = AppServerTarget::Cloud;
+    app.local_settings.transcript_mode = TranscriptMode::Terminal;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
+    interactive_thread.cwd = app.config.cwd.clone().into();
+    server
+        .hydrate_initial_thread_history(
+            &mut interactive_thread,
+            /*turn_cursor*/ None,
+            /*item_cursor*/ None,
+            Some(&app.config),
+            Some(&app.local_settings),
+            HistoryHydrationScope::Initial,
+        )
+        .await?;
+    app.bind_test_backend(server.backend_id());
+    app.enqueue_primary_thread_session(
+        test_thread_session(id, app.config.cwd.to_path_buf()),
+        interactive_thread.turns,
+    )
+    .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    let cursor = server.begin_older_history_page(id).expect("older page");
+    let page = server
+        .thread_items_page(
+            id,
+            /*turn_id*/ None,
+            Some(cursor.clone()),
+            /*limit*/ 100,
+        )
+        .await?;
+    app.handle_older_history_page(&mut tui, &mut server, id, &cursor, Ok(page))
+        .await?;
+    for (item_id, text) in [
+        ("a", "Earlier final answer"),
+        ("c", "Previously empty answer"),
+        ("d", r#"::git-stage{cwd="/repo"}"#),
+        ("b", "Later answer"),
+    ] {
+        let payload: ThreadItemPayload =
+            serde_json::from_value(json!({"type":"agentMessage","id":item_id,"text":text}))?;
+        let completed = codex_app_server_protocol::ItemCompletedNotification::new(
+            id.to_string(),
+            "middle".into(),
+            payload,
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 3,
+        );
+        app.enqueue_thread_notification(id, ServerNotification::ItemCompleted(completed))
+            .await?;
+        let event = app.pop_active_thread_event().unwrap();
+        app.handle_thread_event_now(event);
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    }
+    let replies = app
+        .transcript_cells
+        .iter()
+        .flat_map(|cell| cell.display_lines(/*width*/ 80))
+        .map(|line| line.to_string())
+        .filter(|line| line.starts_with("• "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!(replies, @"
+    • Earlier final answer
+    • Previously empty answer
+    • Later answer
+    ");
+    assert_eq!(
+        app.chat_widget.last_agent_markdown_text(),
+        Some("Later answer")
+    );
+    drop(app);
     drop(server);
     let (turn_pages, item_pages) = service.await?;
     assert_eq!(
@@ -435,7 +554,9 @@ async fn cloud_complete_transcript_includes_error_from_an_older_zero_item_turn()
             None,
             Some(Opaque("end".into())),
             None,
-            Some(Opaque("end".into()))
+            Some(Opaque("end".into())),
+            None,
+            Some(Opaque("interactive".into())),
         ]
     );
     assert_eq!(

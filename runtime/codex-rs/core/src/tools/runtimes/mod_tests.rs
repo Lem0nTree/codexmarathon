@@ -78,7 +78,7 @@ pub(super) async fn test_credential_broker_network_proxy() -> anyhow::Result<Net
 async fn test_network_proxy_with_config(
     config: NetworkProxyConfig,
 ) -> anyhow::Result<NetworkProxy> {
-    let state = codex_network_proxy::build_config_state(
+    let state = ConfigState::new(
         config,
         NetworkProxyConstraints::default(),
         codex_utils_path_uri::Platform::native(),
@@ -88,11 +88,105 @@ async fn test_network_proxy_with_config(
             state,
             Arc::new(StaticReloader),
         )))
-        .managed_by_codex(/*managed_by_codex*/ false)
         .http_addr("127.0.0.1:43128".parse()?)
         .socks_addr("127.0.0.1:48081".parse()?)
-        .build()
+        .build_standalone()
         .await
+}
+
+async fn prepare_proxy_capture(
+    cwd: &AbsolutePathBuf,
+    proxy: &NetworkProxy,
+    environment_id: Option<&str>,
+) -> codex_protocol::error::Result<crate::sandboxing::PreparedLocalExecRequest> {
+    crate::exec::build_exec_request(
+        crate::exec::ExecParams {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"printf '%s' "${CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE:-unset}""#.into(),
+            ],
+            cwd: cwd.clone(),
+            env: HashMap::new(),
+            network: Some(proxy.clone()),
+            network_environment_id: environment_id.map(str::to_owned),
+            expiration: ExecExpiration::DefaultTimeout,
+            capture_policy: ExecCapturePolicy::ShellTool,
+            sandbox_permissions: SandboxPermissions::UseDefault,
+            windows_sandbox_level: WindowsSandboxLevel::Disabled,
+            justification: None,
+            arg0: None,
+        },
+        &PermissionProfile::read_only(),
+        cwd,
+        &[],
+        &None,
+        &None,
+        SandboxType::None,
+        /*use_legacy_landlock*/ false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn capture_reports_proxy_setup_errors_for_the_requested_environment() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let cwd = AbsolutePathBuf::from_absolute_path(dir.path())?;
+    let proxy = test_network_proxy().await?.for_execution(
+        "owner",
+        "capture",
+        "test-token".into(),
+        /*environment_policy*/ None,
+        /*fallback_policy_decider*/ None,
+    )?;
+    let error = prepare_proxy_capture(&cwd, &proxy, Some("other"))
+        .await
+        .expect_err("a proxy scoped to owner must reject other");
+    assert!(matches!(
+        error.details(),
+        codex_protocol::error::CodexErrorDetails::Io(_)
+    ));
+    assert_eq!(
+        error.to_string(),
+        "failed to prepare network proxy for environment `other`: execution-scoped network proxy belongs to environment `owner`, not `other`"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn capture_preserves_the_proxy_environment_bound_by_build_exec_request() -> anyhow::Result<()>
+{
+    let dir = tempdir()?;
+    let cwd = AbsolutePathBuf::from_absolute_path(dir.path())?;
+    let proxy = test_network_proxy_with_config(NetworkProxyConfig {
+        enabled: true,
+        ..Default::default()
+    })
+    .await?;
+    let before_reload = prepare_proxy_capture(&cwd, &proxy, /*environment_id*/ None).await?;
+    let mut config = proxy.current_cfg().await?;
+    config.set_credential_broker_enabled(/*enabled*/ true);
+    proxy
+        .replace_config_state(ConfigState::new(
+            config,
+            Default::default(),
+            codex_utils_path_uri::Platform::native(),
+        )?)
+        .await?;
+    let after_reload = prepare_proxy_capture(&cwd, &proxy, /*environment_id*/ None).await?;
+    for (request, expected) in [(before_reload, "unset"), (after_reload, "1")] {
+        let output = crate::sandboxing::execute_env(
+            request.into_exec_request(),
+            /*stdout_stream*/ None,
+        )
+        .await?;
+        assert_eq!(
+            (output.exit_code, output.stdout.text.as_str()),
+            (0, expected)
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -102,7 +196,7 @@ async fn explicit_escalation_prepares_exec_without_managed_network() -> anyhow::
     let command_cwd = dir.path().join("command").abs();
     let native_sandbox_policy_cwd = dir.path().join("sandbox-policy").abs();
     let mut env = HashMap::from([("CUSTOM_ENV".to_string(), "kept".to_string())]);
-    proxy.apply_to_env(&mut env);
+    proxy.apply_to_env(&mut env).unwrap();
 
     let command = codex_sandboxing::SandboxCommand {
         program: "/bin/echo".into(),
@@ -151,22 +245,22 @@ async fn explicit_escalation_prepares_exec_without_managed_network() -> anyhow::
         .await
         .expect("prepare exec request");
 
-    assert_eq!(exec_request.cwd, PathUri::from_abs_path(&command_cwd));
+    assert_eq!(*exec_request.cwd(), PathUri::from_abs_path(&command_cwd));
     assert_eq!(
-        exec_request.windows_sandbox_policy_cwd,
+        *exec_request.sandbox_policy_cwd(),
         PathUri::from_abs_path(&native_sandbox_policy_cwd)
     );
-    assert_eq!(exec_request.network, None);
+    assert!(!exec_request.has_network_proxy());
     for key in PROXY_ENV_KEYS {
-        assert_eq!(exec_request.env.get(*key), None, "{key} should be unset");
+        assert_eq!(exec_request.env().get(*key), None, "{key} should be unset");
     }
     for key in CUSTOM_CA_ENV_KEYS {
-        assert_eq!(exec_request.env.get(key), None, "{key} should be unset");
+        assert_eq!(exec_request.env().get(key), None, "{key} should be unset");
     }
     #[cfg(target_os = "macos")]
-    assert_eq!(exec_request.env.get(PROXY_GIT_SSH_COMMAND_ENV_KEY), None);
+    assert_eq!(exec_request.env().get(PROXY_GIT_SSH_COMMAND_ENV_KEY), None);
     assert_eq!(
-        exec_request.env.get("CUSTOM_ENV"),
+        exec_request.env().get("CUSTOM_ENV"),
         Some(&"kept".to_string())
     );
 
@@ -773,7 +867,7 @@ async fn snapshot_wrapper_preserves_readonly_dummy_credentials() -> anyhow::Resu
         "GH_TOKEN".to_string(),
         "ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
     )]);
-    proxy.apply_to_env(&mut env);
+    proxy.apply_to_env(&mut env).unwrap();
     let dummy = env["GH_TOKEN"].clone();
     assert_ne!(dummy, "ghp_abcdefghijklmnopqrstuvwxyz0123456789");
     for (shell_type, path) in [(ShellType::Bash, "/bin/bash"), (ShellType::Zsh, "/bin/zsh")] {
@@ -841,7 +935,7 @@ async fn snapshot_wrapper_replays_dummy_and_preserves_unbrokered_credentials() -
         ("BASH_ENV".to_string(), startup.display().to_string()),
         ("ENV".to_string(), startup.display().to_string()),
     ]);
-    proxy.apply_to_env(&mut env);
+    proxy.apply_to_env(&mut env).unwrap();
     let dummy = env["OPENAI_API_KEY"].clone();
     let dummy_alias = env["AUTH_HEADER"].clone();
     let mut alias_only_env = env.clone();

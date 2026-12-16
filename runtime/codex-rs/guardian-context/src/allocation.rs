@@ -22,10 +22,10 @@ use crate::budget::section_tokens;
 use crate::composition::SectionDelivery;
 use crate::composition::SectionOutput;
 use codex_history::ResponseItemEnvelope;
-use codex_protocol::ItemIdGenerator;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::protocol::TruncationPolicy;
+use codex_thread_context_ids::ThreadContextIds;
 
 const REQUEST_BUDGET_EXCEEDED: SectionError = SectionError::EvidenceLimitExceeded {
     section: "request_budget",
@@ -140,6 +140,11 @@ pub(crate) fn allocation_section(
             if retention == Retention::Optional(BudgetPriority::SelectedExecResult) =>
         {
             ElasticSection::TranscriptSelectedExecResults
+        }
+        "conversation_transcript"
+            if retention == Retention::Optional(BudgetPriority::AudioTranscript) =>
+        {
+            ElasticSection::TranscriptAudio
         }
         "conversation_transcript" if retention == Retention::Optional(BudgetPriority::Tool) => {
             ElasticSection::TranscriptTools
@@ -292,6 +297,13 @@ impl PreparedElasticContext<'_> {
 const MESSAGE_ID_PREFIX: &str = "msg";
 const ID_FIELD_FRAMING: &str = r#","id":"#;
 
+fn id_token_budget(id: &ResponseItemId) -> usize {
+    // Measure the wire string, including escaping and the optional field framing.
+    let wire_bytes = ByteCount::measure(|counter| serde_json::to_writer(counter, id.as_str()))
+        .saturating_add(ID_FIELD_FRAMING.len());
+    TruncationPolicy::Bytes(wire_bytes).token_budget()
+}
+
 /// Actual IDs reserved for possible new messages and their conservative wire token cost.
 pub struct ReservedElasticItemIds {
     by_prefix: BTreeMap<&'static str, Vec<ResponseItemId>>,
@@ -301,21 +313,15 @@ pub struct ReservedElasticItemIds {
 impl ReservedElasticItemIds {
     /// Reserves IDs for the largest possible emitted suffix before dropping evidence.
     /// Removing a native item can merge adjacent user messages, never split them.
-    pub fn reserve(prepared: &PreparedElasticContext<'_>, generate: &ItemIdGenerator) -> Self {
+    pub fn reserve(prepared: &PreparedElasticContext<'_>, context_ids: &ThreadContextIds) -> Self {
         let mut reserved = Self {
             by_prefix: BTreeMap::new(),
             tokens: 0,
         };
         let mut has_user_content = false;
         let mut reserve = |prefix| {
-            let id = generate(prefix);
-            // Measure the wire string, including escaping and the optional field framing.
-            let wire_bytes =
-                ByteCount::measure(|counter| serde_json::to_writer(counter, id.as_str()))
-                    .saturating_add(ID_FIELD_FRAMING.len());
-            reserved.tokens = reserved
-                .tokens
-                .saturating_add(TruncationPolicy::Bytes(wire_bytes).token_budget());
+            let id = context_ids.next_item(prefix);
+            reserved.tokens = reserved.tokens.saturating_add(id_token_budget(&id));
             reserved.by_prefix.entry(prefix).or_default().push(id);
         };
         for section in &prepared.context.sections {
@@ -324,6 +330,12 @@ impl ReservedElasticItemIds {
                     // Omission-state changes may add framing to retained instructions.
                     has_user_content |=
                         !items.is_empty() || section.id == "retained_user_instructions";
+                }
+                SectionDelivery::DeveloperEntries(_) => {
+                    if std::mem::take(&mut has_user_content) {
+                        reserve(MESSAGE_ID_PREFIX);
+                    }
+                    reserve(MESSAGE_ID_PREFIX);
                 }
                 SectionDelivery::Message(message) => {
                     if std::mem::take(&mut has_user_content) {
@@ -397,7 +409,7 @@ fn collect_demand(context: &ComposedContext) -> Result<ContextDemand, SectionErr
             SectionDelivery::UserContent(items) => {
                 Some(items.iter().filter(|item| protected(item)).count())
             }
-            SectionDelivery::Message(_) => None,
+            SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => None,
         };
         content_counts.push(protected_count);
         protected_tokens =
@@ -420,6 +432,11 @@ fn collect_demand(context: &ComposedContext) -> Result<ContextDemand, SectionErr
             Ok(())
         };
         match &section.delivery {
+            SectionDelivery::DeveloperEntries(group) => {
+                for (index, tokens) in group.entry_tokens().enumerate() {
+                    add(index, Retention::Required, tokens)?;
+                }
+            }
             SectionDelivery::Message(message) => {
                 let cost = section_tokens(section);
                 if message.protected || section.id == "intro" {
@@ -564,14 +581,37 @@ fn retain_selected(context: &mut ComposedContext, selected: &HashSet<(usize, usi
         if section.id == "intro" {
             continue;
         }
-        match &section.delivery {
+        match &mut section.delivery {
+            SectionDelivery::DeveloperEntries(group) if !selected.contains(&(section_index, 0)) => {
+                let original_bytes = group.wire_bytes();
+                group.retain_suffix(|index| selected.contains(&(section_index, index)));
+                let retained_bytes = group.wire_bytes();
+                context.truncated.record_budget(
+                    section.id,
+                    Retention::Required,
+                    original_bytes - retained_bytes,
+                );
+                context.truncations.push(TruncationObservation {
+                    source: None,
+                    component: section.id,
+                    original_bytes,
+                    retained_bytes,
+                });
+                if retained_bytes == 0 {
+                    section.delivery = SectionDelivery::UserContent(Vec::new());
+                }
+            }
             SectionDelivery::Message(message)
                 if !message.protected && !selected.contains(&(section_index, 0)) =>
             {
+                let original_bytes = ByteCount::item(&message.content.item);
+                context
+                    .truncated
+                    .record_budget(section.id, message.retention, original_bytes);
                 context.truncations.push(TruncationObservation {
                     source: message.source.clone(),
                     component: section.id,
-                    original_bytes: ByteCount::item(&message.content.item),
+                    original_bytes,
                     retained_bytes: 0,
                 });
                 section.delivery = SectionDelivery::UserContent(Vec::new());
@@ -587,10 +627,11 @@ fn retain_selected(context: &mut ComposedContext, selected: &HashSet<(usize, usi
                 crate::enforcement::retain_content(
                     section,
                     &mut context.truncations,
+                    Some(&mut context.truncated),
                     |index, _| keep[index],
                 );
             }
-            SectionDelivery::Message(_) => {}
+            SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => {}
         }
     }
 }

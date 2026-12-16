@@ -19,6 +19,51 @@ With no capable connection when approval is requested, the command is rejected.
 Once an approved command starts, normal command execution events report its
 execution item.
 
+# Unique directory creation (experimental)
+
+`fs/createUniqueDirectory` creates missing ancestors, claims a fresh directory
+at a preferred absolute `path`, and optionally creates immediate children.
+
+```json
+{
+  "path": "/srv/runs/batch/report",
+  "resolveSymlinksThrough": "/srv/runs",
+  "subdirectories": ["data", "logs"]
+}
+```
+
+The server tries exclusive creation of `report`, `report-2` through
+`report-100`, then up to five UUID suffixes. The preferred name can be up
+to 218 UTF-8 bytes to leave room for the suffix.
+
+By default the server traverses the path without following symlinks.
+`resolveSymlinksThrough` allows symlinks through a trusted absolute ancestor
+of `path`, including the ancestor itself. In the example, `/srv/runs` may
+be a symlink. Each operation under its physical path, including creation
+of `batch`, `report`, `data` and `logs`, uses no-follow traversal. The
+server rejects `..` components in either input before creating anything.
+
+`subdirectories` accepts up to 16 distinct names of up to 255 bytes. The
+result contains the allocated absolute `path` and `subdirectoriesCreated`.
+The latter is true if all requested children were created, including when
+the list is empty. A failed child yields false and the server keeps the
+directory and any successful children.
+
+The name claim is atomic. Child creation and verification each use a fresh
+path lookup, so an external rename can replace a real directory between
+operations. After a lost response, retrying can create a second directory.
+Clients may fall back when the host explicitly rejects the method as unknown.
+
+# Rejoining a running thread
+
+After a successful `thread/resume`, app-server sends the reconnecting client an
+`item/started` for each unfinished item in the current turn missing from the response.
+These notifications arrive before new live events and include streamed assistant text
+and the latest 20,000 characters of command output.
+
+Replay is best effort. If a command is still running after its turn ends, you may
+receive output or `item/completed` for it without seeing `item/started` first.
+
 # Thread memory summary (experimental)
 
 `thread/memory/read` takes `{threadId}` for a loaded thread and returns
@@ -26,6 +71,52 @@ execution item.
 resolved memory version, including thread-specific configuration overrides.
 It is `null` when memory use is disabled or the selected summary is missing,
 unreadable, or blank. It never falls back to the other memory version.
+
+# Thread metadata pages (experimental)
+
+Clients using `experimentalApi: true` can request `thread/turns/list` with
+`itemsView: "summary"` to get compact facts for completed turns in local
+paginated history. Each turn's `metadata` contains `data` and `nextCursor`.
+An empty array with a null cursor means the worker found zero facts.
+A null `metadata` means the client needs the original items for coverage.
+
+The worker extracts facts as items are saved. It exposes them only after
+observing the whole turn through completion. A missed update or a restart
+mid-turn leaves that turn on the full-item path. Saved results for completed
+turns survive a restart. The worker never backfills already indexed history
+and stays disabled on detected NFS storage.
+
+Both APIs read the same projected history as the turn list. If a later edit
+has reached the rollout file but has yet to appear in history, clients can
+still see the earlier metadata. Once history includes the edit, that turn
+requires its original items.
+
+Each entry contains `turnId`, a nullable `sourceItemId`, `firstSeenOrdinal`
+and a typed `record`. One item can produce several entries across pages.
+Use `thread/items/read` with the source item ID for details.
+
+A `fileEdits` record carries one patch's ordered paths and preceding command
+working directory. Only a file's last occurrence carries its net added and
+removed lines. Both counts are null for a full revert. Missing or ambiguous
+counts and records larger than their source require the original turn items.
+
+## Listing records and continuing a summary
+
+Call `thread/metadata/list` with `threadId` to page through turns from newest
+to oldest, in source order within each turn. Pass `turnId` to scope the list.
+To continue an embedded page, pass its turn ID and `nextCursor` as `cursor`.
+Keep the same scope across requests. Refresh to see new turns and changes
+at positions already passed.
+
+Each response contains `data`, `nextCursor` and `unavailableTurnIds`. Collect
+these IDs across pages to identify turns requiring full items, including
+active turns. Follow `nextCursor` even on an empty page. The method requires
+local paginated history and returns an unsupported-operation error for
+threads awaiting migration.
+
+Each embedded page contains up to 16 records. A standalone list page scans
+up to 16 turns and returns up to `limit` records (default and maximum 128).
+A single record can be large, so the response size in bytes varies.
 
 # Local history by account
 
@@ -135,6 +226,40 @@ Revisions are equality tokens, not clocks: never compare or merge them across
 threads or hosts. When concurrent responses disagree, refresh with `thread/read`.
 Refresh the list after reconnecting to recover changes missed while disconnected.
 
+# Deferred images (experimental)
+
+Clients with `experimentalApi` can set `deferImages: true` on `thread/items/list`,
+`thread/items/read`, or paginated `thread/turns/list` summaries. An `imageRef`
+can replace an inline `url` or `result`. Images stay inline on NFS.
+Omitting the flag or sending `false` keeps the usual inline response.
+File IDs, remote URLs and local paths stay unchanged.
+
+For example, a user image at content index 1 can appear as
+
+```json
+{
+  "type": "image",
+  "imageRef": {
+    "turnId": "T1",
+    "itemId": "I1",
+    "index": 1,
+    "width": 384,
+    "height": 256,
+    "sourceKey": "M1:0"
+  }
+}
+```
+
+Use `width` and `height`, when present, to reserve space for the image.
+The read `index` counts all content entries. For uploads, `sourceKey` combines
+`clientUserMessageId` and the zero-based image position, including file IDs,
+remote URLs and local images. Here `M1:0` identifies the first image in message
+`M1`. Generated images and messages without a client ID have a null key.
+
+On a cache miss, call `thread/images/read` with the thread ID, `turnId`, `itemId`,
+`index` and, when present, `sourceKey`. It returns the original `url` for an
+upload or `result` for a generated image (index 0).
+
 # Guardian circuit-breaker errors
 
 Set `auto_review.circuit_break_action = "strict"` to include `TooManyDenials` in
@@ -192,6 +317,15 @@ An unused thread is not guaranteed to survive restart. Omitted or null leaves
 the choice unset. Ephemeral threads cannot save it.
 Use `thread/metadata/update` for later changes. This preference does not select
 `turn/start.cyberAccessProgram` or grant access to an access program.
+
+With `experimentalApi`, a client preparing a thread for later use can pass
+`daybreakProgramPropagationEnrolled: false` to `thread/start` to opt that root
+out of Daybreak propagation. A managed requirement to enable propagation takes
+precedence. Omitted, null, or true uses the configured enrollment rule.
+`thread.daybreakProgramPropagationEnrolled` reports actual enrollment for the
+live thread, including in the start response and `thread/started` notification.
+Stored metadata alone yields null. Reusing the same live session preserves its
+enrollment. Starting a new session from storage yields false.
 
 # Application network policy
 
@@ -265,6 +399,68 @@ later. Existing trust decisions and permission checks for projects are unchanged
 Clients that used `"detached"` should call `thread/start` and pass the new thread id
 to `review/start`. To keep the original conversation history with custom review
 instructions, use `thread/fork` followed by `turn/start`.
+
+## Recorded Guardian reviews (experimental)
+
+On an idle thread, `thread/guardianReview` assesses the supplied `toolCall`
+without appending or executing it.
+
+With `features.guardianv3.enabled = true` at app-server startup, use
+`thread/start` to create a fresh root thread with `ephemeral: false` and
+`historyMode: "paginated"`. Inject history with `thread/inject_items`, then
+call `thread/guardianReview` with `threadId` and `toolCall`. V3 waits for
+pending history to be processed before assessing the call. Wait for the verdict
+before injecting another batch on the same thread. V3 rejects `rootEvidence`.
+
+The worker example below uses the transcript reviewer with Guardian V3 disabled
+at app-server startup. Start a dedicated ephemeral thread and inject the archived
+worker's history with `thread/inject_items`. Supply the action and parent
+messages in the review request.
+
+```json
+{
+  "method": "thread/guardianReview",
+  "id": 1,
+  "params": {
+    "threadId": "<ephemeral-thread-id>",
+    "toolCall": {
+      "type": "function_call",
+      "name": "exec_command",
+      "call_id": "pending",
+      "arguments": "{\"cmd\":\"git ls-files\"}"
+    },
+    "rootEvidence": {
+      "messages": [{ "role": "user", "text": "List the tracked files." }],
+      "missingUserInstructions": false,
+      "missingAssistantContext": true
+    }
+  }
+}
+```
+
+Supply bounded root messages in order with role `user` or `assistant`.
+Set both omission flags from the source. The server renders the native root
+section alongside the worker transcript. Send the evidence on every review.
+The reviewer can keep its private history when the evidence is unchanged.
+Changing or omitting the evidence invalidates that history. Parent messages
+never enter the worker history. Check for both
+`usedRootEvidence: true` and the expected `callId` before using the result.
+Older servers may ignore the parent evidence and review only the injected history.
+The result measures the supplied recording under the thread's current policy,
+tool catalog and environment. It grants no permission to execute the call.
+Direct client input to V2 workers remains restricted.
+
+## Thread sampling
+
+`thread/sample` requires the `experimentalApi` opt-in. Set `stream: true` to
+receive `thread/sample/textDelta` notifications on the requesting connection.
+Each notification contains the original JSON-RPC `requestId` and a text
+`delta`. Commentary and reasoning are excluded.
+
+The final RPC response still contains the complete sample and token usage.
+Treat deltas as provisional and discard them if the request fails or the final
+`text` is null. Omit `stream` or set it to `false` to receive just the final
+response.
 
 # Thread removal
 
@@ -374,6 +570,16 @@ any files were compressed; failures are reported through existing logs and metri
 There are no progress notifications or cancellation API. Clients sharing this
 Codex home must support compressed rollout files, including shared histories.
 
+## Local Codex policy
+
+`configRequirements/read` reports the effective `allow_local` requirement in
+`requirements.allowLocal`. Clients should use `true` when `requirements` is
+`null` or an older server omits the field. When the value is `false`, Core
+refuses to initialize a session on this device, even with a remote executor.
+This blocks `thread/start` and `thread/resume` for unloaded threads. Clients
+can still display saved history with `thread/read` and `includeTurns: true`.
+The startup check does not revoke sessions that are already loaded.
+
 ## Model provider admission
 
 `configRequirements/read` reports `supportsIndependentSpeedModes: true` when
@@ -408,7 +614,16 @@ enabled = true
 
 Codex reads `[network_proxy]` and its alias `[experimental_network]` as
 `[permissions.network]` within each source before merging managed requirements.
-Across sources, use the same surface (legacy or nested). Use at most one top-level spelling per layer.
+Choose the merge operation with the domain syntax under either table name:
+`allowed_domains` and `denied_domains` each replace the previous list of that kind.
+A host in both surviving lists is denied, including when a keyed grant appears between the lists. Use `[permissions.network.domains]` (or
+the legacy table's `domains` map) for per-host updates. Source priority decides
+a shared selector; unrelated keyed rules survive a nonempty list replacement.
+A surviving `allowed_domains = []` clears lower managed grants. An empty domain
+map contributes no updates. Neither operation changes `managed_allowed_domains_only`.
+When layering mirrored declarations, use the same domain operation in both copies.
+Use the same network table spelling across sources when specifying Unix socket paths.
+Use at most one top-level spelling per layer.
 If a layer also sets `[permissions.network]`, both tables must describe the same policy.
 `configRequirements/read` returns the result in `requirements.network`.
 
@@ -430,9 +645,11 @@ version-gate published policy bundles.
 
 # Amazon Bedrock authentication
 
-If `model_providers.amazon-bedrock.aws.credential_export` is configured, Bedrock setup and
-Bedrock login return an error without changing configuration or saved credentials. Remove the
-exporter configuration before selecting another credential source. `aws.credential_export` and
+Bedrock setup and login accept an optional `providerId`: `amazon-bedrock` (Mantle) or
+`amazon-bedrock-runtime`. Omission or `null` selects Mantle for compatibility. If the selected
+provider has `aws.credential_export` configured, setup and login return an error without changing
+configuration or saved credentials. Remove the exporter configuration before selecting another
+credential source. `aws.credential_export` and
 `aws.profile` cannot be configured together.
 
 Application network restrictions apply to each AWS credential and region HTTP request and to
@@ -524,12 +741,19 @@ Attachment creation and deletion requests using the same thread ID are serialize
 
 # Thread plugin settings
 
+In `thread/start` config, a named plugin entry such as `"notes@market": {}`
+lists the plugin. Without an explicit `enabled` flag, it inherits the default.
+
+In the effective thread config, an empty `plugins._default` means
+`enabled = true`. Omitting `plugins._default` leaves the fallback unset.
+
 Plugin summaries returned by `plugin/list`, `plugin/installed`, `plugin/read`,
 and `plugin/share/list` report effective `enabled` state. When
 `plugins._default.enabled` is configured, an explicit
 `plugins."<plugin-name>@<marketplace-name>".enabled` overrides that default;
-a plugin disabled at its source remains disabled. Omitting the default preserves
-existing source and account enablement. Other plugin settings, including remembered
+a plugin disabled at its source remains disabled. When `_default` is absent,
+an explicit `enabled: false` still disables the plugin without changing its
+installation or account settings. Other plugin settings, including remembered
 tool approvals, inherit the activation default unless `enabled` is explicitly set.
 `plugin/search` retains its discovery behavior: results report `enabled: false`
 while preserving their installation state.
@@ -538,9 +762,14 @@ Apps authentication setup without writing an `enabled` override.
 
 `thread/settings/update` and `turn/start` accept `disabledPluginIds`, a list of
 `PluginSummary.id` values from `plugin/list`, in the
-`<plugin-name>@<marketplace-name>` format. A supplied list replaces the selection;
-omission or `null` preserves it, and `[]` clears it. Saving this selection does
-not yet filter plugin capabilities.
+`<plugin-name>@<marketplace-name>` format. A supplied list replaces the selection.
+Omission or `null` preserves it, and `[]` clears it.
+
+Setting a plugin's `enabled` flag to `false` in thread or executor config
+does not by itself hide tools offered independently by Apps. With
+`disabledPluginIds`, Core also hides Apps tools whose connector IDs it can
+associate with an excluded plugin. A connector shared with another enabled
+plugin remains visible unless its canonical owner is excluded.
 
 Read the selection from `threadSettings.disabledPluginIds` in
 `thread/settings/updated` notifications, or from `disabledPluginIds` in
@@ -552,7 +781,19 @@ requested fork boundary.
 
 `turn/settings/update` can replace the environments used by later steps of the running turn; an already-started step and future turns are unchanged. `thread/settings/update` changes the selection for future turns without affecting the running turn. Both accept the same `environments` list as `turn/start`: omission or `null` keeps the selection, and `[]` clears it. A thread settings request that provides `cwd` without an explicit environment list selects the default environments for that directory. Selected environments inherit the thread's configuration.
 
-`thread/settings/update` returns success after Core accepts the update, including an unchanged selection. Rejections are returned as request errors. `thread/settings/updated` reports effective changes, including the ordered `environments` selection, and is not a per-request acknowledgment. Updating both scopes requires two separate requests; they are not atomic.
+`thread/settings/update` returns success after Core accepts the update, including an unchanged selection. Rejections are returned as request errors. `thread/settings/updated` reports effective changes, including the ordered `environments` selection, and is not a per-request acknowledgment. When using these settings APIs, each request updates one scope independently.
+
+A trusted stdio host can use the experimental `thread/environment/attach` RPC to add a
+prepared executor to a running thread, including a native child. Pass `threadId`, its active
+`turnId`, the registered `environmentId` and `cwd`. The RPC returns `{}` after adding the
+environment to both the active turn and the thread's defaults. The addition is visible from
+the next model step and inherited by subsequent turns.
+
+If a thread has A, the host can attach B and then C in one tool call. The thread can then
+target A, B or C by passing `environment_id` to `exec_command`. Each thread has its own
+selection. A request can complete after the tool call is canceled if the turn is still active.
+The host manages executor lifetime and supplies the selections when restoring a thread
+in a new session.
 
 # Deprecated thread personality setting
 
@@ -567,7 +808,22 @@ switching models. Setting `friendly` or `pragmatic` can replace a previous
 thread's existing instructions or change explicitly supplied base instructions.
 The old `features.personality` flag is ignored.
 
-# MCP server capabilities
+# MCP server startup
+
+`mcpServer/startupStatus/updated` reports each server's startup state. On
+`ready` or `failed`, `durationMs` gives the elapsed milliseconds for that
+server's startup attempt, even when notifications arrive together. It is null
+when there is no new measurement, including for reused connections, `starting`
+and `cancelled`. Older servers omit the field.
+
+Remote control skips these notifications for the ChatGPT iOS and Android
+clients. They can still request `mcpServerStatus/list`.
+
+# MCP server status
+
+For HTTP servers, `mcpServerStatus/list` returns the full configured endpoint in
+`httpUrl` and its origin in `httpOrigin`. Both are null for stdio servers.
+Older servers may omit `httpUrl`.
 
 `mcpServerStatus/list` returns `serverCapabilities` for each initialized MCP server
 in both `full` and `toolsAndAuthOnly` detail modes, including thread-scoped reads.
@@ -580,6 +836,11 @@ reuses the thread's current MCP connection and tool catalog after any pending
 runtime refresh; discovery then waits only for that server. Without `threadId`,
 discovery creates a connection for the selected server. An unknown name returns an empty page.
 Omitting `serverName` preserves full-inventory discovery.
+
+Pass `connectorId` to keep only tools whose `_meta.connector_id` or `_meta.connectorId`
+matches that string exactly. A selected server with no matching tools returns an
+empty `tools` map. The server still reports its authentication and discovery status.
+Repeat the filter on each page. Omitting it or passing `null` returns all tools.
 
 # MCP OAuth login
 
@@ -622,6 +883,8 @@ authenticated account metadata, when available. API-only and signed-out sessions
 return `null`. The ID belongs to the same account snapshot as the rest of the
 response. Clients should also accept an absent field from older app servers.
 PAT sessions continue to return no bearer token from `getAuthStatus`.
+
+The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs, display names, descriptions, accents, and preview URLs. Pass an optional `spokenLanguage` to request localized previews. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
 
 # Selected workspace routing
 
@@ -778,6 +1041,98 @@ HTTP, WebSocket, and code-mode gRPC requests use the shared destination checks.
 User-directed Git, SSH, shell, and other subprocess traffic retain their existing
 execution and sandbox policies.
 
+### Configuration server sign-in during startup
+
+When Codex discovers OAuth endpoints for `[gateway.auth]` or
+`[config_server.oauth]`, it requests all scopes listed in the protected
+resource's `scopes_supported` field. If the field is absent, Codex requests
+no scopes. Set `scopes` in the same TOML table to override that list, or
+set `scopes = []` to request none. Explicit authorization and token URLs
+skip discovery.
+
+`codex app-server --print-startup-config` reads requirements without starting
+the app server. If a required configuration server uses OAuth and needs a new
+grant, the command exits with an error whose `data` contains
+`"reason": "configServer"` and `"action": "configServerLogin"`.
+
+To share OAuth discovery across startup and sign-in, start
+`codex app-server --startup-oauth` and send
+`{"id":0,"method":"configRequirements/read"}`. The result is the usual
+requirements response with an additional `appServerVersion` field. The helper
+performs the same validation and reports the same errors as
+`--print-startup-config`.
+
+This dedicated stdio connection accepts one JSON request per line without an
+initialize handshake. Each reply echoes the string or integer request ID.
+If the read reports `configServerLogin`, keep the connection open.
+
+1. After the user chooses Sign in, send
+   `{"id":1,"method":"account/gatewayOAuth/login","params":{"target":{"kind":"configServer"}}}`.
+   The helper resolves the target from local managed requirements.
+2. On this pipe, `account/gatewayOAuth/changed` sends the browser handoff with
+   `{"target":{"kind":"configServer"},"status":"started","authUrl":"..."}`.
+   Open that URL on the user's desktop. Rust handles the callback, token exchange,
+   and credential storage.
+3. The original login request stays pending and returns `{"prompt":null}` on
+   success, or an error on failure. To cancel, send
+   `{"id":2,"method":"account/gatewayOAuth/cancel"}`. Closing stdin also ends the
+   pending attempt.
+4. On success, send `configRequirements/read` again on the same pipe. The
+   helper reloads policy with the saved credentials and reuses OAuth discovery
+   if the server and proxy settings still match. Close the pipe and continue
+   only after validating the requirements. Older clients can still use the
+   one-shot command before and after sign-in.
+
+# Provider spend in account usage reads
+
+Set `model_providers.<id>.usage_url` to the full URL of a trusted gateway's
+`GET /v1/usage/me` endpoint. By default, `account/rateLimits/read` uses the
+current non-project configuration. Pass `threadId` to select a loaded thread's
+provider, including any thread-specific provider definition. The returned
+limits are shared by the provider account across threads.
+
+For managed `[gateway]` configurations, Codex derives `<base_url>/v1/usage/me`.
+Custom providers with `requires_openai_auth = true` use the OpenAI API key
+or ChatGPT login for usage, alongside any configured gateway OAuth credentials.
+Only configure a trusted `usage_url` because it receives those credentials.
+Built-in OpenAI, GCP, and Bedrock providers do not support `usage_url`.
+
+A provider with `usage_url` skips ChatGPT usage and reset credits. Provider
+errors never fall back to a different account. A first-party thread reads
+ChatGPT account limits.
+
+The request fails with code `-32600` and `error.data.reason` set to
+`"usageUnavailable"` if the managed gateway's derived usage endpoint returns
+HTTP 404 or if the thread's provider has neither `usage_url` nor first-party
+authentication. Clients can hide usage and should not retry a thread request
+without `threadId`, which could return a different account's limits.
+Unknown threads, explicitly configured usage URLs returning HTTP 404, and
+other gateway failures do not carry this reason. Omitting
+`threadId` or passing `null` preserves the existing account backend behavior
+when the default provider has no `usage_url`.
+
+Monthly spend is in `rateLimits.individualLimit` and the corresponding
+`rateLimitsByLimitId` entry. The provider returns `unit: "usd"`, exact decimal
+strings for `used` and `limit`, an integer `remainingPercent`, and `resetsAt`
+in Unix seconds. A zero cap has 0% remaining. For an uncapped user, `limit`
+is `"unlimited"` and `remainingPercent` is 100 for compatibility. Clients
+should display the amount spent and skip percentage bars and threshold warnings
+for unlimited users. Rounded usage can leave 0% remaining before the cap is hit.
+Use `rateLimits.spendControlReached` (the gateway's `reached` flag) to check
+whether the cap has been reached. Both rolling windows stay null.
+
+ChatGPT spend controls also carry `unit` (`"credit"` or `"usd"`). When an
+older server omits it, clients should assume `"credit"`.
+
+# Gateway spend-limit errors
+
+When a gateway rejects inference with HTTP 429, `error.type: "usage_limit_reached"`
+and `error.code: "spend_limit_reached"`, the turn fails without retrying.
+The `error` notification and the failed turn both carry
+`codexErrorInfo: "gatewaySpendLimitExceeded"`. Display the supplied `TurnError.message`
+as plain text so users see the gateway's instructions. Codex supplies a default
+message when the gateway omits its message or sends only whitespace.
+
 # Item history anchors
 
 Live notifications and turn history return the same `ThreadItem`. Each item has
@@ -800,7 +1155,8 @@ pages with the returned opaque string `nextCursor`; response fields and
 `backwardsCursor` semantics are unchanged.
 
 Experimental clients can request `"deferOutput": {"commandExecution": true, "mcpToolCall": true}`
-with a `turnId`. Each option applies independently to items with a recorded
+on `thread/items/list` with a `turnId` or on `thread/items/read`. These options
+can be combined with `deferImages`. Each applies independently to items with a recorded
 completion time and defaults to false. The server ignores unknown options.
 
 - `commandExecution` returns `item.aggregatedOutput: null` for a successful command with
@@ -813,17 +1169,33 @@ completion time and defaults to false. The server ignores unknown options.
   The built-in `codex_app` server also keeps its results inline because Desktop
   renders those calls as native tools, including terminal reads.
 
-Both forms set `outputDeferred: true`. Use `thread/items/read` with the turn
-and item ID to retrieve the saved output. For MCP results over the 64 KiB
-history limit, this returns the bounded preview saved at completion.
+Both forms set `outputDeferred: true`. To retrieve the saved output, call
+`thread/items/read` with the turn and item IDs and omit `deferOutput`.
+For MCP results over the 64 KiB history limit, this returns the bounded
+preview saved at completion.
 
-## Workspace switching (experimental)
+## Saved accounts and workspace switching (experimental)
 
-For a managed ChatGPT login, `accountSession/list` returns an opaque
-`sessionId` for that login and its selected workspace. Set
-`refreshWorkspaceMetadata` to fetch the user's memberships.
+The `accountSession/list`, `accountSession/add`, and `accountSession/switch` methods require the connection's `experimentalApi`
+capability. This capability is independent of a client's feature rollout policy.
+Clients must enforce that policy at their request dispatch boundary as well as in
+their UI; the app-server does not evaluate a desktop rollout gate. Other clients
+that explicitly enable experimental APIs can call these methods subject to the
+same authentication, membership, and account-policy checks.
 
-Call `accountSession/switch` with that `sessionId` and the target workspace's
+For managed ChatGPT logins, `accountSession/list` returns opaque `sessionId`
+values, display metadata, the selected workspace for each saved user, and
+`activeSessionId`. Set `refreshWorkspaceMetadata` to fetch the active user's memberships.
+The server does not yet advertise the complete saved-account management contract.
+API-key auth, external auth and signed-out sessions cannot add a login.
+
+Call `accountSession/add` with `{}` to authorize a
+second user in the browser while keeping the current user active. The response
+contains `loginId` and `authUrl`; correlate `account/login/completed` with that
+login ID and check `success` before refreshing the list. Add never switches users; `switchToAddedAccount: true` is rejected. Duplicate and third users
+are rejected; delayed callbacks cannot replace a fresh sign-in of their initiator.
+
+Switching is still limited to the active login. Call `accountSession/switch` with its `sessionId` and the target workspace's
 `accountId`. Core checks the membership, stops loaded threads, exchanges the
 session token and validates the new workspace's routing. Clients receive
 `thread/closed` for unloaded threads and `account/updated` after a successful
@@ -840,10 +1212,55 @@ existing SSO session. Core accepts the callback only for the requesting login
 and target workspace. Cancel through `account/login/cancel` to keep the current
 workspace. Government workspaces require a separate sign-in.
 
+Ordinary `account/logout` signs out all logins.
+
+Desktop publishes `chatgpt_account_switching` for the active user through
+`experimentalFeature/enablement/set`. Core writes the original credential
+format until a second managed ChatGPT login is added. The active credential
+stays at the root and the other login goes in `other_sessions`.
+
+An explicit false hides the second login. The next desktop sign-in or refresh
+writes only the active credential. A standalone CLI refresh preserves both.
+Older clients can read the active credential and may discard the second login
+on refresh. API key sign-in replaces the record. Full logout removes both
+logins even with switching disabled. Export only the active credential to
+another host.
+
 # Model provider configuration
 
 Use `modelProvider/list` with `{}` to list OpenAI and providers explicitly defined
 under `[model_providers.<id>]` in the effective configuration, including requirements.
+
+Admins can restrict inference by setting `allowed_model_providers` in
+`requirements.toml`. This example lets users choose between Company and OpenAI.
+
+```toml
+allowed_model_providers = ["company", "openai"]
+
+[model_providers.company]
+name = "Company"
+base_url = "https://company.example/v1"
+```
+
+The first ID is the default when nothing else selects a provider. An exact
+`model_provider` requirement pins one allowed ID. An empty list prevents strict
+startup and session creation. Omit the list to keep existing behavior.
+
+Only the built-in `openai` needs no managed definition. With a standalone
+`[config_server]`, deliver the list and definitions together. If you set the
+list locally, Codex needs the default definition before it can fetch policy.
+
+Local provider definitions and `openai_base_url` cannot redirect an allowed
+provider. For ChatGPT routing, put any custom `chatgpt_base_url` in requirements.
+Each provider keeps its own authentication settings.
+
+With a managed `[gateway]`, Codex always includes the enrolled gateway and uses it
+by default. An omitted or empty list allows only that gateway. To offer other
+routes, put their IDs and definitions in the gateway's managed requirements.
+An explicit MDM list takes precedence over the server list. Cloud `config.toml`
+can set a default among approved providers. A required `model_provider` pins one.
+Switching providers leaves policy retrieval on the enrolled gateway.
+
 Clients can filter the complete list by `settings.type === "customGateway"`.
 `defaultProviderId` reports the selected default even if it has no provider table.
 `canChangeDefault` accounts for required selection and higher-precedence overrides.
@@ -874,8 +1291,8 @@ writes still require validation. Lower-precedence definitions can be overridden;
 required definitions are read-only. Both capabilities are false when user
 configuration is ignored. The flag does not establish credential validity or
 whether a setup flow that also selects a default provider will succeed.
-`account/bedrock/setup` targets `amazon-bedrock`; edits to `amazon-bedrock-runtime`
-must use that provider's configuration paths instead.
+`account/bedrock/setup` selects Mantle by default; pass `providerId: "amazon-bedrock-runtime"`
+to select Runtime. Direct edits must use the selected provider's configuration paths.
 
 Use `modelProvider/config/write` with a tagged `settings` patch. To create a
 custom gateway, send `type: "customGateway"`, `name`, and `baseUrl`. Omit

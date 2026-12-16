@@ -57,6 +57,7 @@ async fn capability_roots_follow_attachments_through_configuration_changes() {
         ShellSnapshot::disabled(),
         TurnEnvironmentSnapshot::default(),
         /*non_blocking_snapshots*/ false,
+        /*executor_discovery*/ None,
     );
     parent.update_selections(&[local.clone(), other.clone()]);
     let snapshot = parent.snapshot().await;
@@ -78,6 +79,7 @@ async fn capability_roots_follow_attachments_through_configuration_changes() {
         ShellSnapshot::disabled(),
         snapshot,
         /*non_blocking_snapshots*/ false,
+        /*executor_discovery*/ None,
     );
     child.activate_configured(async_channel::unbounded().0);
     assert_eq!(
@@ -112,9 +114,13 @@ async fn capability_roots_follow_attachments_through_configuration_changes() {
     );
     assert_eq!(parent.snapshot().await.selected_capability_roots(), roots);
     let child_snapshot = child.snapshot().await;
-    let child_local = child_snapshot.primary().expect("child executor");
+    let child_local = child_snapshot
+        .resolve_env(/*target*/ None)
+        .expect("child executor");
     let parent_snapshot = parent.snapshot().await;
-    let parent_local = parent_snapshot.primary().expect("parent executor");
+    let parent_local = parent_snapshot
+        .resolve_env(Some(LOCAL_ENVIRONMENT_ID))
+        .expect("parent executor");
     assert!(Arc::ptr_eq(
         child_local.environment(),
         parent_local.environment()
@@ -146,6 +152,7 @@ async fn unpolled_snapshot_does_not_delay_canceling_a_removed_environment(shared
         ShellSnapshot::disabled(),
         TurnEnvironmentSnapshot::default(),
         /*non_blocking_snapshots*/ false,
+        /*executor_discovery*/ None,
     );
     if shared_startup {
         environments.update_configured_selections(std::slice::from_ref(&selection));
@@ -222,6 +229,7 @@ async fn updating_another_environment_retries_the_executor_without_canceling_pen
         ShellSnapshot::disabled(),
         TurnEnvironmentSnapshot::default(),
         /*non_blocking_snapshots*/ true,
+        /*executor_discovery*/ None,
     );
     let current = || {
         let state = environments.state.lock().unwrap();
@@ -294,6 +302,7 @@ async fn credential_refresh_does_not_restore_a_removed_environment() {
         shell_snapshot,
         TurnEnvironmentSnapshot::default(),
         /*non_blocking_snapshots*/ false,
+        /*executor_discovery*/ None,
     ));
     environments.update_selections(&[TurnEnvironmentSelection {
         selected_capability_roots: Default::default(),

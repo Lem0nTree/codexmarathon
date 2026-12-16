@@ -2,11 +2,10 @@ use codex_config::NetworkConstraints;
 use codex_execpolicy::Policy;
 use codex_mcp::NetworkPolicyMetadata;
 use codex_network_proxy::BlockedRequestObserver;
-use codex_network_proxy::ConfigReloader;
-use codex_network_proxy::ConfigReloaderFuture;
 use codex_network_proxy::ConfigState;
 use codex_network_proxy::EnvironmentNetworkPolicy;
 use codex_network_proxy::LocalBindingPolicy;
+use codex_network_proxy::ManagedProxyLaunch;
 use codex_network_proxy::ManagedProxyRouting;
 use codex_network_proxy::NetworkDecision;
 use codex_network_proxy::NetworkDomainPermission;
@@ -17,7 +16,8 @@ use codex_network_proxy::NetworkProxyConfig;
 use codex_network_proxy::NetworkProxyConstraints;
 use codex_network_proxy::NetworkProxyHandle;
 use codex_network_proxy::NetworkProxyState;
-use codex_network_proxy::build_config_state;
+use codex_network_proxy::apply_environment_policy;
+use codex_network_proxy::environment_policy_from_config;
 use codex_network_proxy::host_and_port_from_network_addr;
 #[cfg(any(target_os = "windows", test))]
 use codex_network_proxy::managed_proxy_ports;
@@ -26,6 +26,7 @@ use codex_network_proxy::validate_policy_against_constraints;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_path_uri::Platform;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -38,10 +39,10 @@ pub struct NetworkProxySpec {
     hard_deny_allowlist_misses: bool,
 }
 
-/// The primary attachment controls the shared proxy. The executor handling the call
-/// supplies local-binding semantics even when it inherits the controller policy.
+/// The executor handling the call determines whether it can use the shared proxy
+/// and supplies local-binding semantics when it inherits the controller policy.
 pub(crate) struct McpNetworkRoute<'a> {
-    pub(crate) primary_allows_proxy: bool,
+    pub(crate) target_allows_proxy: bool,
     pub(crate) local_binding: LocalBindingPolicy,
     pub(crate) owner: Option<&'a EnvironmentNetworkPolicy>,
 }
@@ -49,53 +50,16 @@ pub(crate) struct McpNetworkRoute<'a> {
 pub struct StartedNetworkProxy {
     proxy: NetworkProxy,
     network_policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
-    _handle: NetworkProxyHandle,
+    _handle: Option<NetworkProxyHandle>,
 }
 
 impl StartedNetworkProxy {
-    fn new(
-        proxy: NetworkProxy,
-        handle: NetworkProxyHandle,
-        network_policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
-    ) -> Self {
-        Self {
-            proxy,
-            network_policy_decider,
-            _handle: handle,
-        }
-    }
-
     pub fn proxy(&self) -> NetworkProxy {
         self.proxy.clone()
     }
 
     pub(crate) fn network_policy_decider(&self) -> Option<Arc<dyn NetworkPolicyDecider>> {
         self.network_policy_decider.as_ref().map(Arc::clone)
-    }
-}
-
-#[derive(Clone)]
-struct StaticNetworkProxyReloader {
-    state: ConfigState,
-}
-
-impl StaticNetworkProxyReloader {
-    fn new(state: ConfigState) -> Self {
-        Self { state }
-    }
-}
-
-impl ConfigReloader for StaticNetworkProxyReloader {
-    fn maybe_reload(&self) -> ConfigReloaderFuture<'_, Option<ConfigState>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn reload_now(&self) -> ConfigReloaderFuture<'_, ConfigState> {
-        Box::pin(async { Ok(self.state.clone()) })
-    }
-
-    fn source_label(&self) -> String {
-        "StaticNetworkProxyReloader".to_string()
     }
 }
 
@@ -220,6 +184,7 @@ impl NetworkProxySpec {
     #[allow(clippy::too_many_arguments)]
     pub async fn start_proxy(
         &self,
+        hosting: crate::NetworkProxyHosting,
         permission_profile: &PermissionProfile,
         managed_proxy_routing: ManagedProxyRouting,
         local_binding_policy: LocalBindingPolicy,
@@ -228,11 +193,6 @@ impl NetworkProxySpec {
         enable_network_approval_flow: bool,
         audit_metadata: NetworkProxyAuditMetadata,
     ) -> std::io::Result<StartedNetworkProxy> {
-        let state = self.build_state_with_audit_metadata(
-            audit_metadata,
-            Platform::native(),
-            local_binding_policy,
-        )?;
         let active_decider: Option<Arc<dyn NetworkPolicyDecider>> =
             if !enable_network_approval_flow || self.hard_deny_allowlist_misses {
                 None
@@ -243,15 +203,55 @@ impl NetworkProxySpec {
             } else {
                 policy_decider.clone()
             };
-        let (proxy, handle) = NetworkProxy::start_managed(
-            state,
-            managed_proxy_routing,
-            active_decider,
-            blocked_request_observer,
+        let (proxy, handle) = match hosting {
+            crate::NetworkProxyHosting::Local => {
+                let launch = ManagedProxyLaunch::local(
+                    self.runtime_config(),
+                    self.constraints.clone(),
+                    audit_metadata,
+                    local_binding_policy,
+                )
+                .map_err(std::io::Error::other)?;
+                let (proxy, handle) = NetworkProxy::start_managed(
+                    launch,
+                    managed_proxy_routing,
+                    active_decider,
+                    blocked_request_observer,
+                )
+                .await
+                .map_err(std::io::Error::other)?;
+                (proxy, Some(handle))
+            }
+            crate::NetworkProxyHosting::ExecutorOnly => (
+                self.executor_proxy(Platform::native(), audit_metadata, active_decider)?,
+                None,
+            ),
+        };
+        Ok(StartedNetworkProxy {
+            proxy,
+            network_policy_decider: policy_decider,
+            _handle: handle,
+        })
+    }
+
+    pub(crate) fn executor_proxy(
+        &self,
+        executor_os: Platform,
+        audit_metadata: NetworkProxyAuditMetadata,
+        policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+    ) -> std::io::Result<NetworkProxy> {
+        let state = NetworkProxyState::from_executor_policy(
+            self.runtime_config(),
+            self.constraints.clone(),
+            executor_os,
+            audit_metadata,
         )
-        .await
         .map_err(std::io::Error::other)?;
-        Ok(StartedNetworkProxy::new(proxy, handle, policy_decider))
+        let mut builder = NetworkProxy::builder().state(Arc::new(state));
+        if let Some(decider) = policy_decider {
+            builder = builder.policy_decider_arc(decider);
+        }
+        builder.build_for_executor().map_err(std::io::Error::other)
     }
 
     pub(crate) fn recompute_for_permission_profile(
@@ -267,7 +267,7 @@ impl NetworkProxySpec {
 
     /// Returns proxy activation and traffic policy without controller-owned runtime settings.
     pub fn environment_policy(&self) -> EnvironmentNetworkPolicy {
-        EnvironmentNetworkPolicy::from_config(&self.config, self.hard_deny_allowlist_misses)
+        environment_policy_from_config(&self.config, self.hard_deny_allowlist_misses)
     }
 
     pub(crate) fn for_environment(
@@ -319,7 +319,7 @@ impl NetworkProxySpec {
                 permission_profile,
             )?,
         };
-        policy.apply_to(&mut spec.config);
+        apply_environment_policy(policy, &mut spec.config);
         spec.config.allow_local_binding =
             Some(routed_binding.unwrap_or_default().resolve(&spec.config));
         let protected_denials = spec.config.denied_domains().unwrap_or_default();
@@ -395,7 +395,7 @@ impl NetworkProxySpec {
         // controller vetoes that route, so file tools receive an offline policy.
         let proxy_active = match route.owner {
             Some(owner) => controller.map_or(owner.requires_proxy || direct_network, Self::enabled),
-            None => route.primary_allows_proxy && controller.is_some_and(Self::enabled),
+            None => route.target_allows_proxy && controller.is_some_and(Self::enabled),
         };
         let network_enabled = proxy_active || (route.owner.is_none() && direct_network);
         let spec = if let Some(owner) = route.owner {
@@ -488,17 +488,20 @@ impl NetworkProxySpec {
         &self,
         started_proxy: &StartedNetworkProxy,
     ) -> std::io::Result<()> {
-        let state = self
-            .build_config_state_for_spec(Platform::from_platform_os(Some(std::env::consts::OS)))?;
         started_proxy
             .proxy()
-            .replace_config_state(state)
+            .replace_policy(
+                self.runtime_config(),
+                self.constraints.clone(),
+                Platform::native(),
+            )
             .await
             .map_err(|err| {
                 std::io::Error::other(format!("failed to update network proxy state: {err}"))
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn build_state_with_audit_metadata(
         &self,
         audit_metadata: NetworkProxyAuditMetadata,
@@ -506,27 +509,29 @@ impl NetworkProxySpec {
         local_binding_policy: LocalBindingPolicy,
     ) -> std::io::Result<NetworkProxyState> {
         let state = self.build_config_state_for_spec(executor_os)?;
-        let reloader = Arc::new(StaticNetworkProxyReloader::new(state.clone()));
-        Ok(NetworkProxyState::with_reloader_and_audit_metadata(
+        Ok(NetworkProxyState::from_static_config(
             state,
-            reloader,
             audit_metadata,
             local_binding_policy,
         ))
+    }
+
+    fn runtime_config(&self) -> NetworkProxyConfig {
+        let mut config = self.config.clone();
+        if !self.enabled() {
+            // Retained managed constraints must not let brokerage activate a disabled proxy.
+            config.set_credential_broker_enabled(/*enabled*/ false);
+        }
+        config
     }
 
     pub(super) fn build_config_state_for_spec(
         &self,
         executor_os: Platform,
     ) -> std::io::Result<ConfigState> {
-        let mut config = self.config.clone();
-        if !self.enabled() {
-            // Retained managed constraints must not let brokerage activate a disabled proxy.
-            config.set_credential_broker_enabled(/*enabled*/ false);
-        }
-        build_config_state(config, self.constraints.clone(), executor_os).map_err(|err| {
-            std::io::Error::other(format!("failed to build network proxy state: {err}"))
-        })
+        ConfigState::new(self.runtime_config(), self.constraints.clone(), executor_os).map_err(
+            |err| std::io::Error::other(format!("failed to build network proxy state: {err}")),
+        )
     }
 
     fn apply_requirements(
@@ -605,7 +610,20 @@ impl NetworkProxySpec {
             .domains
             .as_ref()
             .and_then(codex_config::NetworkDomainPermissionsToml::denied_domains);
-        if let Some(managed_denied_domains) = managed_denied_domains {
+        if let Some(mut managed_denied_domains) = managed_denied_domains {
+            // The managed allowlist can contain a shadowed spelling of a denied
+            // selector. Explicitly deny that spelling for text-based executors.
+            let denied: HashSet<_> = managed_denied_domains
+                .iter()
+                .filter_map(|pattern| codex_network_proxy::canonical_deny_pattern(pattern).ok())
+                .collect();
+            for pattern in constraints.allowed_domains.iter().flatten() {
+                if codex_network_proxy::canonical_review_pattern(pattern)
+                    .is_ok_and(|selector| denied.contains(&selector))
+                {
+                    managed_denied_domains.push(pattern.clone());
+                }
+            }
             let effective_denied_domains = if denylist_expansion_enabled {
                 Self::merge_domain_lists(
                     managed_denied_domains.clone(),

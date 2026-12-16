@@ -9,7 +9,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::apply_patch;
 use crate::apply_patch::convert_apply_patch_to_protocol;
+use crate::environment_selection::ResolveEnvError;
 use crate::function_tool::FunctionCallError;
+use crate::hook_runtime::PreToolUseContextPolicy;
+use crate::hook_runtime::PreToolUseHookResult;
+use crate::hook_runtime::run_pre_tool_use_hooks;
 use crate::safety::PatchPolicyMatcher;
 use crate::safety::PatchSandboxRoute;
 use crate::session::session::Session;
@@ -17,7 +21,6 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::ApplyPatchToolOutput;
-use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
@@ -27,8 +30,6 @@ use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
 use crate::tools::handlers::apply_granted_turn_permissions;
 use crate::tools::handlers::apply_patch_spec::create_apply_patch_freeform_tool;
-use crate::tools::handlers::file_system_sandbox_policy_context_for_cwd;
-use crate::tools::handlers::resolve_tool_environment;
 use crate::tools::handlers::selected_executor;
 use crate::tools::handlers::updated_hook_command;
 use crate::tools::hook_names::HookToolName;
@@ -44,10 +45,11 @@ use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::ToolCtx;
 use crate::windows_sandbox::windows_sandbox_level_for_legacy_checks;
 use codex_apply_patch::ApplyPatchAction;
+use codex_apply_patch::ApplyPatchArgs;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_apply_patch::Hunk;
 use codex_apply_patch::StreamingPatchParser;
-use codex_exec_server::ExecutorFileSystem;
+use codex_async_utils::OrCancelExt;
 use codex_features::Feature;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::FileSystemPermissions;
@@ -293,10 +295,7 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
         create_apply_patch_freeform_tool(self.multi_environment)
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -329,10 +328,10 @@ impl ApplyPatchHandler {
             session,
             step_context,
             cancellation_token,
-            call_id,
+            call_id: call_id.into(),
             tool_name,
         };
-        let content = execute_prepared_patch(request, Some(&tracker), tool_ctx).await?;
+        let content = execute_prepared_patch(&request, Some(&tracker), tool_ctx).await?;
         Ok(boxed_tool_output(ApplyPatchToolOutput::from_text(content)))
     }
 }
@@ -350,12 +349,16 @@ impl CoreToolRuntime for ApplyPatchHandler {
         let args = codex_apply_patch::parse_patch(input).map_err(|err| {
             FunctionCallError::RespondToModel(format!("apply_patch verification failed: {err}"))
         })?;
-        let environment_id =
-            require_environment_id(args.environment_id.as_deref(), self.multi_environment)?;
-        let environment = resolve_tool_environment(
-            &invocation.step_context.environments,
-            environment_id.as_deref(),
-        )?;
+        let environment = invocation
+            .step_context
+            .environments
+            .resolve_env(args.environment_id.as_deref())
+            .map_err(|err| match err {
+                ResolveEnvError::TargetRequired => FunctionCallError::RespondToModel(
+                    "Multiple environments are attached. Add `*** Environment ID: <id>` on its own line immediately after `*** Begin Patch` with an ID from `<environment_context>`.".to_string(),
+                ),
+                err => err.into(),
+            })?;
         Ok(ToolEnvironments::single_executor(environment))
     }
 
@@ -376,28 +379,26 @@ impl CoreToolRuntime for ApplyPatchHandler {
 
     fn with_updated_hook_input(
         &self,
-        mut invocation: ToolInvocation,
+        invocation: &ToolInvocation,
         updated_input: serde_json::Value,
-    ) -> Result<ToolInvocation, FunctionCallError> {
+    ) -> Result<ToolPayload, FunctionCallError> {
         let patch = updated_hook_command(&updated_input)?;
         let args = codex_apply_patch::parse_patch(patch).map_err(|err| {
             FunctionCallError::RespondToModel(format!("apply_patch verification failed: {err}"))
         })?;
-        if let Some(id) =
-            require_environment_id(args.environment_id.as_deref(), self.multi_environment)?
-            && Some(id.as_str()) != invocation.environments.single_id()
+        if let Some(id) = args.environment_id.as_deref()
+            && Some(id) != invocation.environments.single_id()
         {
             return Err(FunctionCallError::RespondToModel(
                 "PreToolUse hook cannot change the tool environment".to_string(),
             ));
         }
-        invocation.payload = match invocation.payload {
+        Ok(match &invocation.payload {
             ToolPayload::Custom { .. } => ToolPayload::Custom {
                 input: patch.to_string(),
             },
-            payload => payload,
-        };
-        Ok(invocation)
+            payload => payload.clone(),
+        })
     }
 
     fn post_tool_use_payload(
@@ -410,7 +411,8 @@ impl CoreToolRuntime for ApplyPatchHandler {
         Some(PostToolUsePayload {
             tool_cwd: result.post_tool_use_cwd(),
             tool_name: HookToolName::apply_patch(),
-            tool_use_id: invocation.call_id.clone(),
+            tool_use_id: invocation.call_id.to_string(),
+            parent_tool_use_id: None,
             tool_input: serde_json::json!({
                 "command": apply_patch_payload_command(&invocation.payload)?,
             }),
@@ -419,11 +421,22 @@ impl CoreToolRuntime for ApplyPatchHandler {
     }
 }
 
+pub(crate) struct InterceptedApplyPatch {
+    pub(crate) content: String,
+    pub(crate) patch: String,
+    pub(crate) cwd: PathUri,
+    pub(crate) hook_use_id: String,
+}
+
+pub(crate) struct PreparedInterceptedPatch {
+    pub(crate) request: ApplyPatchRequest,
+    hook_use_id: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn intercept_apply_patch(
     command: &[String],
     cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
     turn_environment: &TurnEnvironment,
     session: Arc<Session>,
     step_context: Arc<StepContext>,
@@ -431,48 +444,151 @@ pub(crate) async fn intercept_apply_patch(
     tracker: Option<&SharedTurnDiffTracker>,
     call_id: &str,
     tool_name: &str,
-) -> Result<Option<FunctionToolOutput>, FunctionCallError> {
-    let Some(request) =
-        prepare_intercepted_patch(command, cwd, fs, turn_environment, &step_context).await?
-    else {
-        return Ok(None);
-    };
-    let tool_ctx = ToolCtx {
+) -> Result<Option<InterceptedApplyPatch>, FunctionCallError> {
+    let mut tool_ctx = ToolCtx {
         session,
         step_context,
         cancellation_token,
         call_id: call_id.to_string(),
         tool_name: ToolName::plain(tool_name),
     };
-    let content = execute_prepared_patch(request, tracker, tool_ctx).await?;
-    Ok(Some(FunctionToolOutput::from_text(content, Some(true))))
+    let Some(prepared) = prepare_intercepted_patch(
+        command,
+        cwd,
+        turn_environment,
+        &mut tool_ctx,
+        PreToolUseContextPolicy::Publish,
+    )
+    .await
+    .map_err(|error| match error {
+        FunctionCallError::RespondToModel(message) => {
+            FunctionCallError::FailedBeforeExecution(message)
+        }
+        error => error,
+    })?
+    else {
+        return Ok(None);
+    };
+    if tool_ctx.cancellation_token.is_cancelled() {
+        return Err(FunctionCallError::Blocked(
+            "tool call cancelled".to_string(),
+        ));
+    }
+    let request = prepared.request;
+    let content = execute_prepared_patch(&request, tracker, tool_ctx).await?;
+    Ok(Some(InterceptedApplyPatch {
+        content,
+        patch: request.action.patch,
+        cwd: request.action.cwd,
+        hook_use_id: prepared.hook_use_id,
+    }))
+}
+
+fn patch_verification_error(error: impl std::fmt::Display) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!("apply_patch verification failed: {error}"))
 }
 
 pub(crate) async fn prepare_intercepted_patch(
     command: &[String],
     cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
     turn_environment: &TurnEnvironment,
-    step_context: &StepContext,
-) -> Result<Option<ApplyPatchRequest>, FunctionCallError> {
-    let sandbox = turn_environment.sandbox_context(/*additional_permissions*/ None);
-    match codex_apply_patch::maybe_parse_apply_patch_verified(command, cwd, fs, Some(&sandbox))
-        .await
-    {
-        codex_apply_patch::MaybeApplyPatchVerified::Body(changes) => {
-            prepare_verified_patch(changes, turn_environment.clone(), step_context).map(Some)
+    tool_ctx: &mut ToolCtx,
+    context_policy: PreToolUseContextPolicy,
+) -> Result<Option<PreparedInterceptedPatch>, FunctionCallError> {
+    let (mut args, workdir) = match codex_apply_patch::maybe_parse_apply_patch(command, cwd) {
+        codex_apply_patch::MaybeApplyPatch::Body { args, workdir } => (args, workdir),
+        codex_apply_patch::MaybeApplyPatch::ImplicitInvocation => {
+            return Err(patch_verification_error(
+                codex_apply_patch::ApplyPatchError::ImplicitInvocation,
+            ));
         }
-        codex_apply_patch::MaybeApplyPatchVerified::CorrectnessError(parse_error) => {
-            Err(FunctionCallError::RespondToModel(format!(
-                "apply_patch verification failed: {parse_error}"
-            )))
+        codex_apply_patch::MaybeApplyPatch::PatchParseError(error) => {
+            return Err(patch_verification_error(error));
         }
-        codex_apply_patch::MaybeApplyPatchVerified::ShellParseError(error) => {
+        codex_apply_patch::MaybeApplyPatch::ShellParseError(error) => {
             tracing::trace!("Failed to parse apply_patch input, {error:?}");
-            Ok(None)
+            return Ok(None);
         }
-        codex_apply_patch::MaybeApplyPatchVerified::NotApplyPatch => Ok(None),
+        codex_apply_patch::MaybeApplyPatch::NotApplyPatch => return Ok(None),
+    };
+    if args
+        .environment_id
+        .as_ref()
+        .is_some_and(|environment_id| environment_id != &turn_environment.selection.environment_id)
+    {
+        return Err(FunctionCallError::RespondToModel(
+            "apply_patch environment does not match the tool environment".to_string(),
+        ));
     }
+    let fs = turn_environment.environment().get_filesystem();
+    let grants = tool_ctx
+        .step_context
+        .turn
+        .granted_permissions(&turn_environment.selection.environment_id);
+    let sandbox = turn_environment.sandbox_context(grants);
+    let (patch_cwd, physical_cwd) =
+        codex_apply_patch::checked_patch_cwd(cwd, workdir.as_deref(), fs.as_ref(), Some(&sandbox))
+            .await
+            .map_err(patch_verification_error)?;
+    let hook_use_id = uuid::Uuid::now_v7().to_string();
+    let tool_cwd = Some(patch_cwd.clone());
+    let target_environments = [turn_environment.selection.environment_id.as_str()];
+    // The outer command already passed Bash hooks. Interception performs only this patch.
+    let pre_outcome = run_pre_tool_use_hooks(
+        &tool_ctx.session,
+        &tool_ctx.step_context,
+        &hook_use_id,
+        Some(&tool_ctx.call_id),
+        &PreToolUsePayload {
+            tool_name: HookToolName::apply_patch(),
+            tool_input: serde_json::json!({ "command": args.patch }),
+        },
+        tool_cwd,
+        &target_environments,
+        context_policy,
+    )
+    .or_cancel(&tool_ctx.cancellation_token)
+    .await
+    .map_err(|_| FunctionCallError::Blocked("tool call cancelled".to_string()))?;
+    match pre_outcome {
+        PreToolUseHookResult::Blocked(reason) => {
+            return Err(FunctionCallError::Blocked(reason));
+        }
+        PreToolUseHookResult::Continue {
+            updated_input: None,
+        } => {}
+        PreToolUseHookResult::Continue {
+            updated_input: Some(input),
+        } => {
+            let updated_patch = updated_hook_command(&input)?;
+            let updated_args =
+                codex_apply_patch::parse_patch(updated_patch).map_err(patch_verification_error)?;
+            if updated_args
+                .environment_id
+                .as_ref()
+                .is_some_and(|environment_id| {
+                    environment_id != &turn_environment.selection.environment_id
+                })
+            {
+                return Err(FunctionCallError::RespondToModel(
+                    "PreToolUse hook cannot change the tool environment".to_string(),
+                ));
+            }
+            if updated_patch != args.patch {
+                Arc::make_mut(&mut tool_ctx.step_context).mark_hook_input_rewritten();
+            }
+            args = updated_args;
+        }
+    }
+    args.check_patch_parents(&patch_cwd, &physical_cwd, fs.as_ref(), Some(&sandbox))
+        .await
+        .map_err(patch_verification_error)?;
+    let request =
+        prepare_parsed_patch(args, &patch_cwd, turn_environment, &tool_ctx.step_context).await?;
+    Ok(Some(PreparedInterceptedPatch {
+        request,
+        hook_use_id,
+    }))
 }
 
 pub(crate) async fn prepare_patch_request(
@@ -480,44 +596,22 @@ pub(crate) async fn prepare_patch_request(
     turn_environment: &TurnEnvironment,
     step_context: &StepContext,
 ) -> Result<ApplyPatchRequest, FunctionCallError> {
-    let args = match codex_apply_patch::parse_patch(patch_input) {
-        Ok(args) => args,
-        Err(parse_error) => {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "apply_patch verification failed: {parse_error}"
-            )));
-        }
-    };
+    let args = codex_apply_patch::parse_patch(patch_input).map_err(patch_verification_error)?;
+    prepare_parsed_patch(args, turn_environment.cwd(), turn_environment, step_context).await
+}
+
+async fn prepare_parsed_patch(
+    args: ApplyPatchArgs,
+    cwd: &PathUri,
+    turn_environment: &TurnEnvironment,
+    step_context: &StepContext,
+) -> Result<ApplyPatchRequest, FunctionCallError> {
     let fs = turn_environment.environment().get_filesystem();
     let sandbox = turn_environment.sandbox_context(/*additional_permissions*/ None);
-    match codex_apply_patch::verify_apply_patch_args(
-        args,
-        turn_environment.cwd(),
-        fs.as_ref(),
-        Some(&sandbox),
-    )
-    .await
-    {
-        codex_apply_patch::MaybeApplyPatchVerified::Body(changes) => {
-            prepare_verified_patch(changes, turn_environment.clone(), step_context)
-        }
-        codex_apply_patch::MaybeApplyPatchVerified::CorrectnessError(parse_error) => {
-            Err(FunctionCallError::RespondToModel(format!(
-                "apply_patch verification failed: {parse_error}"
-            )))
-        }
-        codex_apply_patch::MaybeApplyPatchVerified::ShellParseError(error) => {
-            tracing::trace!("Failed to parse apply_patch input, {error:?}");
-            Err(FunctionCallError::RespondToModel(
-                "apply_patch handler received invalid patch input".to_string(),
-            ))
-        }
-        codex_apply_patch::MaybeApplyPatchVerified::NotApplyPatch => {
-            Err(FunctionCallError::RespondToModel(
-                "apply_patch handler received non-apply_patch input".to_string(),
-            ))
-        }
-    }
+    let action = codex_apply_patch::verify_apply_patch_args(args, cwd, fs.as_ref(), Some(&sandbox))
+        .await
+        .map_err(patch_verification_error)?;
+    prepare_verified_patch(action, turn_environment.clone(), step_context)
 }
 
 fn prepare_verified_patch(
@@ -525,9 +619,8 @@ fn prepare_verified_patch(
     turn_environment: TurnEnvironment,
     step_context: &StepContext,
 ) -> Result<ApplyPatchRequest, FunctionCallError> {
-    let cwd = action.cwd.clone();
     let sandbox_context = turn_environment.sandbox_context(/*additional_permissions*/ None);
-    let policy_context = file_system_sandbox_policy_context_for_cwd(&sandbox_context, &cwd);
+    let policy_context = sandbox_context.policy_context();
     let sandbox_route = if turn_environment.environment().is_remote() {
         PatchSandboxRoute::ExecutorManaged
     } else {
@@ -560,7 +653,7 @@ fn prepare_verified_patch(
     let effective_additional_permissions = apply_granted_turn_permissions(
         step_context,
         &turn_environment,
-        &cwd,
+        turn_environment.cwd(),
         crate::sandboxing::SandboxPermissions::UseDefault,
         additional_permissions,
     );
@@ -582,7 +675,7 @@ fn prepare_verified_patch(
     })
 }
 async fn execute_prepared_patch(
-    request: ApplyPatchRequest,
+    request: &ApplyPatchRequest,
     tracker: Option<&SharedTurnDiffTracker>,
     tool_ctx: ToolCtx,
 ) -> Result<String, FunctionCallError> {
@@ -606,7 +699,7 @@ async fn execute_prepared_patch(
     let mut orchestrator = ToolOrchestrator::new();
     let mut runtime = ApplyPatchRuntime::new();
     let result = orchestrator
-        .run(&mut runtime, &request, &tool_ctx)
+        .run(&mut runtime, request, &tool_ctx)
         .await
         .map(|result| result.output);
     let (result, delta) = match result {
@@ -621,19 +714,6 @@ async fn execute_prepared_patch(
         tracker,
     );
     emitter.finish(event_ctx, result, delta.as_ref()).await
-}
-
-fn require_environment_id(
-    parsed_environment_id: Option<&str>,
-    allow_environment_id: bool,
-) -> Result<Option<String>, FunctionCallError> {
-    match parsed_environment_id {
-        Some(_) if !allow_environment_id => Err(FunctionCallError::RespondToModel(
-            "apply_patch environment selection is unavailable for this turn".to_string(),
-        )),
-        Some(environment_id) => Ok(Some(environment_id.to_string())),
-        None => Ok(None),
-    }
 }
 
 #[cfg(test)]

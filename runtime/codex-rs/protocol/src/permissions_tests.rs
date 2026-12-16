@@ -374,6 +374,7 @@ fn uri_deny_and_metadata_matcher_use_executor_paths() {
             FileSystemAccessMode::Read,
         ),
         unreadable_glob_entry(r"C:\workspace\**\*.env".to_string()),
+        unreadable_glob_entry(r"C:\workspace\**\id_rsa".to_string()),
     ]);
     let prepared = policy
         .prepare_deny_read_matcher(&context, InvalidDenyReadGlobBehavior::ReturnError)
@@ -382,6 +383,16 @@ fn uri_deny_and_metadata_matcher_use_executor_paths() {
     assert!(prepared.denied_roots.is_empty());
     assert!(FileSystemSandboxPolicy::matches_prepared_read_deny(
         &path("file:///c:/WORKSPACE/app/.ENV"),
+        &context,
+        &prepared,
+    ));
+    assert!(FileSystemSandboxPolicy::matches_prepared_read_deny(
+        &path("file:///C:/workspace/keys/ID_RSA"),
+        &context,
+        &prepared,
+    ));
+    assert!(!FileSystemSandboxPolicy::matches_prepared_read_deny(
+        &path("file:///C:/workspace/keys/id_rsa.pub"),
         &context,
         &prepared,
     ));
@@ -394,9 +405,30 @@ fn uri_deny_and_metadata_matcher_use_executor_paths() {
     }
     assert!(!policy.can_write_path(&path("file:///C:/workspace/.codex/config"), &context));
     assert_eq!(
-        policy.metadata_write_denial(&path("file:///C:/workspace/.codex/config"), &context),
-        Some(".codex"),
+        PathAccessMatcher::new(Cow::Borrowed(&policy), context)
+            .metadata_write_denial(&path("file:///C:/workspace/.codex/config")),
+        Some(ProtectedMetadata::Codex),
     );
+}
+
+#[test]
+fn posix_deny_globs_match_literal_backslashes_on_any_host() {
+    let cwd = PathUri::parse("file:///repo").expect("executor cwd");
+    let context = FileSystemSandboxPolicyContext {
+        cwd: &cwd,
+        workspace_roots: std::slice::from_ref(&cwd),
+        user_home_dir: None,
+        temporary_directories: None,
+    };
+    let policy = default_policy_with_unreadable_glob("**/*.".to_string());
+    let matcher = ReadDenyMatcher::from_context(&policy, &context).expect("deny matcher");
+
+    // On a Windows host, globset's extension shortcut treats the end of this
+    // POSIX filename as a parent directory and misses the trailing dot.
+    let denied = PathUri::parse("file:///repo/a%5C..").expect("POSIX filename");
+    let allowed = PathUri::parse("file:///repo/a%5C.txt").expect("POSIX filename");
+    assert!(matcher.is_read_denied_uri(&denied, &context));
+    assert!(!matcher.is_read_denied_uri(&allowed, &context));
 }
 
 #[test]
@@ -832,16 +864,28 @@ fn filesystem_policy_blocks_protected_metadata_path_writes_by_default() {
     let dot_codex_config = cwd.path().join(".codex").join("config.toml");
     let dot_aws_config = cwd.path().join(".aws").join("config");
     let root = AbsolutePathBuf::from_absolute_path(cwd.path()).expect("absolute cwd");
+    let context = LocalPolicyContext::new(cwd.path()).expect("local policy context");
     let file_system_policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
         path: root.into(),
         access: FileSystemAccessMode::Write,
         missing_path_behavior: None,
     }]);
 
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_git_config, cwd.path()));
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_agents_config, cwd.path()));
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_codex_config, cwd.path()));
-    assert!(!file_system_policy.can_write_local_path_with_cwd(&dot_aws_config, cwd.path()));
+    let matching = file_system_policy
+        .prepare_local_matching(&context.as_context())
+        .expect("prepare local permissions");
+    let results = [
+        dot_git_config.as_path(),
+        dot_agents_config.as_path(),
+        dot_codex_config.as_path(),
+        dot_aws_config.as_path(),
+        cwd.path().join("ordinary.txt").as_path(),
+    ]
+    .map(|path| {
+        let path = PathUri::from_host_native_path(path).expect("native path");
+        matching.can_write_path(&path).expect("match permissions")
+    });
+    assert_eq!(results, [false, false, false, false, true]);
 
     let writable_roots = file_system_policy.get_writable_roots_with_cwd(cwd.path());
     assert_eq!(writable_roots.len(), 1);
@@ -1105,6 +1149,66 @@ fn writable_roots_preserve_symlinked_protected_subpaths() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn metadata_walk_distinguishes_repeated_links_from_cycles() -> std::io::Result<()> {
+    let temp = TempDir::new()?;
+    let root = AbsolutePathBuf::try_from(temp.path().canonicalize()?)?;
+    let link = root.join(".codex");
+    let here = root.join("here");
+    let pivot = root.join("pivot");
+    let nested = pivot.join("nested");
+    let tilde = root.as_path().join("~");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir_all(tilde.join("target"))?;
+    symlink_dir(Path::new("."), &here)?;
+    let name = if tilde.join("TARGET").is_dir() {
+        "TARGET"
+    } else {
+        "target"
+    };
+    symlink_dir(&Path::new("here/here/pivot/../~").join(name), &link)?;
+
+    let write = |path: AbsolutePathBuf| {
+        FileSystemSandboxEntry::new(path.into(), FileSystemAccessMode::Write)
+    };
+    let missing = root
+        .join("missing")
+        .join(vec!["x".repeat(175); 105].join("/"));
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        write(root.clone()),
+        write(AbsolutePathBuf::try_from(tilde.clone())?),
+        write(missing),
+    ]);
+    let native = || policy.resolve_for_enforcement(&root, FileSystemPolicyProjection::Native);
+    let roots = native()?.writable_roots;
+    assert_eq!(roots.len(), 3);
+    assert!(roots[1].is_path_writable(&tilde.join("sibling")));
+    assert!(!roots[1].is_path_writable(&tilde.join("target")));
+    assert!(roots[0].protected_entries.contains(&here));
+    assert!(roots[0].protected_entries.contains(&pivot));
+
+    // The alias reaches the same entry. Only Linux mounts must seal its subtree.
+    let policy =
+        FileSystemSandboxPolicy::restricted(vec![write(here.clone()), write(nested.clone())]);
+    let roots = policy.get_writable_roots_with_cwd_preserving_mutable_paths(&root);
+    assert!(!roots[0].is_path_writable(&here.join("here")));
+    assert!(roots[1].protected_entries.contains(&pivot));
+    assert!(roots[1].is_path_writable(&nested.join("sibling")));
+    let mounts = policy.resolve_for_enforcement(&root, FileSystemPolicyProjection::LinuxMounts)?;
+    assert!(!mounts.writable_roots[1].is_path_writable(&nested.join("sibling")));
+
+    fs::remove_file(&link)?;
+    let hop = root.join("cycle-hop");
+    symlink_dir(Path::new("cycle-hop"), &link)?;
+    symlink_dir(Path::new("pivot/../.codex/child"), &hop)?;
+    let roots = native()?.writable_roots;
+    assert_eq!(roots[0].read_only_subpaths, vec![link]);
+    assert!(roots[0].protected_entries.contains(&hop));
+    assert!(roots[0].protected_entries.contains(&pivot));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn writable_roots_preserve_explicit_symlinked_carveouts_under_symlinked_roots() {
@@ -1312,6 +1416,22 @@ fn tmpdir_special_path_preserves_symlinked_tmpdir() {
             .read_only_subpaths
             .contains(&expected_codex)
     );
+
+    // Seatbelt must also exclude this root from wider process scratch grants
+    // if a metadata link cannot be resolved.
+    fs::remove_dir(&codex_dir).unwrap();
+    let mut link = codex_dir;
+    for i in 0..41 {
+        let next = real_tmpdir.join(format!("hop-{i}"));
+        symlink_dir(&next, &link).unwrap();
+        link = next;
+    }
+    let resolved = policy
+        .resolve_for_enforcement(cwd.path(), FileSystemPolicyProjection::PreserveMutableRoots)
+        .unwrap();
+    assert_eq!(resolved.writable_roots.len(), 1);
+    let grant = &resolved.writable_roots[0];
+    assert!(grant.read_only_subpaths.contains(&grant.root));
 }
 
 #[test]
@@ -1474,11 +1594,13 @@ fn compatibility_writable_roots_preserve_the_output_only_fallback() -> io::Resul
                 root: output.clone(),
                 read_only_subpaths: vec![output.join(".git")],
                 protected_metadata_names: Vec::new(),
+                protected_entries: Default::default(),
             },
             WritableRoot {
                 root: cwd.clone(),
                 read_only_subpaths: vec![cwd.join(".codex")],
                 protected_metadata_names: Vec::new(),
+                protected_entries: Default::default(),
             },
         ]
     );
@@ -1551,6 +1673,44 @@ fn root_deny_does_not_materialize_as_unreadable_root() {
         vec![expected_docs]
     );
     assert!(policy.get_unreadable_roots_with_cwd(cwd.path()).is_empty());
+}
+
+#[test]
+fn explicit_readable_roots_are_available_under_full_disk_read() -> io::Result<()> {
+    let temp = TempDir::new()?;
+    let cwd = AbsolutePathBuf::from_absolute_path(canonicalize_preserving_symlinks(temp.path())?)?;
+    let docs = cwd.join("docs");
+    let mut policy = FileSystemSandboxPolicy::read_only();
+    policy.entries.push(FileSystemSandboxEntry::new(
+        docs.clone().into(),
+        FileSystemAccessMode::Read,
+    ));
+
+    assert!(policy.get_readable_roots_with_cwd(&cwd).is_empty());
+    assert!(
+        policy
+            .get_configured_readable_roots_with_cwd(&cwd)
+            .contains(&docs)
+    );
+    Ok(())
+}
+
+#[test]
+fn root_deny_covers_windows_drives_but_not_the_reverse() {
+    let root = FileSystemPath::Special {
+        value: FileSystemSpecialPath::Root,
+    };
+    let drive = PathUri::parse("file:///C:/").expect("drive root");
+    let repo = drive.join("repo").expect("repo on drive");
+    assert!(!grants_root_write(&[
+        FileSystemSandboxEntry::new(drive.clone().into(), FileSystemAccessMode::Write),
+        FileSystemSandboxEntry::new(repo.into(), FileSystemAccessMode::Write),
+        FileSystemSandboxEntry::new(root.clone(), FileSystemAccessMode::Deny),
+    ]));
+    assert!(grants_root_write(&[
+        FileSystemSandboxEntry::new(root, FileSystemAccessMode::Write),
+        FileSystemSandboxEntry::new(drive.into(), FileSystemAccessMode::Deny),
+    ]));
 }
 
 #[test]

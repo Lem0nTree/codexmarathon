@@ -1,5 +1,4 @@
 use std::io::BufRead;
-use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::Command;
@@ -14,6 +13,7 @@ use pretty_assertions::assert_eq;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
+use wiremock::matchers::body_json;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
@@ -61,6 +61,52 @@ async fn transcribe_audio_posts_multipart_file_and_returns_text() {
 }
 
 #[tokio::test]
+async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result<()> {
+    let server = MockServer::start().await;
+    let payload = r#"{"feature_gates":{}}"#;
+    Mock::given(method("POST"))
+        .and(path("/backend-api/wham/statsig/bootstrap"))
+        .and(header("authorization", "Bearer test-token"))
+        .and(header("chatgpt-account-id", "test-account"))
+        .and(body_json(serde_json::json!({
+            "target_app": "PUBLIC-EVERYTHING-LEAKS-codex-cli",
+            "stable_id": "test-install",
+            "app_version": "1.0",
+            "locale": "en-US",
+            "system_name": "test-os",
+            "system_version": "1",
+            "window_type": "cli",
+            "brand_name": "codex"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "statsigPayload": payload
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = Client::new_without_redirects(
+        format!("{}/backend-api", server.uri()),
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+    )
+    .with_bearer_token("test-token".into())?
+    .with_chatgpt_account_id("test-account");
+    let values = client
+        .statsig_bootstrap(&crate::StatsigBootstrapContext {
+            target_app: "PUBLIC-EVERYTHING-LEAKS-codex-cli",
+            stable_id: "test-install".into(),
+            app_version: "1.0".into(),
+            locale: Some("en-US".into()),
+            system_name: "test-os".into(),
+            system_version: "1".into(),
+            window_type: "cli",
+            brand_name: "codex",
+        })
+        .await?;
+    assert_eq!(values, payload);
+    Ok(())
+}
+
+#[tokio::test]
 async fn client_preserves_supplied_factory_and_typed_policy_denial() {
     let controller = codex_http_client::NetworkPolicyController::default();
     let client = Client::new(
@@ -74,128 +120,6 @@ async fn client_preserves_supplied_factory_and_typed_policy_denial() {
     );
     let denied = client.get_config_bundle().await;
     assert!(matches!(denied, Err(RequestError::Policy(_))));
-}
-
-#[test]
-fn list_tasks_url_omits_empty_query_and_encodes_all_parameters() {
-    let client = Client::new(
-        "https://example.test",
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-    );
-
-    assert_eq!(
-        client
-            .list_tasks_url(
-                /*limit*/ None, /*task_filter*/ None, /*environment_id*/ None,
-                /*cursor*/ None,
-            )
-            .unwrap(),
-        "https://example.test/api/codex/tasks/list"
-    );
-    assert_eq!(
-        client
-            .list_tasks_url(
-                /*limit*/ Some(10),
-                /*task_filter*/ Some("mine / shared"),
-                /*environment_id*/ Some("env&one"),
-                /*cursor*/ Some("next=page"),
-            )
-            .unwrap(),
-        "https://example.test/api/codex/tasks/list?limit=10&task_filter=mine+%2F+shared&cursor=next%3Dpage&environment_id=env%26one"
-    );
-}
-
-#[tokio::test]
-async fn migrated_requests_preserve_query_auth_and_json_body() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("HTTP listener should bind");
-    let address = listener
-        .local_addr()
-        .expect("HTTP listener should have an address");
-    let server = std::thread::spawn(move || {
-        let mut requests = Vec::new();
-        for body in [r#"{"items":[]}"#, r#"{"task":{"id":"task-created"}}"#] {
-            let (mut stream, _) = listener.accept().expect("HTTP listener should accept");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("HTTP stream should get a read timeout");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            loop {
-                let size = stream.read(&mut buffer).expect("HTTP request should read");
-                if size == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..size]);
-                let Some(headers_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let headers = String::from_utf8_lossy(&request[..headers_end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                if request.len() >= headers_end + 4 + content_length {
-                    break;
-                }
-            }
-            requests.push(String::from_utf8(request).expect("request should be UTF-8"));
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .expect("HTTP response should write");
-        }
-        requests
-    });
-    let client = Client::new(
-        format!("http://{address}"),
-        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-    )
-    .with_auth_provider(Arc::new(codex_model_provider::BearerAuthProvider::new(
-        "request-token".to_string(),
-    )))
-    .unwrap();
-
-    let tasks = client
-        .list_tasks(
-            Some(10),
-            Some("mine / shared"),
-            Some("env&one"),
-            Some("next=page"),
-        )
-        .await
-        .expect("list request should succeed");
-    let task_id = client
-        .create_task(serde_json::json!({ "prompt": "hello" }))
-        .await
-        .expect("create request should succeed");
-    let requests = server.join().expect("HTTP server should finish");
-
-    assert_eq!(tasks, PaginatedListTaskListItem::new(Vec::new()));
-    assert_eq!(task_id, "task-created");
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0].starts_with(
-        "GET /api/codex/tasks/list?limit=10&task_filter=mine+%2F+shared&cursor=next%3Dpage&environment_id=env%26one HTTP/1.1\r\n"
-    ));
-    assert!(
-        requests[0]
-            .to_ascii_lowercase()
-            .contains("authorization: bearer request-token\r\n")
-    );
-    assert!(requests[1].starts_with("POST /api/codex/tasks HTTP/1.1\r\n"));
-    assert!(
-        requests[1]
-            .to_ascii_lowercase()
-            .contains("authorization: bearer request-token\r\n")
-    );
-    assert!(requests[1].ends_with(r#"{"prompt":"hello"}"#));
 }
 
 const BLOCKED_ORIGIN: &str = "http://127.0.0.1:0";

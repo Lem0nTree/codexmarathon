@@ -1,3 +1,4 @@
+mod additional_context;
 mod agents_md;
 mod apps_instructions;
 mod collaboration_mode;
@@ -41,31 +42,39 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+pub(crate) use additional_context::ActiveInputContext;
+pub(crate) use additional_context::AdditionalContextState;
 pub(crate) use agents_md::AgentsMdState;
 pub(crate) use apps_instructions::AppsInstructionsState;
 pub(crate) use collaboration_mode::CollaborationModeState;
 pub(crate) use command_sessions::CommandSession;
 pub(crate) use command_sessions::CommandSessionStatus;
 pub(crate) use command_sessions::CommandSessionsState;
-pub(crate) use command_sessions::DisabledCommandSessionsState;
 pub(crate) use compact_permissions::CompactPermissionsState;
 pub(crate) use context_window_guidance::ContextWindowGuidanceState;
+pub(crate) use environment::EnvironmentContextMode;
+pub(crate) use environment::EnvironmentInfo;
+pub(crate) use environment::EnvironmentState;
 pub(crate) use environment::EnvironmentsState;
 use environment::RenderedEnvironments;
 pub(crate) use environment::format_agent_paths;
+pub(crate) use environment::network_from_turn_context;
 pub(crate) use environments_instructions::EnvironmentsInstructionsState;
 pub(crate) use managed_developer_instructions::ManagedDeveloperInstructions;
 pub(crate) use managed_developer_instructions::ManagedDeveloperInstructionsState;
 pub(crate) use managed_developer_instructions::validate_managed_developer_instructions;
 pub(crate) use model::ModelInstructionsState;
+pub(crate) use model_catalog::ModelCatalogChange;
 pub(crate) use model_catalog::ModelCatalogState;
 pub(crate) use multi_agent_mode::MultiAgentModeState;
 pub(crate) use multi_agent_usage_hint::MultiAgentUsageHintState;
 pub(crate) use permissions::PermissionDescription;
 pub(crate) use permissions::PermissionsState;
 pub(crate) use persistent_mode::PersistentModeState;
+pub(crate) use persistent_mode::PersistentTurnBudgetState;
 pub(crate) use plugins_instructions::PluginsInstructionsState;
 pub(crate) use realtime::RealtimeState;
+pub(crate) use tools::NamespaceFormat;
 pub(crate) use tools::ToolsState;
 pub(crate) use top_level_tools::IncrementalToolsUpdate;
 pub(crate) use top_level_tools::TopLevelToolsState;
@@ -133,6 +142,13 @@ impl WorldStateUpdate {
         self
     }
 
+    pub(crate) fn item(item: ResponseItem) -> Self {
+        Self {
+            placement: Placement::Standalone,
+            content: WorldStateUpdateContent::Item(Box::new(item)),
+        }
+    }
+
     pub(crate) fn prefix_item(item: ResponseItem) -> Self {
         Self {
             placement: Placement::Prefix,
@@ -162,6 +178,10 @@ pub(crate) fn split_prefix_updates(
 }
 
 trait ErasedWorldStateSection: Send + Sync {
+    fn is_window_prefix(&self) -> bool {
+        false
+    }
+
     fn include_in_full_context(&self) -> bool {
         true
     }
@@ -264,6 +284,10 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
 struct ExtensionWorldStateSection(WorldStateSectionContribution);
 
 impl ErasedWorldStateSection for ExtensionWorldStateSection {
+    fn is_window_prefix(&self) -> bool {
+        self.0.is_window_prefix()
+    }
+
     fn include_in_full_context(&self) -> bool {
         self.0.include_in_full_context()
     }
@@ -425,10 +449,14 @@ pub(crate) trait WorldStateSection: Send + Sync + 'static {
 pub(crate) struct WorldStateHash(String);
 
 impl WorldStateHash {
+    fn from_text(text: &str) -> Self {
+        Self(format!("{:x}", Sha1::digest(text.as_bytes())))
+    }
+
     pub(crate) fn from_json(value: &Value) -> Self {
         let mut value = value.clone();
         value.sort_all_objects();
-        Self(format!("{:x}", Sha1::digest(value.to_string().as_bytes())))
+        Self::from_text(&value.to_string())
     }
 
     pub(crate) fn from_fragment(fragment: &(impl ContextualUserFragment + ?Sized)) -> Self {
@@ -463,6 +491,10 @@ fn hash_component(hasher: &mut Sha1, value: &str) {
 pub(crate) struct WorldState {
     pub(crate) host_roster_reader: Option<Arc<dyn AgentSessionReader>>,
     sections: IndexMap<&'static str, Box<dyn ErasedWorldStateSection>>,
+    pub(crate) with_input: bool,
+    input_step: Option<Arc<WorldState>>,
+    // Initialized only when the step leaves an environment update for input.
+    input_roster: std::sync::OnceLock<Option<String>>,
 }
 
 /// Compact comparison state for each model-visible world-state section.
@@ -501,7 +533,7 @@ impl WorldStateSnapshot {
         self.sections.into_iter().collect()
     }
 
-    fn section(&self, id: &str) -> Option<&Value> {
+    pub(crate) fn section(&self, id: &str) -> Option<&Value> {
         if self.invalidated_sections.contains(id) {
             return None;
         }
@@ -584,28 +616,57 @@ enum RenderScope {
 }
 
 impl WorldState {
-    /// Read the roster only when rendering an environment fragment. If the read fails,
-    /// keep rendering the rest of the fragment.
-    pub(crate) async fn resolve_host_roster(&self, updates: &mut [WorldStateUpdate]) {
-        if let Some(reader) = &self.host_roster_reader
-            && let Some(environment) =
-                updates
-                    .iter_mut()
-                    .find_map(|update| match &mut update.content {
-                        WorldStateUpdateContent::Environment(environment) => Some(environment),
-                        WorldStateUpdateContent::Fragment(_) | WorldStateUpdateContent::Item(_) => {
-                            None
-                        }
-                    })
-        {
-            match reader.children().await {
-                Ok(children) => {
-                    let roster = format_agent_paths(children.into_iter().map(|agent| agent.path));
-                    environment.subagents = (!roster.is_empty()).then_some(roster);
-                }
-                Err(_) => tracing::warn!("failed to read host agent roster for prompt context"),
+    async fn read_roster(reader: &dyn AgentSessionReader) -> Option<String> {
+        match reader.children().await {
+            Ok(children) => {
+                let roster = format_agent_paths(children.into_iter().map(|agent| agent.path));
+                (!roster.is_empty()).then_some(roster)
+            }
+            Err(_) => {
+                tracing::warn!("failed to read host agent roster for prompt context");
+                None
             }
         }
+    }
+
+    /// Finish the host read while the initial prompt is still parked for recovery.
+    pub(crate) async fn prepare_input_roster(&mut self) {
+        if let Some(roster) = self.input_roster.get_mut()
+            && let Some(reader) = &self.host_roster_reader
+        {
+            *roster = Self::read_roster(reader.as_ref()).await;
+        }
+    }
+
+    /// Attach the host roster before discarding empty environment updates.
+    pub(crate) async fn resolve_host_roster(&self, updates: &mut Vec<WorldStateUpdate>) {
+        if let Some(environment) = updates
+            .iter_mut()
+            .find_map(|update| match &mut update.content {
+                WorldStateUpdateContent::Environment(environment) => Some(environment),
+                WorldStateUpdateContent::Fragment(_) | WorldStateUpdateContent::Item(_) => None,
+            })
+        {
+            if let Some(reader) = &self.host_roster_reader {
+                environment.subagents = Self::read_roster(reader.as_ref()).await;
+            } else if let Some(roster) = self
+                .input_step
+                .as_ref()
+                .and_then(|step| step.input_roster.get())
+            {
+                environment.subagents.clone_from(roster);
+            }
+        }
+        updates.retain(|update| match &update.content {
+            WorldStateUpdateContent::Environment(environment) => !environment.is_empty(),
+            WorldStateUpdateContent::Fragment(_) | WorldStateUpdateContent::Item(_) => true,
+        });
+    }
+
+    pub(crate) fn window_prefix_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.sections
+            .iter()
+            .filter_map(|(id, section)| section.is_window_prefix().then_some(*id))
     }
 
     pub(crate) fn full_context_excluded_section_ids(
@@ -647,6 +708,52 @@ impl WorldState {
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         let (snapshot, mut updates) = self.render_full();
         self.resolve_host_roster(&mut updates).await;
+        (snapshot, updates)
+    }
+
+    pub(crate) fn for_input(step: Arc<Self>) -> Self {
+        Self {
+            input_step: Some(step),
+            ..Self::default()
+        }
+    }
+
+    /// Input renders its own additional context first, then borrows the user
+    /// instructions and environment from the complete step used for compaction.
+    fn sections(&self) -> impl Iterator<Item = (&'static str, &dyn ErasedWorldStateSection)> {
+        let contextual = self.input_step.iter().flat_map(|step| {
+            [AgentsMdState::ID, EnvironmentsState::ID]
+                .into_iter()
+                .filter_map(move |id| step.sections.get_key_value(id))
+        });
+        self.sections
+            .iter()
+            .chain(contextual)
+            .map(|(id, section)| (*id, section.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_section<'a, S: WorldStateSection>(
+        section: S,
+        previous: Option<&WorldStateSnapshot>,
+        items: impl IntoIterator<Item = &'a ResponseItem, IntoIter: DoubleEndedIterator> + Clone,
+    ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
+        let mut state = Self::default();
+        state.add_section(section);
+        state.render_input(previous, items)
+    }
+
+    pub(crate) fn render_input<'a>(
+        &self,
+        previous: Option<&WorldStateSnapshot>,
+        items: impl IntoIterator<Item = &'a ResponseItem, IntoIter: DoubleEndedIterator> + Clone,
+    ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
+        let (current, updates) = self.render_history_diff(previous, items);
+        let mut snapshot = previous.cloned().unwrap_or_default();
+        for (id, _) in self.sections() {
+            snapshot.remove_section(id);
+        }
+        snapshot.sections.extend(current.sections);
         (snapshot, updates)
     }
 
@@ -716,12 +823,29 @@ impl WorldState {
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         let mut snapshot = WorldStateSnapshot::default();
         let mut updates = Vec::new();
-        for (id, section) in &self.sections {
+        let mut group_environment = false;
+        for (id, section) in self.sections() {
             if matches!(scope, RenderScope::FullContext) && !section.include_in_full_context() {
                 continue;
             }
-            let (prior, retained) = previous(id, section.as_ref());
+            let (prior, retained) = previous(id, section);
             let (section_snapshot, section_updates) = section.render_diff(prior, retained);
+            // Only move the environment when it shares a message with new instructions.
+            if self.with_input && id == AgentsMdState::ID && !section_updates.is_empty() {
+                group_environment = true;
+            }
+            let (section_snapshot, section_updates) =
+                if group_environment && matches!(id, AgentsMdState::ID | EnvironmentsState::ID) {
+                    if id == EnvironmentsState::ID
+                        && !section_updates.is_empty()
+                        && self.host_roster_reader.is_some()
+                    {
+                        self.input_roster.get_or_init(|| None);
+                    }
+                    (None, Vec::new())
+                } else {
+                    (section_snapshot, section_updates)
+                };
             // A skipped snapshot retains stored state even if history required a fresh render.
             let section_snapshot = section_snapshot
                 .or_else(|| stored.and_then(|snapshot| snapshot.section(id)).cloned());

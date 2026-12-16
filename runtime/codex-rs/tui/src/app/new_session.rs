@@ -4,8 +4,10 @@
 
 use super::resume_preparation::BackendSettings;
 use super::*;
-use codex_config::ConfigLayerSource;
-use codex_protocol::config_types::ServiceTier;
+use crate::app_server_session::StartupLaunchChoices;
+use crate::app_server_session::launch_value;
+use crate::local_settings::LocalSettings;
+use codex_config::config_toml::is_reserved_model_provider_id;
 
 pub(crate) fn has_launch_setting(
     config: &Config,
@@ -15,22 +17,40 @@ pub(crate) fn has_launch_setting(
     // A remote server cannot resolve this invocation's explicitly selected local profile.
     // Only count the profile when it supplies the effective value; project settings can shadow it.
     cli_kv_overrides.iter().any(|(path, _)| path == key)
-        || config
-            .config_layer_stack
-            .layers_high_to_low()
-            .find(|layer| layer.config.get(key).is_some())
-            .is_some_and(|layer| {
-                matches!(
-                    layer.name,
-                    ConfigLayerSource::User {
-                        profile: Some(_),
-                        ..
-                    }
-                )
-            })
+        || launch_value(&config.config_layer_stack, key).is_some()
 }
 
-pub(super) fn overlay_new_session_defaults(
+pub(super) fn overlay_reasoning_summary(
+    config: &mut Config,
+    defaults: &codex_app_server_protocol::Config,
+    cli_kv_overrides: &[(String, TomlValue)],
+) {
+    if !has_launch_setting(config, cli_kv_overrides, "model_reasoning_summary") {
+        config.model_reasoning_summary = defaults.model_reasoning_summary;
+    }
+    overlay_model_providers(config, defaults);
+}
+
+pub(super) fn overlay_model_providers(
+    config: &mut Config,
+    defaults: &codex_app_server_protocol::Config,
+) {
+    if let Some(providers) = defaults
+        .additional
+        .get("model_providers")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (id, definition) in providers {
+            if !is_reserved_model_provider_id(id)
+                && let Ok(provider) = serde_json::from_value(definition.clone())
+            {
+                config.model_providers.insert(id.clone(), provider);
+            }
+        }
+    }
+}
+
+pub(super) fn overlay_startup_defaults(
     config: &mut Config,
     defaults: &codex_app_server_protocol::Config,
     cli_kv_overrides: &[(String, TomlValue)],
@@ -42,14 +62,14 @@ pub(super) fn overlay_new_session_defaults(
     if !has_launch_setting(config, cli_kv_overrides, "model_reasoning_effort") {
         config.model_reasoning_effort = defaults.model_reasoning_effort.clone();
     }
+    overlay_reasoning_summary(config, defaults, cli_kv_overrides);
     if harness_overrides.service_tier.is_none()
         && !has_launch_setting(config, cli_kv_overrides, "service_tier")
     {
-        config.service_tier = defaults.service_tier.as_deref().map(|service_tier| {
-            ServiceTier::from_request_value(service_tier)
-                .map(|tier| tier.request_value().to_string())
-                .unwrap_or_else(|| service_tier.to_string())
-        });
+        config.service_tier = defaults
+            .service_tier
+            .as_deref()
+            .map(crate::service_tier_resolution::normalize_tier);
     }
     if !has_launch_setting(config, cli_kv_overrides, "daybreak") {
         config.daybreak_enabled = defaults
@@ -61,10 +81,128 @@ pub(super) fn overlay_new_session_defaults(
 }
 
 impl App {
+    /// Stage the first action from destination settings. The directory-specific Config
+    /// is still required for permissions and trust, but supplies no execution defaults.
+    pub(super) fn new_session_execution(
+        &self,
+        config: &mut Config,
+        server: &AppServerSession,
+        local_settings: &LocalSettings,
+        response: Option<&crate::config_update::EffectiveConfig>,
+    ) -> StartupLaunchChoices {
+        let defaults = response.map(|d| &d.config);
+        let mut choices = StartupLaunchChoices::from_launch(
+            &self.cli_kv_overrides,
+            &self.harness_overrides,
+            &self.loader_overrides,
+            &config.config_layer_stack,
+        );
+        if server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+            && self.loader_overrides.user_config_profile.is_some()
+            && !self.has_model_flag()
+        {
+            // On a switch from Local, validate profile defaults against the Cloud catalog too.
+            choices.model = None;
+        }
+        choices.apply_configured_reviewer(
+            &config.config_layer_stack,
+            self.runtime_approvals_reviewer_override
+                .or(self.harness_overrides.approvals_reviewer),
+        );
+        let managed = server.managed_new_thread_defaults();
+        choices.apply_model_defaults(managed);
+        choices.apply_tier_defaults(managed, defaults);
+        let selected = |key| launch_value(&config.config_layer_stack, key);
+        config.model = choices.model.clone().or_else(|| defaults?.model.clone());
+        config.model_reasoning_effort = choices
+            .effort
+            .as_ref()
+            .and_then(|effort| serde_json::from_value(effort.clone()).ok())
+            .or_else(|| defaults?.model_reasoning_effort.clone());
+        config.model_reasoning_summary = selected("model_reasoning_summary")
+            .and_then(|value| value.clone().try_into().ok())
+            .or_else(|| defaults?.model_reasoning_summary);
+        config.model_verbosity = selected("model_verbosity")
+            .and_then(|value| value.clone().try_into().ok())
+            .or_else(|| defaults?.model_verbosity);
+        config.plan_mode_reasoning_effort = selected("plan_mode_reasoning_effort")
+            .and_then(|value| value.clone().try_into().ok())
+            .or_else(|| {
+                serde_json::from_value(
+                    defaults?
+                        .additional
+                        .get("plan_mode_reasoning_effort")?
+                        .clone(),
+                )
+                .ok()
+            });
+        config.developer_instructions = self
+            .harness_overrides
+            .developer_instructions
+            .clone()
+            .or_else(|| {
+                selected("developer_instructions")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .or_else(|| defaults?.developer_instructions.clone());
+        choices.server_defaults_unavailable = defaults.is_none();
+        config.daybreak_enabled = selected("daybreak")
+            .and_then(toml::Value::as_bool)
+            .or_else(|| defaults?.additional.get("daybreak")?.as_bool())
+            .unwrap_or(false);
+        config.service_tier = choices.service_tier.clone().flatten();
+        config.model_provider_id = server
+            .explicit_model_provider(config)
+            .or_else(|| defaults?.model_provider.clone())
+            .unwrap_or_else(|| codex_model_provider_info::OPENAI_PROVIDER_ID.to_owned());
+        if let Some(defaults) = defaults {
+            overlay_model_providers(config, defaults);
+        }
+        self.stage_new_model(server, config, &mut choices, local_settings, response);
+        choices.persistent_available = server.persistent_available_for_new_chat(
+            config,
+            &config.model_provider_id,
+            config.model.as_deref(),
+            Some(&self.model_catalog),
+        ) && !self
+            .provider_writes
+            .get(&server.backend_id())
+            .is_some_and(|write| write.try_lock().map_or(true, |changed| *changed))
+            && !(self.model_catalog.backend == Some(server.backend_id())
+                && (self.chat_widget.restrict_model_picker_to_luna_reserve()
+                    || self.chat_widget.waiting_for_luna_reserve()));
+        choices
+    }
+
+    pub(super) fn stage_new_model(
+        &self,
+        server: &AppServerSession,
+        config: &mut Config,
+        choices: &mut StartupLaunchChoices,
+        settings: &LocalSettings,
+        response: Option<&crate::config_update::EffectiveConfig>,
+    ) {
+        let widget = &self.chat_widget;
+        if self.harness_overrides.model.is_none()
+            && !server.model_upgrades_blocked
+            && response.is_some_and(super::ModelWelcome::can_promote)
+            && server.thread_params_mode() == crate::ThreadParamsMode::Embedded
+            && self.loader_overrides.user_config_profile.is_none()
+            && server.backend_id() == self.selected_backend_id()
+            && widget.has_chatgpt_account()
+            && widget.config_ref().model_provider_id == config.model_provider_id
+            && let Some(models) = widget.welcome_models()
+        {
+            use super::model_welcome::launch;
+            launch::new_thread(config, choices, settings, models, widget.account_plan);
+        }
+    }
+
     pub(super) async fn load_new_session_config(
         &mut self,
         app_server: &AppServerSession,
-    ) -> Result<(Config, crate::local_settings::LocalSettings)> {
+    ) -> Result<(Config, LocalSettings, StartupLaunchChoices)> {
         let settings = self.backend_settings();
         let cwd = self.chat_widget.config_ref().cwd.to_path_buf();
         self.load_new_session_config_from(app_server, &settings, cwd, /*cloud_switch*/ None)
@@ -78,7 +216,7 @@ impl App {
         settings: &BackendSettings,
         cwd: PathBuf,
         mut cloud_switch: Option<&mut tui::Tui>,
-    ) -> Result<Option<(Config, crate::local_settings::LocalSettings)>> {
+    ) -> Result<Option<(Config, LocalSettings, StartupLaunchChoices)>> {
         let defaults_cwd = match app_server.thread_params_mode() {
             crate::app_server_session::ThreadParamsMode::Embedded => cwd.as_path(),
             crate::app_server_session::ThreadParamsMode::Remote
@@ -119,7 +257,9 @@ impl App {
         // Stage local preferences and permission carryover without changing the active task.
         let (mut config, local_settings) = match refreshed_config {
             Ok(config) => {
-                let local_settings = settings.local_settings.reloaded(&config);
+                let local_settings = settings
+                    .local_settings
+                    .reloaded(&config.config_layer_stack)?;
                 (config, local_settings)
             }
             Err(err) => {
@@ -136,10 +276,11 @@ impl App {
                 defaults,
             );
         }
-        if let Err(error) = self.apply_runtime_policy_overrides_with_reviewer(
+        if let Err(error) = self.apply_runtime_policy_overrides_from(
             &mut config,
             RuntimePolicyOverrideScope::ExplicitOnly,
             settings.config.approvals_reviewer,
+            &settings.runtime,
         ) {
             if let Some(tui) = cloud_switch {
                 let events = tui.event_stream();
@@ -152,20 +293,8 @@ impl App {
             }
             return Err(error);
         }
-        if let Some(defaults) = defaults.as_ref() {
-            overlay_new_session_defaults(
-                &mut config,
-                &defaults.config,
-                &self.cli_kv_overrides,
-                &self.harness_overrides,
-            );
-        }
-        apply_managed_new_thread_defaults(
-            &mut config,
-            app_server.managed_new_thread_defaults(),
-            &self.cli_kv_overrides,
-            &self.harness_overrides,
-        );
-        Ok(Some((config, local_settings)))
+        let choices =
+            self.new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref());
+        Ok(Some((config, local_settings, choices)))
     }
 }

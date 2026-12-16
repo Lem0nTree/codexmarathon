@@ -30,6 +30,7 @@ impl App {
         thread_id: ThreadId,
         server_name: String,
         request_id: RequestId,
+        prompt_cancelled: tokio_util::sync::CancellationToken,
     ) -> color_eyre::Result<()> {
         if app_server.uses_remote_workspace() {
             self.chat_widget.dismiss_app_server_request(
@@ -58,15 +59,17 @@ impl App {
             );
             return Ok(());
         }
-        let Some(attempt) = self.pending_app_server_requests.user_verification.begin(
-            &thread_id.to_string(),
-            &server_name,
-            &request_id,
-        ) else {
+        let Some(attempt) = self
+            .threads
+            .pending_app_server_requests
+            .user_verification
+            .begin(&thread_id.to_string(), &server_name, &request_id)
+        else {
             return Ok(());
         };
         let handle = app_server.request_handle();
-        let app_event_tx = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let app_event_tx = self.backend_completion_sender(backend_id);
         tokio::spawn(async move {
             let attempt_id = attempt.id;
             let verification = handle.request_typed::<UserVerificationVerifyResponse>(
@@ -83,6 +86,8 @@ impl App {
             .map(|response| response.proof)
             .map_err(|error| verification_failure(&error));
             app_event_tx.send(AppEvent::UserVerificationFinished {
+                prompt_cancelled,
+                backend_id,
                 thread_id,
                 server_name,
                 request_id,
@@ -103,8 +108,9 @@ impl App {
         attempt_id: Uuid,
         result: Result<UserVerificationProof, UserVerificationFailure>,
     ) -> color_eyre::Result<()> {
-        if self.abandoned_side_threads.contains(&thread_id)
+        if self.threads.abandoned_side_threads.contains(&thread_id)
             || !self
+                .threads
                 .pending_app_server_requests
                 .user_verification
                 .is_pending(
@@ -134,17 +140,22 @@ impl App {
                 }
             }
         };
-        self.chat_widget
-            .dismiss_app_server_request(&ResolvedAppServerRequest::McpElicitation {
-                server_name: server_name.clone(),
-                request_id: request_id.clone(),
-            });
-        self.submit_thread_op(
-            app_server,
-            thread_id,
-            AppCommand::resolve_user_verification(server_name, request_id, response),
-        )
-        .await
+        if self.selected_backend_id() == app_server.backend_id() {
+            self.chat_widget.dismiss_app_server_request(
+                &ResolvedAppServerRequest::McpElicitation {
+                    server_name: server_name.clone(),
+                    request_id: request_id.clone(),
+                },
+            );
+        }
+        let op = AppCommand::resolve_user_verification(server_name, request_id, response);
+        if self.selected_backend_id() != app_server.backend_id()
+            || self.current_displayed_thread_id() != Some(thread_id)
+        {
+            self.try_resolve_app_server_request(thread_id, &op).await?;
+            return Ok(());
+        }
+        self.submit_thread_op(app_server, thread_id, op).await
     }
 }
 

@@ -4,6 +4,7 @@ use anyhow::bail;
 
 use super::TraceReducer;
 use crate::model::CodeModeRuntimeToolId;
+use crate::model::ConversationItemId;
 use crate::model::ConversationItemKind;
 use crate::model::ExecutionStatus;
 use crate::model::ExecutionWindow;
@@ -25,6 +26,7 @@ mod terminal;
 #[path = "tool/mcp_tests.rs"]
 mod mcp_tests;
 
+pub(super) use agents::NativeToolDelivery;
 pub(super) use agents::ObservedAgentResultEdge;
 pub(super) use agents::PendingAgentInteractionEdge;
 pub(super) use agents::spawn_edge_id;
@@ -61,10 +63,11 @@ impl TraceReducer {
         if self.rollout.tool_calls.contains_key(&tool_call_id) {
             bail!("duplicate tool call start for {tool_call_id}");
         }
-        self.ensure_unique_model_visible_tool_call(
-            started.model_visible_call_id.as_deref(),
-            &tool_call_id,
-        )?;
+        if let Some(id) = &started.model_visible_call_id
+            && self.tools_by_visible_id.contains_key(id)
+        {
+            bail!("duplicate tool call for model-visible call id {id}");
+        }
 
         let thread_id = self.tool_thread_id(thread_id, codex_turn_id.as_deref())?;
         self.validate_tool_turn(&thread_id, codex_turn_id.as_deref())?;
@@ -123,6 +126,10 @@ impl TraceReducer {
             .as_ref()
             .map(|payload| payload.raw_payload_id.clone());
 
+        if let Some(id) = &model_visible_call_id {
+            self.tools_by_visible_id
+                .insert(id.clone(), tool_call_id.clone());
+        }
         self.rollout.tool_calls.insert(
             tool_call_id.clone(),
             ToolCall {
@@ -342,7 +349,7 @@ impl TraceReducer {
     /// reverse links without duplicating matching logic.
     pub(super) fn attach_model_visible_tool_item(
         &mut self,
-        item_id: &str,
+        item_id: &ConversationItemId,
         call_id: Option<&str>,
         kind: &ConversationItemKind,
     ) -> Result<()> {
@@ -351,7 +358,7 @@ impl TraceReducer {
         };
         match kind {
             ConversationItemKind::FunctionCall | ConversationItemKind::CustomToolCall => {
-                if let Some(tool_call_id) = self.single_tool_for_model_visible_call(call_id)? {
+                if let Some(tool_call_id) = self.tools_by_visible_id.get(call_id).cloned() {
                     self.add_tool_call_item(&tool_call_id, item_id)?;
                     self.link_tool_to_inference_response(&tool_call_id);
                     self.sync_terminal_model_observation(&tool_call_id)?;
@@ -359,7 +366,7 @@ impl TraceReducer {
             }
             ConversationItemKind::FunctionCallOutput
             | ConversationItemKind::CustomToolCallOutput => {
-                if let Some(tool_call_id) = self.single_tool_for_model_visible_call(call_id)? {
+                if let Some(tool_call_id) = self.tools_by_visible_id.get(call_id).cloned() {
                     self.add_tool_output_item(&tool_call_id, item_id)?;
                     self.sync_terminal_model_observation(&tool_call_id)?;
                 }
@@ -410,56 +417,11 @@ impl TraceReducer {
         Ok(())
     }
 
-    fn ensure_unique_model_visible_tool_call(
-        &self,
-        model_visible_call_id: Option<&str>,
-        tool_call_id: &str,
+    fn add_tool_call_item(
+        &mut self,
+        tool_call_id: &ToolCallId,
+        item_id: &ConversationItemId,
     ) -> Result<()> {
-        let Some(model_visible_call_id) = model_visible_call_id else {
-            return Ok(());
-        };
-        if let Some(existing) = self.single_tool_for_model_visible_call(model_visible_call_id)?
-            && existing != tool_call_id
-        {
-            bail!("duplicate tool call for model-visible call id {model_visible_call_id}");
-        }
-        Ok(())
-    }
-
-    pub(super) fn single_tool_for_model_visible_call(
-        &self,
-        model_visible_call_id: &str,
-    ) -> Result<Option<ToolCallId>> {
-        let mut matching = self
-            .rollout
-            .tool_calls
-            .values()
-            .filter(|tool| tool.model_visible_call_id.as_deref() == Some(model_visible_call_id))
-            .map(|tool| tool.tool_call_id.clone());
-        let first = matching.next();
-        if matching.next().is_some() {
-            bail!("multiple tool calls matched model-visible call id {model_visible_call_id}");
-        }
-        Ok(first)
-    }
-
-    fn model_visible_tool_item_ids(
-        &self,
-        thread_id: &str,
-        call_id: &str,
-        kinds: &[ConversationItemKind],
-    ) -> Vec<String> {
-        // A late tool-start event must link outputs in history order, not map-key order.
-        self.rollout.threads[thread_id]
-            .conversation_item_ids
-            .iter()
-            .map(|item_id| &self.rollout.conversation_items[item_id])
-            .filter(|item| item.call_id.as_deref() == Some(call_id) && kinds.contains(&item.kind))
-            .map(|item| item.item_id.clone())
-            .collect::<Vec<_>>()
-    }
-
-    fn add_tool_call_item(&mut self, tool_call_id: &str, item_id: &str) -> Result<()> {
         let Some(tool_call) = self.rollout.tool_calls.get_mut(tool_call_id) else {
             bail!("tool call {tool_call_id} disappeared during conversation linking");
         };
@@ -467,7 +429,11 @@ impl TraceReducer {
         Ok(())
     }
 
-    fn add_tool_output_item(&mut self, tool_call_id: &str, item_id: &str) -> Result<()> {
+    fn add_tool_output_item(
+        &mut self,
+        tool_call_id: &ToolCallId,
+        item_id: &ConversationItemId,
+    ) -> Result<()> {
         let Some(tool_call) = self.rollout.tool_calls.get_mut(tool_call_id) else {
             bail!("tool call {tool_call_id} disappeared during output linking");
         };
@@ -477,7 +443,7 @@ impl TraceReducer {
             bail!("conversation item {item_id} disappeared during output linking");
         };
         let producer = ProducerRef::Tool {
-            tool_call_id: tool_call_id.to_string(),
+            tool_call_id: tool_call_id.clone(),
         };
         if !item.produced_by.contains(&producer) {
             item.produced_by.push(producer);
@@ -485,33 +451,34 @@ impl TraceReducer {
         Ok(())
     }
 
-    fn link_tool_to_inference_response(&mut self, tool_call_id: &str) {
+    fn link_tool_to_inference_response(&mut self, tool_call_id: &ToolCallId) {
         let Some(tool_call) = self.rollout.tool_calls.get(tool_call_id) else {
             return;
         };
-        let call_item_ids = tool_call.model_visible_call_item_ids.clone();
-        if call_item_ids.is_empty() {
-            return;
-        }
-        for inference in self.rollout.inference_calls.values_mut() {
-            if inference
-                .response_item_ids
-                .iter()
-                .any(|item_id| call_item_ids.contains(item_id))
-                && !inference
-                    .tool_call_ids_started_by_response
-                    .contains(&tool_call_id.to_string())
-            {
-                inference
-                    .tool_call_ids_started_by_response
-                    .push(tool_call_id.to_string());
+        // Every response sighting adds its inference to produced_by, even when it
+        // reuses an earlier request item. That is an existing reverse index. A
+        // producer alone isn't proof of *current* response membership: we can
+        // be inside reduce_inference_response before response_item_ids is installed,
+        // or have replaced those IDs with a late partial response.
+        for item_id in &tool_call.model_visible_call_item_ids {
+            let item = &self.rollout.conversation_items[item_id];
+            for producer in &item.produced_by {
+                if let ProducerRef::Inference { inference_call_id } = producer
+                    && let Some(inference) = self.rollout.inference_calls.get_mut(inference_call_id)
+                    && inference.response_item_ids.contains(item_id)
+                {
+                    push_unique(
+                        &mut inference.tool_call_ids_started_by_response,
+                        tool_call_id,
+                    );
+                }
             }
         }
     }
 }
 
-fn push_unique(items: &mut Vec<String>, item_id: &str) {
-    if !items.iter().any(|existing| existing == item_id) {
-        items.push(item_id.to_string());
+fn push_unique<T: PartialEq + Clone>(items: &mut Vec<T>, item_id: &T) {
+    if !items.contains(item_id) {
+        items.push(item_id.clone());
     }
 }

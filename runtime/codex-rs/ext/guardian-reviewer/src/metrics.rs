@@ -41,6 +41,7 @@ pub(crate) fn emit_guardian_review_metrics(
     result: &GuardianReviewAnalyticsResult,
     approval_request_source: GuardianApprovalRequestSource,
     reviewed_action: &GuardianReviewedAction,
+    turn_origin: &'static str,
     elapsed: Duration,
 ) {
     let tags = guardian_review_metric_tags(result, approval_request_source, reviewed_action);
@@ -62,6 +63,7 @@ pub(crate) fn emit_guardian_review_metrics(
     let mut counter_tag_refs = tag_refs.clone();
     counter_tag_refs.extend(mcp_tags.iter().map(|(key, value)| (*key, value.as_str())));
     counter_tag_refs.push(("context_changed", bool_tag(result.context_changed)));
+    counter_tag_refs.push(("turn_origin", turn_origin));
     session_telemetry.counter(
         GUARDIAN_REVIEW_COUNT_METRIC,
         /*inc*/ 1,
@@ -260,7 +262,7 @@ fn optional_bool_tag(value: Option<bool>) -> &'static str {
     }
 }
 
-fn bool_tag(value: bool) -> &'static str {
+pub(super) fn bool_tag(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
@@ -284,7 +286,7 @@ fn user_authorization_tag(user_authorization: Option<GuardianUserAuthorization>)
     }
 }
 
-fn outcome_tag(outcome: Option<GuardianAssessmentOutcome>) -> &'static str {
+pub(super) fn outcome_tag(outcome: Option<GuardianAssessmentOutcome>) -> &'static str {
     match outcome {
         Some(GuardianAssessmentOutcome::Allow) => "allow",
         Some(GuardianAssessmentOutcome::Deny) => "deny",
@@ -365,6 +367,65 @@ mod tests {
             SessionSource::Cli,
         )
         .with_metrics_without_metadata_tags(metrics)
+    }
+
+    #[test_case(1, "true"; "shadow validated earlier")]
+    #[test_case(2, "true"; "simultaneous verdicts")]
+    #[test_case(3, "false"; "shadow validated later")]
+    fn shadow_comparison_reports_each_sample_once(shadow_ms: u64, expected_ready: &str) {
+        use crate::CohortSample;
+        use crate::GuardianReviewOutcome;
+        use crate::ReviewDeadline;
+        use codex_protocol::openai_models::GuardianScope;
+        use codex_protocol::protocol::ReviewDecision;
+
+        let telemetry = test_session_telemetry();
+        let started = std::time::Instant::now();
+        let allow = GuardianReviewOutcome::Completed(
+            crate::parse_guardian_assessment(
+                r#"{"outcome":"allow"}"#,
+                /*deny_threshold_basis_points*/ None,
+            )
+            .unwrap(),
+        );
+        let deny = GuardianReviewOutcome::Completed(
+            crate::parse_guardian_assessment(
+                r#"{"outcome":"deny"}"#,
+                /*deny_threshold_basis_points*/ None,
+            )
+            .unwrap(),
+        );
+        let [live, shadow] = CohortSample::start(&telemetry, GuardianScope::Mcp, started);
+        let mut analytics = GuardianReviewAnalyticsResult::without_session();
+        analytics.verdict_validated_at = Some(started + Duration::from_millis(shadow_ms));
+        shadow.finish(&deny, &analytics);
+        analytics.verdict_validated_at = Some(started + Duration::from_millis(2));
+        analytics.context_changed = true;
+        live.finish(&allow, &analytics);
+
+        let [live, shadow] = CohortSample::start(&telemetry, GuardianScope::Mcp, started);
+        live.preparation_failed(&ReviewDecision::TimedOut, ReviewDeadline::Unlimited);
+        drop(shadow);
+
+        let snapshot = telemetry.snapshot_metrics().unwrap();
+        let (pair, count) = counter_point(&snapshot, "codex.guardian_v3.shadow.pair");
+        assert_eq!(count, 1);
+        assert_eq!(pair["v2_outcome"], "allow");
+        assert_eq!(pair["v3_outcome"], "deny");
+        assert_eq!(pair["v3_ready"], expected_ready);
+        assert_eq!(pair["context_changed"], "true");
+
+        let reviews = find_metric(&snapshot, "codex.guardian_v3.shadow.review");
+        let AggregatedMetrics::U64(MetricData::Sum(counts)) = reviews.data() else {
+            panic!("expected counter");
+        };
+        let mut outcomes = Vec::new();
+        for point in counts.data_points() {
+            assert_eq!(point.value(), 1);
+            outcomes.push(attributes_to_map(point.attributes())["outcome"].clone());
+        }
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, ["allow", "cancelled", "deny", "error"]);
     }
 
     fn find_metric<'a>(resource_metrics: &'a ResourceMetrics, name: &str) -> &'a Metric {
@@ -499,6 +560,7 @@ mod tests {
             &result,
             GuardianApprovalRequestSource::DelegatedSubagent,
             &reviewed_action,
+            "unknown",
             Duration::from_millis(456),
         );
 
@@ -529,6 +591,7 @@ mod tests {
         let mut expected_counter_tags = expected_base_tags.clone();
         expected_counter_tags.extend(expected_mcp_tags);
         expected_counter_tags.insert("context_changed".to_string(), "false".to_string());
+        expected_counter_tags.insert("turn_origin".to_string(), "unknown".to_string());
         assert_eq!((attrs, value), (expected_counter_tags, 1));
 
         let AggregatedMetrics::F64(MetricData::Histogram(histogram)) =
@@ -602,6 +665,7 @@ mod tests {
             cancellation.cancel();
         }
         let start = tokio::time::Instant::now();
+        let mut first_attempt_truncated = true;
         let (_, result, _) = crate::run_with_retry(
             crate::GuardianReviewSessionLimits {
                 max_attempts: 2,
@@ -611,8 +675,8 @@ mod tests {
             },
             Some(&cancellation),
             Some(&telemetry),
-            |_| async {
-                (
+            |_| {
+                std::future::ready((
                     crate::GuardianReviewOutcome::Error(crate::GuardianReviewError::Session {
                         message: "overloaded".into(),
                         error_info: Some(
@@ -620,13 +684,19 @@ mod tests {
                         ),
                         retry_at: Some(start + Duration::from_secs(2)),
                     }),
-                    GuardianReviewAnalyticsResult::without_session(),
+                    GuardianReviewAnalyticsResult {
+                        reviewed_action_truncated: std::mem::take(&mut first_attempt_truncated),
+                        ..GuardianReviewAnalyticsResult::without_session()
+                    },
                     None::<()>,
-                )
+                ))
             },
         )
         .await;
-        assert_eq!(result.attempt_count, attempts);
+        assert_eq!(
+            (result.attempt_count, result.reviewed_action_truncated),
+            (attempts, true)
+        );
         let snapshot = telemetry.snapshot_metrics().unwrap();
         let tags = BTreeMap::from([
             ("failure_reason".to_owned(), "session_error".to_owned()),

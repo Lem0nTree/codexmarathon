@@ -8,12 +8,12 @@ pub enum MessageBoardTool {
     /// Creates a channel or updates its description, without subscriptions or notifications.
     UpsertChannel,
     GetChannels,
+    /// Expose only channel names in the results of get_channels.
+    GetChannelNames,
     ListThreads,
     SearchPosts,
     ReadThread,
     ReadPost,
-    /// Lists the caller's own subscriptions on a live board.
-    SubscribedChannels,
     Subscribe,
     Unsubscribe,
     /// Posts, subscribes the author unless opted out, and notifies recipients.
@@ -24,7 +24,8 @@ pub enum MessageBoardTool {
 
 impl MessageBoardTool {
     /// Shared catalog and post queries that cannot change board state.
-    pub(super) const READ_ONLY: [Self; 5] = [
+    pub(super) const READ_ONLY: [Self; 6] = [
+        Self::GetChannelNames,
         Self::GetChannels,
         Self::ListThreads,
         Self::SearchPosts,
@@ -58,12 +59,11 @@ impl MessageBoardTool {
         match self {
             Self::CreateChannel => "create_channel",
             Self::UpsertChannel => "upsert_channel",
-            Self::GetChannels => "get_channels",
+            Self::GetChannels | Self::GetChannelNames => "get_channels",
             Self::ListThreads => "list_threads",
             Self::SearchPosts => "search_posts",
             Self::ReadThread => "read_thread",
             Self::ReadPost => "read_post",
-            Self::SubscribedChannels => "subscribed_channels",
             Self::Subscribe => "subscribe",
             Self::Unsubscribe => "unsubscribe",
             Self::Post => "post",

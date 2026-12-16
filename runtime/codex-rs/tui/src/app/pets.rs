@@ -9,18 +9,14 @@ impl App {
         screen_size: Size,
         rendered_area: Rect,
     ) -> Result<()> {
-        if self.chat_widget.ambient_pet_image_enabled() {
-            let ambient_pet_area = self.conversation_area(screen_size.into());
-            let request = self
-                .chat_widget
-                .ambient_pet_draw(ambient_pet_area, rendered_area.bottom())
-                .filter(|pet| {
-                    tui.shortcut_hud_area
-                        .is_none_or(|hud| !hud.intersects(pet.area()))
-                });
-            if let Err(err) = tui.draw_ambient_pet_image(request) {
-                self.handle_ambient_pet_image_render_error(tui, err)?;
-            }
+        let ambient_pet_area = self.conversation_area(screen_size.into());
+        let request = self.chat_widget.ambient_pet_draw(
+            ambient_pet_area,
+            rendered_area.bottom(),
+            tui.shortcut_hud_area,
+        );
+        if let Err(err) = tui.draw_ambient_pet_image(request) {
+            self.handle_ambient_pet_image_render_error(tui, err)?;
         }
         if let Some(request) = self.chat_widget.pet_picker_preview_draw() {
             if let Err(err) = tui.draw_pet_picker_preview_image(Some(request)) {
@@ -107,12 +103,15 @@ impl App {
     }
 
     pub(super) fn handle_pet_selected(&mut self, tui: &mut tui::Tui, pet_id: String) {
+        if !self.chat_widget.pets_enabled() {
+            return;
+        }
         let request_id = self.chat_widget.show_pet_selection_loading_popup();
         tui.frame_requester().schedule_frame();
         let codex_home = self.local_settings.codex_home.clone();
         let frame_requester = tui.frame_requester();
         let animations_enabled = self.local_settings.tui.animations;
-        let tx = self.app_event_tx.clone();
+        let tx = self.chat_widget.event_sender().clone();
         let pet_http_client = self.chat_widget.pet_http_client.clone();
         std::mem::drop(tokio::spawn(async move {
             let result = crate::pets::load_pet_with_assets(
@@ -134,6 +133,9 @@ impl App {
     }
 
     pub(super) async fn handle_pet_disabled(&mut self, tui: &mut tui::Tui) {
+        if !self.chat_widget.pets_enabled() {
+            return;
+        }
         let edit = crate::legacy_core::config::edit::tui_pet_edit(crate::pets::DISABLED_PET_ID);
         let apply_result = ConfigEditsBuilder::new(&self.local_settings.codex_home)
             .with_edits([edit])

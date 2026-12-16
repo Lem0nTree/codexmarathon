@@ -33,7 +33,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug)]
 pub struct RestrictRootCapabilities;
 
-/// The root's session ID, supplied by a trusted host when starting a new or forked child.
+/// The root's session ID, supplied by a trusted host for a fresh child or a prepared fork.
 ///
 /// Insert this into the thread's startup [`codex_extension_api::ExtensionDataInit`].
 /// The child keeps its own distinct thread ID. Resumed threads take their session
@@ -62,6 +62,8 @@ pub struct HostThreadSpawnReservation {
 /// The host binds the destination's services and applies the requested child settings.
 /// Repository instructions are discovered at the destination.
 pub struct PreparedChildContext {
+    /// Pass to StartThreadOptions::inherited_multi_agent_version on the destination.
+    pub multi_agent_version: codex_protocol::protocol::MultiAgentVersion,
     pub originator: String,
     /// Effective parent base instructions, including whether they are custom or model-owned.
     /// Apply both `text` and `provenance` to the destination config so model-owned instructions
@@ -88,6 +90,7 @@ pub struct PreparedChildContext {
 }
 
 pub(crate) struct PreparedChildInheritance {
+    pub(crate) spawn_service_tier: Option<String>,
     pub(crate) instructions: SessionInstructions,
     pub(crate) exec_policy: Option<Arc<ExecPolicyManager>>,
     pub(crate) originator: String,

@@ -1,6 +1,9 @@
 use super::*;
+use codex_app_server_protocol::ModelProviderError;
 
-fn cloud_config_bundle_load_error(err: &std::io::Error) -> Option<&CloudConfigBundleLoadError> {
+pub(crate) fn cloud_config_bundle_load_error(
+    err: &std::io::Error,
+) -> Option<&CloudConfigBundleLoadError> {
     let mut current: Option<&(dyn std::error::Error + 'static)> = err
         .get_ref()
         .map(|source| source as &(dyn std::error::Error + 'static));
@@ -13,7 +16,7 @@ fn cloud_config_bundle_load_error(err: &std::io::Error) -> Option<&CloudConfigBu
     None
 }
 
-pub(super) fn model_provider_error(provider: &ModelProviderError) -> JSONRPCErrorError {
+fn model_provider_error(provider: &ModelProviderError) -> JSONRPCErrorError {
     let mut error = invalid_request(provider.to_string());
     error.data = serde_json::to_value(provider).ok();
     error

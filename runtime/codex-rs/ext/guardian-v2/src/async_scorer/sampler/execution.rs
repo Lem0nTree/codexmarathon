@@ -5,6 +5,7 @@
 //! Dropped responses interrupt and drain before their transport can return to the pool.
 
 use super::CLASSIFICATION_TOKEN_USAGE_METRIC;
+use super::ClassifierUsage;
 use super::ConnectionPool;
 use super::LunaSamplerConfig;
 use super::LunaSamplerError;
@@ -47,6 +48,7 @@ pub(super) struct SamplingExecution {
     pub(super) parent_response_id: Option<String>,
     pub(super) parent_turn_id: String,
     pub(super) root_turn_id: Option<String>,
+    pub(super) usage: Option<Arc<ClassifierUsage>>,
 }
 
 pub(super) struct RetainedCompletion {
@@ -54,6 +56,7 @@ pub(super) struct RetainedCompletion {
     pub(super) output: Option<Vec<ResponseItem>>,
     pub(super) remaining_tokens: usize,
     pub(super) early_score: Option<String>,
+    pub(super) reported_tokens: Option<usize>,
 }
 
 impl RetainedCompletion {
@@ -145,6 +148,7 @@ impl SamplingExecution {
             LunaSamplerError::Provider(_)
             | LunaSamplerError::MissingOutput
             | LunaSamplerError::OutputTooLarge
+            | LunaSamplerError::RootEvidenceUnavailable
             | LunaSamplerError::Superseded
             | LunaSamplerError::InputTooLarge
             | LunaSamplerError::QueueFull
@@ -156,6 +160,7 @@ impl SamplingExecution {
                 )
                 | ApiError::ContextWindowExceeded
                 | ApiError::ResponseIncomplete(_)
+                | ApiError::SpendLimitExceeded(_)
                 | ApiError::QuotaExceeded
                 | ApiError::UsageNotIncluded
                 | ApiError::SessionBudgetExceeded
@@ -319,7 +324,12 @@ impl SamplingExecution {
                 }
             };
 
-            let mut response = PendingResponse::new(stream, lease, self.config.metrics.clone());
+            let mut response = PendingResponse::new(
+                stream,
+                lease,
+                self.config.metrics.clone(),
+                self.usage.clone(),
+            );
             let mut output = String::new();
             while let Some(event) = tokio::select! {
                 biased;
@@ -375,7 +385,13 @@ impl SamplingExecution {
                         }
                     }
                     ResponseEvent::Completed { token_usage, .. } => {
-                        response.reuse(token_usage.as_ref()).await;
+                        completion.reported_tokens = token_usage
+                            .as_ref()
+                            .and_then(|usage| {
+                                usize::try_from(usage.tokens_in_context_window()).ok()
+                            })
+                            .filter(|tokens| *tokens > 0);
+                        response.reuse().await;
                         if !output.is_empty() {
                             return Ok(output);
                         }

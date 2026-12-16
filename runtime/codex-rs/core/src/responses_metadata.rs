@@ -1,7 +1,6 @@
 use codex_protocol::RequestCountry;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::io::ErrorKind;
 
 use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
@@ -11,16 +10,15 @@ use codex_analytics::CompactionTrigger;
 use codex_git_utils::SanitizedGitUrl;
 use codex_protocol::ContextWindowId;
 use codex_protocol::ThreadId;
-use codex_protocol::mcp::McpAttribution;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
 use codex_utils_string::to_ascii_json_string;
-use codex_utils_string::to_json_string_bounded;
 use http::HeaderMap as ApiHeaderMap;
 use http::HeaderValue;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::client::X_CODEX_INSTALLATION_ID_HEADER;
 use crate::client::X_CODEX_PARENT_THREAD_ID_HEADER;
@@ -46,8 +44,6 @@ pub(crate) const TURN_STARTED_AT_UNIX_MS_KEY: &str = "turn_started_at_unix_ms";
 pub(crate) const HISTORY_INGEST_REQUESTED_KEY: &str = "history_ingest_requested";
 pub(crate) const ANALYTICS_ENABLED_KEY: &str = "analytics_enabled";
 pub(crate) const HISTORY_INITIALIZATION_KEY: &str = "history_initialization";
-pub(crate) const MCP_ATTRIBUTION_CLIENT_METADATA_KEY: &str = "mcp_attribution";
-pub(crate) const MAX_MCP_ATTRIBUTION_BYTES: usize = 16 * 1024;
 // ResponsesAPI rejects a whole client_metadata value above this character limit.
 // Turn metadata is ASCII JSON, so its byte and character lengths are identical.
 const MAX_TURN_METADATA_BYTES: usize = 8096;
@@ -67,12 +63,14 @@ pub(crate) const NODE_REPL_AUTO_REVIEW_REQUIRED_KEY: &str = "node_repl_auto_revi
 pub(crate) const NODE_REPL_DISABLED_KEY: &str = "node_repl_disabled";
 pub(crate) const WORKSPACES_KEY: &str = "workspaces";
 
+pub(crate) const CLIENT_SESSION_VIRTUAL_HEADER: &str = "ws_request_header_oai_client_session";
+
 // App-server clients can specify additional metadata in the `responsesapi_client_metadata` param
 // when submitting a turn, but they must not override fields owned by core.
 const RESERVED_METADATA_KEYS: &[&str] = &[
+    CLIENT_SESSION_VIRTUAL_HEADER,
     "guardian_credits_requested",
     "guardian_recorded_items",
-    MCP_ATTRIBUTION_CLIENT_METADATA_KEY,
     INSTALLATION_ID_KEY,
     X_CODEX_INSTALLATION_ID_HEADER,
     SESSION_ID_KEY,
@@ -113,6 +111,7 @@ const RESERVED_METADATA_KEYS: &[&str] = &[
 // These keys were previously valid user configuration. Accept existing configs while filtering
 // their values before constructing Core-owned request metadata.
 const BACKWARD_COMPATIBLE_RESERVED_METADATA_KEYS: &[&str] = &[
+    CLIENT_SESSION_VIRTUAL_HEADER,
     "guardian_recorded_items",
     WINDOW_NUMBER_KEY,
     FORKED_FROM_ORDINAL_EXCLUSIVE_KEY,
@@ -244,6 +243,8 @@ pub struct CodexResponsesMetadata {
     pub(crate) guardian_recorded_items: bool,
     /// Guardian parent reference; projected only onto a Guardian request.
     pub(crate) parent_response_id: Option<String>,
+    /// Deferred schema for encrypted evidence in a Guardian turn. Never sent as metadata.
+    pub(crate) guardian_replay_tool: Option<std::sync::Arc<codex_tools::ResponsesApiNamespace>>,
     /// Transport-only parent pin; never projected into headers or body metadata.
     pub(crate) parent_routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub(crate) installation_id: String,
@@ -272,14 +273,18 @@ pub struct CodexResponsesMetadata {
     pub(crate) node_repl_auto_review_required: Option<bool>,
     pub(crate) node_repl_disabled: Option<bool>,
     pub(crate) workspaces: BTreeMap<String, TurnMetadataWorkspace>,
+    /// Same-turn updates for refreshing the WebSocket frame after connection setup.
+    /// The receiver does not own the Git task and is never serialized.
+    pub(crate) workspace_updates: Option<watch::Receiver<BTreeMap<String, TurnMetadataWorkspace>>>,
+    pub(crate) pre_connect_workspaces: Option<Workspaces>,
     pub(crate) tool_namespaces_info: Option<TurnToolNamespacesInfo>,
     pub(crate) turn_started_at_unix_ms: Option<i64>,
     pub(crate) history_ingest_requested: Option<bool>,
     /// Selected session analytics client's collection state, independent of event eligibility or delivery.
     /// Absent when the request has no initialized session analytics context.
     pub(crate) analytics_enabled: Option<bool>,
-    /// Cumulative MCP attribution for this logical request; body-only and model-invisible.
-    pub(crate) mcp_attribution: Option<McpAttribution>,
+    /// Original session attribution from the turn submitter, sent only on eligible WebSocket turns.
+    pub(crate) client_session: Option<String>,
     pub(crate) extra: BTreeMap<String, String>,
 }
 
@@ -319,6 +324,7 @@ impl CodexResponsesMetadata {
             request_country: RequestCountry::default(),
             parent_response_id: None,
             parent_routing_affinity: None,
+            guardian_replay_tool: None,
             guardian_recorded_items: false,
             installation_id,
             session_id,
@@ -346,11 +352,13 @@ impl CodexResponsesMetadata {
             node_repl_auto_review_required: None,
             node_repl_disabled: None,
             workspaces: BTreeMap::new(),
+            workspace_updates: None,
+            pre_connect_workspaces: None,
             tool_namespaces_info: None,
             turn_started_at_unix_ms: None,
             history_ingest_requested: None,
             analytics_enabled: None,
-            mcp_attribution: None,
+            client_session: None,
             extra: BTreeMap::new(),
         }
     }
@@ -359,8 +367,55 @@ impl CodexResponsesMetadata {
         self.request_kind.is_some()
     }
 
+    pub(crate) fn refresh_websocket_workspaces(&mut self) {
+        if let Some(updates) = &self.workspace_updates {
+            let latest = updates.borrow();
+            if latest.has_changed() {
+                self.pre_connect_workspaces =
+                    Some(std::mem::replace(&mut self.workspaces, latest.clone()));
+            }
+        }
+    }
+
+    fn frame_or_original_json(
+        &self,
+        payload: CodexTurnMetadataPayload<'_>,
+    ) -> serde_json::Result<String> {
+        let (json, fitted) = bounded_turn_metadata_json(&payload)?;
+        let Some(previous) = &self.pre_connect_workspaces else {
+            return Ok(json);
+        };
+        if fitted.is_none() && json.len() <= MAX_TURN_METADATA_BYTES {
+            return Ok(json);
+        }
+
+        // Only on overflow, compare what both snapshots can send with the same
+        // frame fields. A URL that never fit shouldn't block a late Git update.
+        let (original, old_fitted) = bounded_turn_metadata_json(&CodexTurnMetadataPayload {
+            workspaces: non_empty_workspaces(previous),
+            ..payload
+        })?;
+        if original.len() <= MAX_TURN_METADATA_BYTES && json.len() > MAX_TURN_METADATA_BYTES {
+            return Ok(original);
+        }
+        if let Some(fitted) = fitted {
+            for (path, workspace) in old_fitted.as_ref().unwrap_or(previous) {
+                let kept = fitted
+                    .get(path)
+                    .and_then(|ws| ws.associated_remote_urls.as_ref());
+                for (name, url) in workspace.associated_remote_urls.iter().flatten() {
+                    if kept.and_then(|urls| urls.get(name)) != Some(url) {
+                        return Ok(original);
+                    }
+                }
+            }
+        }
+        Ok(json)
+    }
+
     pub(crate) fn turn_metadata_json(&self) -> Option<String> {
-        bounded_turn_metadata_json(self.turn_metadata_payload()).ok()
+        self.frame_or_original_json(self.turn_metadata_payload())
+            .ok()
     }
 
     pub(crate) fn turn_metadata_value(&self) -> Option<Value> {
@@ -403,19 +458,6 @@ impl CodexResponsesMetadata {
         {
             client_metadata.insert(X_CODEX_TURN_METADATA_HEADER.to_string(), turn_metadata_json);
         }
-        if include_internal && let Some(attribution) = &self.mcp_attribution {
-            let serialized = to_json_string_bounded(attribution, MAX_MCP_ATTRIBUTION_BYTES)
-                .unwrap_or_else(|error| {
-                    if error.io_error_kind() == Some(ErrorKind::WriteZero) {
-                        r#"{"status":"attribution_error","error_reason":"payload_too_large"}"#
-                            .to_string()
-                    } else {
-                        r#"{"status":"attribution_error","error_reason":"serialization_failed"}"#
-                            .to_string()
-                    }
-                });
-            client_metadata.insert(MCP_ATTRIBUTION_CLIENT_METADATA_KEY.to_string(), serialized);
-        }
         client_metadata
     }
 
@@ -425,10 +467,11 @@ impl CodexResponsesMetadata {
         // Direct x-codex-turn-metadata is compatibility output. Keep the unbounded tool inventory
         // in client_metadata only so HTTP and WebSocket compatibility headers remain bounded.
         if self.has_turn_metadata()
-            && let Ok(turn_metadata_json) = bounded_turn_metadata_json(CodexTurnMetadataPayload {
-                tool_namespaces_info: None,
-                ..self.turn_metadata_payload()
-            })
+            && let Ok((turn_metadata_json, _)) =
+                bounded_turn_metadata_json(&CodexTurnMetadataPayload {
+                    tool_namespaces_info: None,
+                    ..self.turn_metadata_payload()
+                })
         {
             insert_header(
                 &mut headers,
@@ -587,13 +630,18 @@ fn non_empty_workspaces(
     (!workspaces.is_empty()).then_some(workspaces)
 }
 
-fn bounded_turn_metadata_json(payload: CodexTurnMetadataPayload<'_>) -> serde_json::Result<String> {
-    let full = to_ascii_json_string(&payload)?;
+type Workspaces = BTreeMap<String, TurnMetadataWorkspace>;
+
+/// Returns the transmitted workspaces only when remote URLs were trimmed.
+fn bounded_turn_metadata_json(
+    payload: &CodexTurnMetadataPayload<'_>,
+) -> serde_json::Result<(String, Option<Workspaces>)> {
+    let full = to_ascii_json_string(payload)?;
     if full.len() <= MAX_TURN_METADATA_BYTES {
-        return Ok(full);
+        return Ok((full, None));
     }
     let Some(original_workspaces) = payload.workspaces else {
-        return Ok(full);
+        return Ok((full, None));
     };
 
     // Reserve all non-remote metadata before fitting complete URLs. A remote must
@@ -627,7 +675,7 @@ fn bounded_turn_metadata_json(payload: CodexTurnMetadataPayload<'_>) -> serde_js
     })?
     .len();
     if projected_len > MAX_TURN_METADATA_BYTES || candidates.is_empty() {
-        return Ok(full);
+        return Ok((full, None));
     }
     candidates.sort_unstable_by(|a, b| {
         (a.1 != "origin")
@@ -652,10 +700,11 @@ fn bounded_turn_metadata_json(payload: CodexTurnMetadataPayload<'_>) -> serde_js
                 .insert(name, url);
         }
     }
-    to_ascii_json_string(&CodexTurnMetadataPayload {
+    let json = to_ascii_json_string(&CodexTurnMetadataPayload {
         workspaces: Some(&workspaces),
-        ..payload
-    })
+        ..payload.clone()
+    })?;
+    Ok((json, Some(workspaces)))
 }
 
 #[derive(Clone, Serialize)]

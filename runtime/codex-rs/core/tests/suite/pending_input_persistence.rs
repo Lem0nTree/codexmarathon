@@ -6,6 +6,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::suite::agent_control::HostRuntime;
+use crate::suite::scenarios::host_turn_admission::HostAdmission;
+use codex_core::AgentExecutionGuard;
+use codex_core::AgentRuntimeOwnership;
+use codex_core::AgentTurnAdmission;
+use codex_core::InheritedSessionId;
+use codex_core::SuspendTurnOutcome;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
@@ -13,16 +20,20 @@ use codex_features::Feature;
 use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
 use codex_protocol::AgentPath;
+use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::mcp::ClientMcpExtensions;
+use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SandboxPolicy;
+use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
 use codex_protocol::user_input::UserInput;
@@ -45,12 +56,15 @@ use codex_thread_store::StoredThreadHistory;
 use codex_thread_store::ThreadPage;
 use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreFuture;
+use codex_thread_store::ThreadStoreResult;
 use codex_thread_store::UpdateThreadMetadataParams;
+use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use test_case::test_case;
@@ -112,6 +126,10 @@ macro_rules! delegate_store_methods {
 }
 
 impl ThreadStore for GatedCheckpointStore {
+    fn model_ids(&self) -> ThreadStoreResult<Arc<dyn codex_state::SessionModelIdStore>> {
+        self.inner.model_ids()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -365,6 +383,306 @@ async fn steered_input_checkpoint_controls_next_request(
     .await;
     test.codex.shutdown_and_wait().await?;
     server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_suspension_preserves_pending_agent_mail_once() -> anyhow::Result<()> {
+    let (release_first, first) = oneshot::channel();
+    let (_hold_second, second) = oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: Some(first),
+            body: responses::sse_completed("first"),
+        }],
+        vec![StreamingSseChunk {
+            gate: Some(second),
+            body: responses::sse_completed("second"),
+        }],
+    ])
+    .await;
+    let (checkpoints, mut pending) = mpsc::unbounded_channel();
+    let store = Arc::new(GatedCheckpointStore {
+        inner: InMemoryThreadStore::default(),
+        policy: CheckpointPolicy::Synchronous,
+        armed: AtomicBool::new(true),
+        arm_on: None,
+        checkpoint_context: Some(PersistContext::SteeredUserInput),
+        checkpoints,
+        next_flush: Mutex::default(),
+    });
+    let base_url = format!("{}/v1", server.uri());
+    let config_server = responses::start_mock_server().await;
+    let test = test_codex()
+        .with_thread_store(store)
+        .with_history_mode(ThreadHistoryMode::Legacy)
+        .with_thread_extension(AgentRuntimeOwnership::Host)
+        .with_thread_extension(Arc::new(HostRuntime) as Arc<dyn AgentTurnAdmission>)
+        .with_config(move |config| {
+            config.model_provider.base_url = Some(base_url);
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("enable multi-agent V2");
+            config
+                .features
+                .disable(Feature::InstantInterrupt)
+                .expect("hold mail during sampling");
+            config.multi_agent_v2.disable_native_tools = true;
+        })
+        .build_with_auto_env(&config_server)
+        .await?;
+    let prompt = |text: &str| {
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: text.into(),
+            text_elements: vec![],
+        }])
+    };
+    let mail = |id: &str, kind: &str| ResponseItem::AgentMessage {
+        id: Some(ResponseItemId::with_suffix("amsg", id)),
+        author: "/root/worker".into(),
+        recipient: "/root".into(),
+        content: vec![AgentMessageInputContent::InputText {
+            text: format!("Message Type: {kind}\nPayload:\nDone."),
+        }],
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let thread = &test.codex;
+    let TurnInputSubmission::Started { turn_id, .. } =
+        thread.start_or_steer_turn(prompt("Start work.")).await?
+    else {
+        anyhow::bail!("expected a new turn");
+    };
+    timeout(
+        Duration::from_secs(10),
+        server.wait_for_request_count(/*count*/ 1),
+    )
+    .await?;
+
+    // The sampler takes both inputs. Hold the steer checkpoint before the mail is recorded.
+    let message = mail("note", "MESSAGE");
+    thread.start_or_steer_turn(prompt("Update.")).await?;
+    thread.inject_response_items(vec![message.clone()]).await?;
+    release_first.send(()).expect("finish the first sample");
+    let checkpoint = timeout(Duration::from_secs(10), pending.recv())
+        .await?
+        .expect("steer checkpoint");
+    // A local daemon can still resume the original turn while handoff waits for the mail.
+    assert_eq!(
+        thread.interrupted_turn().await.map(|(id, ..)| id),
+        (!is_remote_test_environment()).then(|| turn_id.clone())
+    );
+    assert_eq!(
+        thread.suspend_turn_and_shutdown().await?,
+        SuspendTurnOutcome::UnsupportedTask
+    );
+    thread.inject_response_items(vec![message.clone()]).await?;
+    checkpoint.complete.send(()).expect("release the steer");
+    timeout(
+        Duration::from_secs(10),
+        server.wait_for_request_count(/*count*/ 2),
+    )
+    .await?;
+    let request: serde_json::Value = serde_json::from_slice(&server.requests().await[1])?;
+    let delivered = request["input"]
+        .as_array()
+        .expect("model input")
+        .iter()
+        .filter(|item| item["type"] == "agent_message")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        responses::strip_metadata_from_json(json!(delivered)),
+        json!([message])
+    );
+
+    // Equal text with a new ID is a separate delivery. Concurrent retries of the final
+    // should leave a single copy in history even though the sample never finishes.
+    let another = mail("another", "MESSAGE");
+    let result = mail("final", "FINAL_ANSWER");
+    thread.inject_response_items(vec![another.clone()]).await?;
+    let send = || thread.inject_response_items(vec![result.clone()]);
+    tokio::try_join!(send(), send())?;
+    assert_eq!(
+        thread.suspend_turn_and_shutdown().await?,
+        SuspendTurnOutcome::Suspended { turn_id }
+    );
+    let history = test
+        .thread_store
+        .load_history(LoadThreadHistoryParams {
+            thread_id: test.session_configured.thread_id,
+            include_archived: false,
+        })
+        .await?;
+    let saved = history
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            RolloutItem::ResponseItem(envelope)
+                if matches!(envelope.item, ResponseItem::AgentMessage { .. }) =>
+            {
+                Some(responses::strip_metadata(envelope.item))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(saved, [message, another, result]);
+    server.shutdown().await;
+    Ok(())
+}
+
+#[test_case(InferenceCompletion::Response; "next_turn")]
+#[test_case(InferenceCompletion::Interrupt; "interrupt_during_task_checkpoint")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_corrections_stay_in_order_between_turns(
+    completion: InferenceCompletion,
+) -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let mut answer = responses::ev_assistant_message("answer", "Done.");
+    answer["item"]["phase"] = json!("final_answer");
+    let model = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_response_created("first"),
+                answer,
+                responses::ev_completed("first"),
+            ]),
+            responses::sse_completed("second"),
+        ],
+    )
+    .await;
+    let (checkpoints, mut checkpoint_requests) = mpsc::unbounded_channel();
+    let store = Arc::new(GatedCheckpointStore {
+        inner: InMemoryThreadStore::default(),
+        policy: CheckpointPolicy::Synchronous,
+        armed: AtomicBool::new(false),
+        arm_on: None,
+        checkpoint_context: Some(PersistContext::SteeredUserInput),
+        checkpoints,
+        next_flush: Mutex::default(),
+    });
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_thread_store(store.clone())
+        .build_with_auto_env(&server)
+        .await?;
+    let mut options = test.start_thread_options().await;
+    options.config.features.enable(Feature::MultiAgentV2)?;
+    options.config.multi_agent_v2.disable_native_tools = true;
+    options.thread_source = Some(ThreadSource::Subagent);
+    options.session_source = Some(SessionSource::Custom("host".into()));
+    let (admission, mut attempts) = mpsc::unbounded_channel();
+    options
+        .thread_extension_init
+        .insert(AgentRuntimeOwnership::Host);
+    options
+        .thread_extension_init
+        .insert(Arc::new(HostAdmission(admission)) as Arc<dyn AgentTurnAdmission>);
+    options
+        .thread_extension_init
+        .insert(InheritedSessionId(test.session_configured.session_id));
+    let worker = test.thread_manager.start_thread(options).await?.thread;
+    let flush = Arc::new(Barrier::new(/*n*/ 2));
+    *store.next_flush.lock().await = Some(flush.clone());
+    worker
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Work".into(),
+            text_elements: vec![],
+        }]))
+        .await?;
+    let (_, grant) = attempts.recv().await.expect("initial admission");
+    assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+    // The first flush follows the final answer while the turn is still active.
+    flush.wait().await;
+    assert!(worker.has_active_turn().await);
+    let mail = |text: &str| {
+        InterAgentCommunication::new(
+            AgentPath::root(),
+            AgentPath::try_from("/root/worker").expect("worker path"),
+            vec![],
+            text.into(),
+            /*trigger_turn*/ false,
+        )
+    };
+    // The host checks for a retry while the first turn still owns this message.
+    let mut queued = mail("First result").to_model_input_item();
+    queued.set_id(Some(ResponseItemId::with_suffix("amsg", "result")));
+    worker.inject_response_items(vec![queued.clone()]).await?;
+    let before = worker.conversation_history_snapshot().await;
+    assert!(!before.items().any(|item| item.id() == queued.id()));
+    let task = TurnInputRequest::new(TurnInput::InterAgentCommunication(mail("Check main")));
+    assert_eq!(
+        worker.start_or_steer_turn(task).await?,
+        TurnInputSubmission::Accepted
+    );
+    let mut correction = mail("Use release");
+    correction.id = Some(ResponseItemId::with_suffix("amsg", "correction"));
+    let correction = correction.to_model_input_item();
+    worker
+        .inject_response_items(vec![correction.clone()])
+        .await?;
+    // Hold the terminal flush after the active turn clears, before the task starts.
+    *store.next_flush.lock().await = Some(flush.clone());
+    flush.wait().await;
+    flush.wait().await;
+    assert!(!worker.has_active_turn().await);
+    // Completion recorded the first result after the host's check. The correction
+    // is still in the mailbox. Only the new message should be queued.
+    let after = worker.conversation_history_snapshot().await;
+    assert!(after.items().any(|item| item.id() == queued.id()));
+    worker
+        .inject_response_items(vec![
+            queued,
+            correction.clone(),
+            mail("Use stable").to_model_input_item(),
+        ])
+        .await?;
+    store.armed.store(true, Ordering::SeqCst);
+    flush.wait().await;
+    wait_for_successful_turn(&worker).await;
+    // The follow-up now owns the mail but hasn't recorded it yet.
+    let (_, grant) = attempts.recv().await.expect("follow-up admission");
+    worker.inject_response_items(vec![correction]).await?;
+    assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+    let checkpoint = checkpoint_requests
+        .recv()
+        .await
+        .expect("follow-up checkpoint");
+    match completion {
+        InferenceCompletion::Response => checkpoint.complete.send(()).expect("release checkpoint"),
+        InferenceCompletion::Interrupt => {
+            // Hold the write past task cancellation, after the mailbox has drained.
+            worker.submit(Op::Interrupt).await?;
+            wait_for_event(&worker, |event| matches!(event, EventMsg::TurnAborted(_))).await;
+            drop(checkpoint);
+            worker
+                .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                    text: "Continue".into(),
+                    text_elements: vec![],
+                }]))
+                .await?;
+            let (_, grant) = attempts.recv().await.expect("resume admission");
+            assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+        }
+    }
+    wait_for_successful_turn(&worker).await;
+    worker.shutdown_and_wait().await?;
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let items = requests[1].inputs_of_type("agent_message");
+    let messages: Vec<_> = items
+        .iter()
+        .map(|item| item["content"][0]["text"].as_str().expect("message text"))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "First result",
+            "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nCheck main",
+            "Use release",
+            "Use stable",
+        ]
+    );
     Ok(())
 }
 

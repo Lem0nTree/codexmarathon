@@ -1,4 +1,10 @@
+mod saved_accounts;
 mod workspace_routing;
+pub use crate::auth::storage::SavedSessionMetadata;
+pub use crate::auth::storage::SavedWorkspace;
+pub use saved_accounts::AddAccountLogin;
+pub use saved_accounts::SavedAccount;
+pub use saved_accounts::SavedAccountWorkspaceLoader;
 mod workspace_switching;
 pub use workspace_switching::WorkspaceLogin;
 pub use workspace_switching::WorkspaceSwitch;
@@ -73,7 +79,8 @@ pub use crate::auth::storage::AgentIdentityAuthRecord;
 pub use crate::auth::storage::AgentIdentityStorage;
 pub use crate::auth::storage::AuthDotJson;
 pub use crate::auth::storage::AuthKeyringBackendKind;
-use crate::auth::storage::AuthStorageBackend;
+use crate::auth::storage::CommittedStorage;
+pub use crate::auth::storage::SavedAccountPolicy;
 use crate::auth::storage::auth_storage_commit_guard;
 use crate::auth::storage::create_auth_storage;
 use crate::default_client::create_client;
@@ -213,10 +220,23 @@ impl Debug for ApiKeyAuth {
     }
 }
 
+/// Account metadata from the selected workload identity exchange.
+pub enum WorkloadIdentityAccount {
+    Chatgpt {
+        principal_id: String,
+        workspace_id: String,
+        email: Option<String>,
+    },
+    Api {
+        service_account_id: String,
+        project_id: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatgptAuth {
     state: ChatgptAuthState,
-    storage: Arc<dyn AuthStorageBackend>,
+    storage: Arc<CommittedStorage>,
 }
 
 #[derive(Debug, Clone)]
@@ -1000,7 +1020,7 @@ impl ChatgptAuth {
         self.current_auth_json().and_then(|auth| auth.tokens)
     }
 
-    fn storage(&self) -> &Arc<dyn AuthStorageBackend> {
+    fn storage(&self) -> &Arc<CommittedStorage> {
         &self.storage
     }
 
@@ -1018,7 +1038,7 @@ impl ChatgptAuth {
 
 fn persist_agent_identity_record(
     auth_dot_json: &Arc<Mutex<Option<AuthDotJson>>>,
-    storage: &Arc<dyn AuthStorageBackend>,
+    storage: &Arc<CommittedStorage>,
     record: AgentIdentityAuthRecord,
 ) -> std::io::Result<()> {
     let _commit = storage.lock_for_write()?;
@@ -1037,8 +1057,9 @@ fn persist_agent_identity_record(
         ));
     }
     let mut auth = stored.ok_or_else(|| std::io::Error::other("auth data is not available"))?;
+    let previous = auth.clone();
     auth.agent_identity = Some(AgentIdentityStorage::Record(record));
-    storage.save(&auth)?;
+    storage.compare_and_save(&previous, &auth)?;
     // Publishing credentials belongs to AuthManager. Persisting identity metadata must
     // not reload different on-disk credentials into already selected auth values.
     if let Some(cached) = guard.as_mut() {
@@ -1080,6 +1101,20 @@ pub fn logout(
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> std::io::Result<bool> {
+    logout_store(
+        codex_home,
+        auth_credentials_store_mode,
+        keyring_backend_kind,
+        /*grants*/ None,
+    )
+}
+
+fn logout_store(
+    codex_home: &Path,
+    auth_credentials_store_mode: AuthCredentialsStoreMode,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    grants: Option<&mut Vec<AuthDotJson>>,
+) -> std::io::Result<bool> {
     if auth_credentials_store_mode == AuthCredentialsStoreMode::File && !codex_home.try_exists()? {
         return Ok(false);
     }
@@ -1089,7 +1124,7 @@ pub fn logout(
         keyring_backend_kind,
     );
     let _commit = storage.lock_for_write()?;
-    storage.delete()
+    storage.delete_for_logout(grants)
 }
 
 pub async fn logout_with_revoke(
@@ -1098,25 +1133,23 @@ pub async fn logout_with_revoke(
     keyring_backend_kind: AuthKeyringBackendKind,
     auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<bool> {
-    let auth_dot_json = match load_auth_dot_json(
+    let mut grants = Vec::new();
+    let result = logout_all_stores(
         codex_home,
         auth_credentials_store_mode,
         keyring_backend_kind,
-    ) {
-        Ok(auth_dot_json) => auth_dot_json,
-        Err(err) => {
-            tracing::warn!("failed to load stored auth during logout: {err}");
-            None
+        Some(&mut grants),
+    );
+    revoke_removed_grants(&grants, auth_route_config).await;
+    result
+}
+
+async fn revoke_removed_grants(grants: &[AuthDotJson], config: &AuthRouteConfig) {
+    for grant in grants {
+        if let Err(err) = revoke_auth_tokens(Some(grant), config).await {
+            tracing::warn!("failed to revoke auth tokens during logout: {err}");
         }
-    };
-    if let Err(err) = revoke_auth_tokens(auth_dot_json.as_ref(), auth_route_config).await {
-        tracing::warn!("failed to revoke auth tokens during logout: {err}");
     }
-    logout_all_stores(
-        codex_home,
-        auth_credentials_store_mode,
-        keyring_backend_kind,
-    )
 }
 
 /// Store API-key credentials through the selected storage backend.
@@ -1200,11 +1233,16 @@ pub async fn login_with_access_token(
     )
 }
 
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct WorkspaceDenied(String);
+
 fn ensure_auth_workspace_allowed(
     expected_workspace_ids: Option<&[String]>,
     account_id: &str,
 ) -> std::io::Result<()> {
     crate::server::ensure_workspace_account_allowed(expected_workspace_ids, account_id)
+        .map_err(WorkspaceDenied)
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message))
 }
 
@@ -1254,11 +1292,28 @@ pub fn save_auth(
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> std::io::Result<()> {
-    let storage = create_auth_storage(
+    save_auth_with_policy(
+        codex_home,
+        auth,
+        auth_credentials_store_mode,
+        keyring_backend_kind,
+        SavedAccountPolicy::default(),
+    )
+}
+
+pub(crate) fn save_auth_with_policy(
+    codex_home: &Path,
+    auth: &AuthDotJson,
+    auth_credentials_store_mode: AuthCredentialsStoreMode,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    saved_accounts: SavedAccountPolicy,
+) -> std::io::Result<()> {
+    let mut storage = create_auth_storage(
         codex_home.to_path_buf(),
         auth_credentials_store_mode,
         keyring_backend_kind,
     );
+    Arc::make_mut(&mut storage).saved_accounts = saved_accounts;
     let _commit = storage.lock_for_write()?;
     storage.save(auth)
 }
@@ -1338,10 +1393,24 @@ impl AuthConfig {
 
     /// Applies the mode filter to the selected source before hydrating its credentials.
     /// A disallowed stored login or `CODEX_ACCESS_TOKEN` returns no credentials.
-    pub async fn load_auth_with_modes(
+    pub fn load_auth_with_modes(
         &self,
         enable_codex_api_key_env: bool,
         allowed_auth_modes: Option<&[AuthMode]>,
+    ) -> impl std::future::Future<Output = std::io::Result<Option<CodexAuth>>> + Send {
+        self.load_auth_with_cached_auth(
+            enable_codex_api_key_env,
+            allowed_auth_modes,
+            /*cached_auth*/ None,
+        )
+    }
+
+    /// Reloads the selected source, reusing hydrated metadata only for an unchanged credential.
+    pub async fn load_auth_with_cached_auth(
+        &self,
+        enable_codex_api_key_env: bool,
+        allowed_auth_modes: Option<&[AuthMode]>,
+        cached_auth: Option<&CodexAuth>,
     ) -> std::io::Result<Option<CodexAuth>> {
         let allowed_login_methods = self.allowed_login_methods();
         let workspaces = self.effective_chatgpt_workspaces();
@@ -1357,11 +1426,18 @@ impl AuthConfig {
             self.keyring_backend_kind,
             agent_identity_authapi_base_url.as_deref(),
             &self.auth_route_config,
-            /*cached_auth*/ None,
+            cached_auth,
             allowed_auth_modes,
         )
-        .await?;
-        Ok(auth.filter(|auth| self.allows_auth(auth)))
+        .await;
+        if cached_auth.is_some()
+            && let Err(error) = &auth
+            && let Some(cause) = error.get_ref()
+            && cause.is::<WorkspaceDenied>()
+        {
+            return Ok(None);
+        }
+        Ok(auth?.filter(|auth| self.allows_auth(auth)))
     }
 
     fn allowed_login_methods(&self) -> Vec<ForcedLoginMethod> {
@@ -1570,6 +1646,7 @@ fn logout_with_message(
         codex_home,
         auth_credentials_store_mode,
         keyring_backend_kind,
+        /*grants*/ None,
     );
     let error_message = match removal_result {
         Ok(_) => message,
@@ -1582,23 +1659,27 @@ fn logout_all_stores(
     codex_home: &Path,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
+    mut grants: Option<&mut Vec<AuthDotJson>>,
 ) -> std::io::Result<bool> {
     if auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
-        return logout(
+        return logout_store(
             codex_home,
             AuthCredentialsStoreMode::Ephemeral,
             AuthKeyringBackendKind::default(),
+            grants,
         );
     }
-    let removed_ephemeral = logout(
+    let removed_ephemeral = logout_store(
         codex_home,
         AuthCredentialsStoreMode::Ephemeral,
         AuthKeyringBackendKind::default(),
+        grants.as_deref_mut(),
     )?;
-    let removed_managed = logout(
+    let removed_managed = logout_store(
         codex_home,
         auth_credentials_store_mode,
         keyring_backend_kind,
+        grants,
     )?;
     Ok(removed_ephemeral || removed_managed)
 }
@@ -1737,9 +1818,7 @@ async fn load_auth(
 }
 
 // Blocking keyring access must not prevent an async caller's deadline from firing.
-async fn load_stored_auth(
-    storage: Arc<dyn AuthStorageBackend>,
-) -> std::io::Result<Option<AuthDotJson>> {
+async fn load_stored_auth(storage: Arc<CommittedStorage>) -> std::io::Result<Option<AuthDotJson>> {
     let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
     tokio::task::spawn_blocking(move || originator.sync_scope(|| storage.load()))
         .await
@@ -1759,49 +1838,95 @@ fn same_login_for_persistence(expected: &TokenData, stored: &TokenData) -> bool 
 
 // Persist refreshed tokens into auth storage and update last_refresh.
 pub(super) fn persist_tokens(
-    storage: &Arc<dyn AuthStorageBackend>,
+    storage: &Arc<CommittedStorage>,
     expected: &TokenData,
     provenance: Option<AccountOAuthProvenance>,
     id_token: Option<String>,
     access_token: Option<String>,
     refresh_token: Option<String>,
 ) -> std::io::Result<AuthDotJson> {
-    let _commit = storage.lock_for_write()?;
-    let stored = storage.load()?;
-    let mut auth_dot_json = stored.ok_or(std::io::Error::other("Token data is not available."))?;
-    let original = auth_dot_json.clone();
-    if auth_dot_json.resolved_mode() != AuthMode::Chatgpt {
+    let (updated, active) = persist_rotation(
+        storage,
+        expected,
+        provenance,
+        RefreshResponse {
+            id_token,
+            access_token,
+            refresh_token,
+        },
+    )?;
+    if !active {
+        // The token was rotated, but the caller's login is no longer selected.
         return Err(std::io::Error::other(
             "Account credentials changed during refresh.",
         ));
     }
-    if !auth_dot_json.tokens.as_ref().is_some_and(|tokens| {
-        same_login_for_persistence(expected, tokens)
-            && tokens.refresh_token == expected.refresh_token
-            && tokens.access_token == expected.access_token
-    }) {
-        return Err(std::io::Error::other(
-            "Account credentials changed during refresh.",
-        ));
-    }
-    let tokens = auth_dot_json
-        .tokens
-        .as_mut()
-        .ok_or(std::io::Error::other("Token data is not available."))?;
-    tokens.oauth_provenance = provenance
-        .filter(|_| refresh_token.is_some() || tokens.refresh_token == expected.refresh_token);
-    if let Some(id_token) = id_token {
-        tokens.id_token = parse_chatgpt_jwt_claims(&id_token).map_err(std::io::Error::other)?;
-    }
-    if let Some(access_token) = access_token {
-        tokens.access_token = access_token;
-    }
-    if let Some(refresh_token) = refresh_token {
-        tokens.refresh_token = refresh_token;
-    }
-    auth_dot_json.last_refresh = Some(Utc::now());
-    storage.compare_and_save(&original, &auth_dot_json)?;
-    Ok(auth_dot_json)
+    Ok(updated)
+}
+
+fn persist_rotation(
+    storage: &CommittedStorage,
+    expected: &TokenData,
+    provenance: Option<AccountOAuthProvenance>,
+    response: RefreshResponse,
+) -> std::io::Result<(AuthDotJson, bool)> {
+    let matches = |auth: &AuthDotJson| {
+        auth.resolved_mode() == AuthMode::Chatgpt
+            && auth.tokens.as_ref().is_some_and(|tokens| {
+                same_login_for_persistence(expected, tokens)
+                    && tokens.refresh_token == expected.refresh_token
+                    && tokens.access_token == expected.access_token
+            })
+    };
+    storage.rotate_grant(matches, |auth| {
+        let RefreshResponse {
+            id_token,
+            access_token,
+            refresh_token,
+        } = &response;
+        let tokens = auth
+            .tokens
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("Token data is not available."))?;
+        tokens.oauth_provenance = provenance.clone();
+        if let Some(id_token) = id_token {
+            tokens.id_token = parse_chatgpt_jwt_claims(id_token).map_err(std::io::Error::other)?;
+        }
+        if let Some(access_token) = access_token {
+            tokens.access_token.clone_from(access_token);
+        }
+        if let Some(refresh_token) = refresh_token {
+            tokens.refresh_token.clone_from(refresh_token);
+        }
+        auth.last_refresh = Some(Utc::now());
+        Ok(())
+    })
+}
+
+async fn refresh_saved_oauth(
+    auth: &ChatgptAuth,
+    tokens: &TokenData,
+    reason: RefreshReason,
+) -> Result<(RefreshResponse, Option<AccountOAuthProvenance>), RefreshTokenError> {
+    let endpoint = refresh_token_endpoint(tokens.oauth_provenance.as_ref());
+    let client_id = tokens
+        .oauth_provenance
+        .as_ref()
+        .map(|provenance| provenance.client_id.clone())
+        .unwrap_or_else(oauth_client_id);
+    let response = request_chatgpt_token_refresh(
+        tokens.refresh_token.clone(),
+        &endpoint,
+        &client_id,
+        auth.client(),
+        reason,
+    )
+    .await?;
+    let provenance = tokens
+        .oauth_provenance
+        .clone()
+        .filter(|p| endpoint == format!("{}/oauth/token", p.issuer.trim_end_matches('/')));
+    Ok((response, provenance))
 }
 
 // Requests refreshed ChatGPT OAuth tokens from the auth service using a refresh token.
@@ -1985,10 +2110,29 @@ struct AuthReload {
 /// Internal cached auth state.
 #[derive(Clone)]
 struct CachedAuth {
+    saved_accounts: SavedAccountPolicy,
     auth: Option<CodexAuth>,
     /// Permanent refresh failure cached for the current auth snapshot so
     /// later refresh attempts for the same credentials fail fast without network.
     permanent_refresh_failure: Option<AuthScopedRefreshFailure>,
+}
+
+impl CachedAuth {
+    fn new(mut auth: Option<CodexAuth>) -> Self {
+        let saved_accounts = SavedAccountPolicy::default();
+        Self::bind_storage(&mut auth, &saved_accounts);
+        Self {
+            auth,
+            saved_accounts,
+            permanent_refresh_failure: None,
+        }
+    }
+
+    fn bind_storage(auth: &mut Option<CodexAuth>, policy: &SavedAccountPolicy) {
+        if let Some(CodexAuth::Chatgpt(auth)) = auth {
+            Arc::make_mut(&mut auth.storage).saved_accounts = policy.clone();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2422,6 +2566,11 @@ pub struct AuthRuntimeConfig {
     pub auth_route_config: AuthRouteConfig,
 }
 
+enum NetworkPolicyOwnership {
+    Primary,
+    Shared,
+}
+
 impl Debug for AuthManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthManager")
@@ -2497,6 +2646,16 @@ impl AuthManager {
         .await
     }
 
+    /// Explicit CLI logout targets the local store even when the host supplies a workload identity.
+    pub async fn for_local_logout(config: AuthConfig) -> Arc<Self> {
+        Arc::new(
+            Self::new_from_auth_config(
+                config, /*enable_codex_api_key_env*/ false, /*allowed_auth_modes*/ None,
+            )
+            .await,
+        )
+    }
+
     async fn new_from_auth_config(
         auth_config: AuthConfig,
         enable_codex_api_key_env: bool,
@@ -2522,10 +2681,7 @@ impl AuthManager {
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
         Self {
             codex_home,
-            inner: RwLock::new(CachedAuth {
-                auth: managed_auth,
-                permanent_refresh_failure: None,
-            }),
+            inner: RwLock::new(CachedAuth::new(managed_auth)),
             auth_change_tx,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
@@ -2597,10 +2753,7 @@ impl AuthManager {
         runtime: AuthRuntimeConfig,
         owns_network_policy: bool,
     ) -> Arc<Self> {
-        let cached = CachedAuth {
-            auth,
-            permanent_refresh_failure: None,
-        };
+        let cached = CachedAuth::new(auth);
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
 
         Arc::new(Self {
@@ -2635,10 +2788,7 @@ impl AuthManager {
 
     /// Create an AuthManager with a specific CodexAuth and codex home, for testing only.
     pub fn from_auth_for_testing_with_home(auth: CodexAuth, codex_home: PathBuf) -> Arc<Self> {
-        let cached = CachedAuth {
-            auth: Some(auth),
-            permanent_refresh_failure: None,
-        };
+        let cached = CachedAuth::new(Some(auth));
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
         Arc::new(Self {
             codex_home,
@@ -2672,10 +2822,7 @@ impl AuthManager {
         auth: CodexAuth,
         agent_identity_authapi_base_url: String,
     ) -> Arc<Self> {
-        let cached = CachedAuth {
-            auth: Some(auth),
-            permanent_refresh_failure: None,
-        };
+        let cached = CachedAuth::new(Some(auth));
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
         Arc::new(Self {
             codex_home: PathBuf::from("non-existent"),
@@ -2720,10 +2867,7 @@ impl AuthManager {
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
         Arc::new(Self {
             codex_home: PathBuf::from("non-existent"),
-            inner: RwLock::new(CachedAuth {
-                auth: None,
-                permanent_refresh_failure: None,
-            }),
+            inner: RwLock::new(CachedAuth::new(/*auth*/ None)),
             auth_change_tx,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
@@ -3138,9 +3282,15 @@ impl AuthManager {
             self.keyring_backend_kind,
         );
         let _commit = storage.lock_for_write()?;
+        let _storage_lock = storage.lock()?;
         if storage.load()?.as_ref() != Some(expected_snapshot.as_auth_dot_json()) {
             return Err(std::io::Error::other(
                 "persisted auth changed during bootstrap",
+            ));
+        }
+        if !storage.safe_to_auto_logout()? {
+            return Err(std::io::Error::other(
+                "saved native sessions changed during bootstrap",
             ));
         }
         let mut guard = self
@@ -3150,7 +3300,7 @@ impl AuthManager {
         if self.auth_change_state_tx.borrow().generation != expected_generation {
             return Err(std::io::Error::other("auth changed during bootstrap"));
         }
-        storage.delete()?;
+        storage.delete_locked()?;
         self.set_cached_auth_locked(&mut guard, None);
         Ok(())
     }
@@ -3159,11 +3309,12 @@ impl AuthManager {
         &self,
         new_auth: CodexAuth,
         snapshot: &AuthTransitionSnapshot,
-        storage: &dyn AuthStorageBackend,
+        storage: &CommittedStorage,
         expected_generation: u64,
         expected_source: Option<&AuthDotJson>,
     ) -> std::io::Result<bool> {
         let _commit = storage.lock_for_write()?;
+        let _storage_lock = storage.lock()?;
         let stored = storage.load_account_grant()?;
         match (expected_source, stored) {
             (Some(expected), Some(stored)) if &stored == expected => {}
@@ -3183,7 +3334,7 @@ impl AuthManager {
         }
         self.validate_transition_policy(&new_auth)?;
         storage
-            .save(snapshot.as_auth_dot_json())
+            .save_transition_locked(snapshot.as_auth_dot_json())
             .map_err(|_| std::io::Error::other("managed auth snapshot could not be persisted"))?;
         let changed = !Self::auths_equal_for_refresh(guard.auth.as_ref(), Some(&new_auth));
         self.set_cached_auth_locked(&mut guard, Some(new_auth));
@@ -3248,6 +3399,12 @@ impl AuthManager {
                 .as_ref()
                 == Some(tokens)
         }))
+    }
+
+    /// Whether cached auth needs a proactive refresh.
+    pub fn needs_proactive_refresh(&self) -> bool {
+        self.auth_cached()
+            .is_some_and(|auth| Self::proactive_refresh_reason(&auth).is_some())
     }
 
     /// Current cached auth (clone). May be `None` if not logged in or load failed.
@@ -3706,7 +3863,15 @@ impl AuthManager {
             .map_err(RefreshTokenError::Transient)
     }
 
-    async fn try_load_managed_auth(
+    // Keep managed credential loading out of each caller's async state machine.
+    fn try_load_managed_auth<'a>(
+        &'a self,
+        cached_auth: Option<&'a CodexAuth>,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<Option<CodexAuth>>> + Send + 'a>> {
+        Box::pin(self.try_load_managed_auth_impl(cached_auth))
+    }
+
+    async fn try_load_managed_auth_impl(
         &self,
         cached_auth: Option<&CodexAuth>,
     ) -> std::io::Result<Option<CodexAuth>> {
@@ -3778,7 +3943,18 @@ impl AuthManager {
         }
     }
 
-    fn set_cached_auth_locked(&self, guard: &mut CachedAuth, new_auth: Option<CodexAuth>) -> bool {
+    pub fn saved_account_policy(&self) -> SavedAccountPolicy {
+        self.inner
+            .read()
+            .map(|cache| cache.saved_accounts.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_cached_auth_locked(
+        &self,
+        guard: &mut CachedAuth,
+        mut new_auth: Option<CodexAuth>,
+    ) -> bool {
         let previous = guard.auth.as_ref();
         let changed = !AuthManager::auths_equal(previous, new_auth.as_ref());
         let auth_changed_for_refresh = !Self::auths_equal_for_refresh(previous, new_auth.as_ref());
@@ -3786,6 +3962,18 @@ impl AuthManager {
         let source_changed =
             auth_changed_for_refresh && !super::source::same_source(previous, new_auth.as_ref());
         let login_changed = auth_changed_for_refresh && !same_login(previous, new_auth.as_ref());
+        let managed_login_changed = matches!(previous, Some(CodexAuth::Chatgpt(_)))
+            != matches!(new_auth.as_ref(), Some(CodexAuth::Chatgpt(_)));
+        if managed_login_changed
+            || (owner_changed
+                && previous.and_then(CodexAuth::get_chatgpt_user_id)
+                    != new_auth.as_ref().and_then(CodexAuth::get_chatgpt_user_id))
+        {
+            // A different user or sign-in method must not inherit the previous assignment.
+            guard.saved_accounts.clear();
+            guard.saved_accounts = SavedAccountPolicy::default();
+        }
+        CachedAuth::bind_storage(&mut new_auth, &guard.saved_accounts);
         if owner_changed && self.owns_network_policy {
             self.auth_route_config
                 .application_network_policy()
@@ -3827,6 +4015,19 @@ impl AuthManager {
             ));
         }
         self.install_external_auth(external_auth).await
+    }
+
+    async fn with_initial_external_auth(
+        mut self,
+        external_auth: Arc<dyn ExternalAuth>,
+    ) -> Result<Self, RefreshTokenError> {
+        // Hydrate startup credentials before this manager is shared. Initial WIF
+        // selection must not revoke policy composed for those credentials.
+        let owns_network_policy = self.owns_network_policy;
+        self.owns_network_policy = false;
+        self.install_external_auth(external_auth).await?;
+        self.owns_network_policy = owns_network_policy;
+        Ok(self)
     }
 
     async fn install_external_auth(
@@ -3906,6 +4107,27 @@ impl AuthManager {
         self.workload_identity_selected
     }
 
+    /// Returns cached workload identity account details without refreshing credentials.
+    pub fn workload_identity_account(&self) -> Option<WorkloadIdentityAccount> {
+        if !self.is_workload_identity_selected() {
+            return None;
+        }
+
+        let auth = self.auth_cached()?;
+        if let Some(metadata) = auth.api_workload_identity() {
+            return Some(WorkloadIdentityAccount::Api {
+                service_account_id: metadata.user_id.clone(),
+                project_id: metadata.api_project_id.clone(),
+            });
+        }
+
+        Some(WorkloadIdentityAccount::Chatgpt {
+            principal_id: auth.get_chatgpt_user_id()?,
+            workspace_id: auth.get_account_id()?,
+            email: auth.get_account_email(),
+        })
+    }
+
     pub fn is_external_chatgpt_auth_active(&self) -> bool {
         self.auth_cached()
             .as_ref()
@@ -3965,6 +4187,21 @@ impl AuthManager {
             auth_config,
             enable_codex_api_key_env,
             /*allowed_auth_modes*/ None,
+            NetworkPolicyOwnership::Primary,
+        )
+        .await
+    }
+
+    /// Loads local credentials without taking ownership of application network policy.
+    /// The primary account owner must invalidate and republish policy on account changes.
+    pub async fn shared_for_auxiliary_client(
+        auth_config: AuthConfig,
+    ) -> Result<Arc<Self>, AuthManagerInitializationError> {
+        Self::shared_from_auth_config_with_modes(
+            auth_config,
+            /*enable_codex_api_key_env*/ false,
+            /*allowed_auth_modes*/ None,
+            NetworkPolicyOwnership::Shared,
         )
         .await
     }
@@ -3993,6 +4230,7 @@ impl AuthManager {
             auth_config,
             enable_codex_api_key_env,
             Some(allowed_auth_modes),
+            NetworkPolicyOwnership::Primary,
         )
         .await
     }
@@ -4001,19 +4239,21 @@ impl AuthManager {
         auth_config: AuthConfig,
         enable_codex_api_key_env: bool,
         allowed_auth_modes: Option<Vec<AuthMode>>,
+        network_policy_ownership: NetworkPolicyOwnership,
     ) -> Result<Arc<Self>, AuthManagerInitializationError> {
         let external_auth = WorkloadIdentityExternalAuth::from_process_config(&auth_config)?;
         let mut manager =
             Self::new_from_auth_config(auth_config, enable_codex_api_key_env, allowed_auth_modes)
                 .await;
+        manager.owns_network_policy =
+            matches!(network_policy_ownership, NetworkPolicyOwnership::Primary);
         manager.workload_identity_selected = external_auth.is_some();
-        let manager = Arc::new(manager);
         if let Some(external_auth) = external_auth {
-            manager
-                .install_external_auth(Arc::new(external_auth))
+            manager = manager
+                .with_initial_external_auth(Arc::new(external_auth))
                 .await?;
         }
-        Ok(manager)
+        Ok(Arc::new(manager))
     }
 
     pub fn unauthorized_recovery(self: &Arc<Self>) -> UnauthorizedRecovery {
@@ -4233,12 +4473,8 @@ impl AuthManager {
                             "Token data is not available.",
                         ))
                     })?;
-                    Box::pin(self.refresh_and_persist_chatgpt_token(
-                        chatgpt_auth,
-                        token_data,
-                        reason,
-                    ))
-                    .await
+                    self.refresh_and_persist_chatgpt_token(chatgpt_auth, token_data, reason)
+                        .await
                 }
                 Some(
                     CodexAuth::ApiKey(_)
@@ -4270,6 +4506,7 @@ impl AuthManager {
             &self.codex_home,
             self.auth_credentials_store_mode,
             self.keyring_backend_kind,
+            /*grants*/ None,
         )?;
         // Always reload to clear cached auth, even if no stored credentials were present.
         self.invalidate_pending_auth_reads();
@@ -4279,24 +4516,44 @@ impl AuthManager {
     }
 
     pub async fn logout_with_revoke(&self) -> std::io::Result<bool> {
+        self.logout_with_inactive_accounts(Vec::new()).await
+    }
+
+    /// Full logout after enterprise policy lookup. Refreshing the active login during
+    /// lookup can remove inactive credentials from a store with switching disabled.
+    pub async fn logout_with_inactive_accounts(
+        &self,
+        inactive: Vec<CodexAuth>,
+    ) -> std::io::Result<bool> {
         self.ensure_logout_allowed()?;
-        let auth_dot_json = self
+        let cached_auth = self
             .auth_cached()
             .and_then(|auth| auth.get_current_auth_json());
-        if let Err(err) = revoke_auth_tokens(auth_dot_json.as_ref(), &self.auth_route_config).await
-        {
-            tracing::warn!("failed to revoke auth tokens during logout: {err}");
-        }
+        let mut grants = Vec::new();
         let result = logout_all_stores(
             &self.codex_home,
             self.auth_credentials_store_mode,
             self.keyring_backend_kind,
-        )?;
+            Some(&mut grants),
+        );
+        if let Err(error) = result {
+            revoke_removed_grants(&grants, &self.auth_route_config).await;
+            return Err(error);
+        }
+        for auth in inactive {
+            if let Some(credential) = auth.get_current_auth_json() {
+                super::revoke::collect_logout_grant(&mut grants, &credential);
+            }
+        }
+        if let Some(cached_auth) = cached_auth.as_ref() {
+            super::revoke::collect_logout_grant(&mut grants, cached_auth);
+        }
         // Always reload to clear cached auth, even if no stored credentials were present.
         self.invalidate_pending_auth_reads();
         self.clear_external_auth();
         self.reload().await;
-        Ok(result)
+        revoke_removed_grants(&grants, &self.auth_route_config).await;
+        result
     }
 
     fn ensure_logout_allowed(&self) -> std::io::Result<()> {
@@ -4406,41 +4663,31 @@ impl AuthManager {
         .map_err(|error| external_auth.classify_error(std::io::Error::other(error)))
     }
 
+    // Erase the future's type so callers share the code that polls it.
+    fn refresh_and_persist_chatgpt_token<'a>(
+        &'a self,
+        auth: &'a ChatgptAuth,
+        tokens: TokenData,
+        reason: RefreshReason,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RefreshTokenError>> + Send + 'a>> {
+        Box::pin(self.refresh_and_persist_chatgpt_token_impl(auth, tokens, reason))
+    }
+
     // Refreshes ChatGPT OAuth tokens, persists the updated auth state, and
     // reloads the in-memory cache so callers immediately observe new tokens.
-    async fn refresh_and_persist_chatgpt_token(
+    async fn refresh_and_persist_chatgpt_token_impl(
         &self,
         auth: &ChatgptAuth,
         tokens: TokenData,
         reason: RefreshReason,
     ) -> Result<(), RefreshTokenError> {
-        let endpoint = refresh_token_endpoint(tokens.oauth_provenance.as_ref());
-        let client_id = tokens
-            .oauth_provenance
-            .as_ref()
-            .map(|provenance| provenance.client_id.clone())
-            .unwrap_or_else(oauth_client_id);
         let previous_unsettled = self
             .unsettled_chatgpt_refresh
             .lock()
             .map_err(|_| std::io::Error::other("Refresh progress is unavailable."))?
             .replace(tokens.clone());
         let result: Result<(), RefreshTokenError> = async {
-            let refresh_response = request_chatgpt_token_refresh(
-                tokens.refresh_token.clone(),
-                &endpoint,
-                &client_id,
-                auth.client(),
-                reason,
-            )
-            .await?;
-
-            // An explicit override may send refresh to another authority. Retain provenance
-            // only when the endpoint used by this request matches the recorded issuer.
-            let provenance = tokens.oauth_provenance.clone().filter(|provenance| {
-                endpoint == format!("{}/oauth/token", provenance.issuer.trim_end_matches('/'))
-            });
-
+            let (refresh_response, provenance) = refresh_saved_oauth(auth, &tokens, reason).await?;
             let storage = Arc::clone(auth.storage());
             let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
             tokio::task::spawn_blocking(move || {

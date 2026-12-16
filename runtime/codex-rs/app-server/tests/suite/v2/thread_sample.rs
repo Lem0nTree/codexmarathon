@@ -1,5 +1,8 @@
 //! Exercises sampling through JSON-RPC, including cache identity and cleanup.
 
+#[path = "thread_sample_daybreak.rs"]
+mod daybreak;
+
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
@@ -16,6 +19,7 @@ use codex_app_server_protocol::ThreadLoadedListResponse;
 use codex_app_server_protocol::ThreadSampleCancelResponse;
 use codex_app_server_protocol::ThreadSampleParams;
 use codex_app_server_protocol::ThreadSampleResponse;
+use codex_app_server_protocol::ThreadSampleTextDeltaNotification;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::TurnCompletedNotification;
@@ -45,16 +49,15 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_case::test_case;
 use test_case::test_matrix;
-use tokio::sync::Notify;
 use tokio::time::timeout;
 use wiremock::ResponseTemplate;
 
 const WAIT: Duration = Duration::from_secs(40);
+const SAMPLE_MODEL: &str = "gpt-5.4-mini";
 
 async fn client(
     home: &TempDir,
@@ -89,10 +92,13 @@ async fn client_with_effort_updates(
         name: "Fast".to_string(),
         description: "Priority processing.".to_string(),
     }];
+    let mut sample_model = model.clone();
+    sample_model.slug = SAMPLE_MODEL.to_string();
+    sample_model.supports_reasoning_effort_updates = false;
     let catalog = home.path().join("catalog.json");
     std::fs::write(
         &catalog,
-        serde_json::to_string(&json!({"models": [model]}))?,
+        serde_json::to_string(&json!({"models": [model, sample_model]}))?,
     )?;
     let mut config = MockResponsesConfig::new(&server.uri()).with_model("gpt-5.4").with_provider_name("OpenAI")
         .with_root_config(&format!("model_catalog_json = {}\nmodel_reasoning_effort = \"high\"\nmodel_post_turn_compact_threshold_percent = 0", serde_json::to_string(&catalog)?));
@@ -134,12 +140,25 @@ fn comparable_request(body: Value) -> Value {
 
 async fn sample(
     client: &mut TestAppServer,
-    params: ThreadSampleParams,
+    params: impl serde::Serialize,
 ) -> Result<ThreadSampleResponse> {
     let id = client
         .send_raw_request("thread/sample", Some(serde_json::to_value(params)?))
         .await?;
     timeout(WAIT, client.read_response(id)).await?
+}
+
+async fn assert_sample_delta(client: &mut TestAppServer, id: i64, delta: &str) -> Result<()> {
+    let notification: ThreadSampleTextDeltaNotification =
+        timeout(WAIT, client.read_notification("thread/sample/textDelta")).await??;
+    assert_eq!(
+        notification,
+        ThreadSampleTextDeltaNotification {
+            request_id: RequestId::Integer(id),
+            delta: delta.to_string(),
+        }
+    );
+    Ok(())
 }
 
 async fn ready_parent(
@@ -171,6 +190,92 @@ async fn prediction_fork(client: &mut TestAppServer, parent: &str) -> Result<Str
         .await?;
     let fork: ThreadForkResponse = timeout(WAIT, client.read_response(id)).await??;
     Ok(fork.thread.id)
+}
+
+#[tokio::test]
+async fn sample_model_override_is_local_to_the_sample() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        ["parent", "override", "inherited", "follow-up"]
+            .map(|id| {
+                responses::sse(vec![
+                    responses::ev_assistant_message(id, "Ready."),
+                    responses::ev_completed(id),
+                ])
+            })
+            .to_vec(),
+    )
+    .await;
+    let home = TempDir::new()?;
+    let mut client = client(&home, &server, /*overrides*/ true).await?;
+    let (thread_id, turn_id) = ready_parent(&mut client, ThreadStartParams::default()).await?;
+
+    let result = sample(
+        &mut client,
+        ThreadSampleParams {
+            thread_id: thread_id.clone(),
+            expected_turn_id: turn_id.clone(),
+            prompt: "Predict the next message.".to_string(),
+            model: Some(SAMPLE_MODEL.to_string()),
+            effort: Some(ReasoningEffort::Medium),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(result.text.as_deref(), Some("Ready."));
+
+    let request_id = client
+        .send_raw_request(
+            "thread/sample",
+            Some(json!({
+                "threadId": thread_id,
+                "expectedTurnId": turn_id,
+                "prompt": "Predict with inherited settings.",
+            })),
+        )
+        .await?;
+    let _: ThreadSampleResponse = timeout(WAIT, client.read_response(request_id)).await??;
+    client
+        .start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id,
+            input: input("Follow-up"),
+            ..Default::default()
+        })
+        .await?;
+
+    let requests = mock.requests();
+    let models: Vec<_> = requests
+        .iter()
+        .map(|request| request.body_json()["model"].clone())
+        .collect();
+    assert_eq!(
+        models,
+        ["gpt-5.4", SAMPLE_MODEL, "gpt-5.4", "gpt-5.4"].map(|model| json!(model)),
+    );
+    assert_eq!(
+        requests[1].body_json()["reasoning"]["effort"],
+        json!("high")
+    );
+    let announcement = requests[1]
+        .message_input_texts("developer")
+        .into_iter()
+        .find(|text| text.starts_with("<model_instructions>"))
+        .expect("sample model announcement");
+    insta::assert_snapshot!(announcement, @"
+    <model_instructions>
+    The current model is gpt-5.4-mini.
+    </model_instructions>
+    ");
+    assert!(
+        !requests[2].body_contains_text("<model_instructions>")
+            && !requests[2].body_contains_text("<model_switch>"),
+        "sample without a model override should not announce a model switch"
+    );
+    assert!(requests[1].body_contains_text("Initial turn"));
+    assert!(requests[1].body_contains_text("Predict the next message."));
+    assert!(!requests[3].body_contains_text("Predict the next message."));
+    Ok(())
 }
 
 #[test_matrix(
@@ -238,6 +343,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
                 name: "parent_tool".to_string(),
                 description: "The parent's client-provided tool description.".to_string(),
                 input_schema: json!({"type":"object","properties":{}}),
+                output_schema: None,
                 defer_loading: false,
             })]),
             config: Some(std::collections::HashMap::from([
@@ -493,6 +599,10 @@ async fn sample_in_progress_turn_uses_captured_history(
         }]);
     }
     let child_request_index = streams.len() + 1;
+    let mut commentary = responses::ev_message_item_added("commentary", "");
+    commentary["item"]["phase"] = json!("commentary");
+    let mut commentary_done = responses::ev_assistant_message("commentary", "Progress");
+    commentary_done["item"]["phase"] = json!("commentary");
     streams.extend([
         vec![StreamingSseChunk {
             gate: None,
@@ -501,13 +611,28 @@ async fn sample_in_progress_turn_uses_captured_history(
                 responses::ev_completed("parent"),
             ]),
         }],
-        vec![StreamingSseChunk {
-            gate: Some(sample_gate),
-            body: responses::sse(vec![
-                responses::ev_assistant_message("prediction", "Continue"),
-                responses::ev_completed("sample"),
-            ]),
-        }],
+        vec![
+            StreamingSseChunk {
+                gate: None,
+                body: responses::sse(vec![
+                    commentary,
+                    responses::ev_output_text_delta("Progress"),
+                    commentary_done,
+                    responses::ev_reasoning_summary_text_delta("Summary"),
+                    responses::ev_message_item_added("prediction", "Con"),
+                    responses::ev_output_text_delta("tinu"),
+                ]),
+            },
+            StreamingSseChunk {
+                gate: Some(sample_gate),
+                body: responses::sse(vec![
+                    responses::ev_output_text_delta("e"),
+                    responses::ev_assistant_message("prediction", "Continue"),
+                    responses::ev_assistant_message("suffix", "!"),
+                    responses::ev_completed("sample"),
+                ]),
+            },
+        ],
         vec![StreamingSseChunk {
             gate: None,
             body: responses::sse(vec![responses::ev_completed("parent-done")]),
@@ -531,6 +656,7 @@ async fn sample_in_progress_turn_uses_captured_history(
                 name: "parent_tool".to_string(),
                 description: "Wait for the client.".to_string(),
                 input_schema: json!({"type":"object","properties":{}}),
+                output_schema: None,
                 defer_loading: false,
             })]),
             ..Default::default()
@@ -556,11 +682,12 @@ async fn sample_in_progress_turn_uses_captured_history(
             "thread/sample",
             Some(json!({
                 "threadId": parent, "expectedTurnId": started.turn.id,
-                "allowInProgressTurn": true, "prompt": "Predict"
+                "allowInProgressTurn": true, "prompt": "Predict", "stream": true
             })),
         )
         .await?;
-    timeout(WAIT, server.wait_for_request_count(child_request_index + 1)).await?;
+    assert_sample_delta(&mut client, sample_id, "Con").await?;
+    assert_sample_delta(&mut client, sample_id, "tinu").await?;
     // Finish the parent after the child has captured the pending call.
     client
         .send_response(
@@ -637,7 +764,17 @@ async fn sample_in_progress_turn_uses_captured_history(
     release_sample.send(()).expect("sample stream waiting");
     let response: ThreadSampleResponse = timeout(WAIT, client.read_response(sample_id)).await??;
     assert_eq!(response.source_turn_id, started.turn.id);
-    assert_eq!(response.text.as_deref(), Some("Continue"));
+    assert_eq!(response.text.as_deref(), Some("Continue!"));
+    assert_eq!(
+        client
+            .pending_notification_methods()
+            .iter()
+            .filter(|method| *method == "thread/sample/textDelta")
+            .count(),
+        2
+    );
+    assert_sample_delta(&mut client, sample_id, "e").await?;
+    assert_sample_delta(&mut client, sample_id, "!").await?;
     Ok(())
 }
 
@@ -938,8 +1075,10 @@ async fn sample_skips_inherited_stop_hooks() -> Result<()> {
     Ok(())
 }
 
+#[test_case(false; "buffered")]
+#[test_case(true; "streaming")]
 #[tokio::test]
-async fn sample_returns_null_for_custom_tool_calls() -> Result<()> {
+async fn sample_returns_null_for_custom_tool_calls(stream: bool) -> Result<()> {
     let server = responses::start_mock_server().await;
     let mut tool = responses::ev_custom_tool_call(
         "call",
@@ -963,16 +1102,19 @@ async fn sample_returns_null_for_custom_tool_calls() -> Result<()> {
     let home = TempDir::new()?;
     let mut client = client(&home, &server, /*overrides*/ true).await?;
     let (parent_id, turn_id) = ready_parent(&mut client, ThreadStartParams::default()).await?;
-    let response = sample(
-        &mut client,
-        ThreadSampleParams {
-            thread_id: parent_id.clone(),
-            expected_turn_id: turn_id.clone(),
-            prompt: "Call the tool".to_string(),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let id = client
+        .send_raw_request(
+            "thread/sample",
+            Some(serde_json::to_value(ThreadSampleParams {
+                thread_id: parent_id.clone(),
+                expected_turn_id: turn_id.clone(),
+                prompt: "Call the tool".to_string(),
+                stream,
+                ..Default::default()
+            })?),
+        )
+        .await?;
+    let response: ThreadSampleResponse = timeout(WAIT, client.read_response(id)).await??;
     assert_eq!(
         response,
         ThreadSampleResponse {
@@ -984,6 +1126,18 @@ async fn sample_returns_null_for_custom_tool_calls() -> Result<()> {
             output_tokens: Some(5),
         }
     );
+    let method = "thread/sample/textDelta";
+    assert_eq!(
+        client
+            .pending_notification_methods()
+            .iter()
+            .filter(|name| *name == method)
+            .count(),
+        usize::from(stream)
+    );
+    if stream {
+        assert_sample_delta(&mut client, id, "Discard this partial answer").await?;
+    }
     assert_eq!(mock.requests().len(), 2);
     let id = client
         .send_raw_request("thread/loaded/list", Some(json!({})))
@@ -1187,17 +1341,9 @@ async fn sample_wait_keeps_parent_responsive_and_reclaims_child(stop: SampleStop
     let home = TempDir::new()?;
     let mut client = client(&home, &server, /*overrides*/ true).await?;
     let (parent_id, turn_id) = ready_parent(&mut client, ThreadStartParams::default()).await?;
-    let arrived = Arc::new(Notify::new());
-    let notify = Arc::clone(&arrived);
-    let mock = responses::mount_response_once_match(
+    let mock = responses::mount_response_once(
         &server,
-        move |_: &wiremock::Request| {
-            notify.notify_one();
-            true
-        },
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_string(responses::sse(vec![responses::ev_completed("delayed")]))
+        responses::sse_response(responses::sse(vec![responses::ev_completed("delayed")]))
             .set_delay(Duration::from_secs(60)),
     )
     .await;
@@ -1205,12 +1351,13 @@ async fn sample_wait_keeps_parent_responsive_and_reclaims_child(stop: SampleStop
         thread_id: parent_id.clone(),
         expected_turn_id: turn_id,
         prompt: "Predict".to_string(),
+        stream: true,
         ..Default::default()
     };
     let sample_id = client
         .send_raw_request("thread/sample", Some(serde_json::to_value(&params)?))
         .await?;
-    timeout(WAIT, arrived.notified()).await?;
+    timeout(WAIT, mock.wait_for_request(/*index*/ 0)).await?;
     responses::mount_sse_once(
         &server,
         responses::sse(vec![responses::ev_completed("next-parent-turn")]),
@@ -1319,13 +1466,7 @@ async fn sample_rejects_invalid_sources_and_prompts() -> Result<()> {
             "Predict".to_string(),
             "latest finished turn",
         ),
-        (parent.clone(), turn.clone(), String::new(), "prompt"),
-        (
-            parent.clone(),
-            turn.clone(),
-            "x".repeat(4_001),
-            "at most 4000 bytes",
-        ),
+        (parent, turn, String::new(), "prompt"),
     ] {
         let id = client
             .send_raw_request(

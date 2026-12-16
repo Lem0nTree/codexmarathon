@@ -36,6 +36,7 @@ use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
 use codex_utils_absolute_path::test_support::PathExt;
+use codex_utils_path_uri::LegacyAppPathString;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
@@ -178,7 +179,7 @@ async fn prediction_forks_do_not_auto_compact(
         })))
     };
     assert_eq!(comparable(1), comparable(4));
-    assert!(requests[1].body_contains_text("Retain this skill metadata"));
+    assert!(requests[1].body_contains_text("- cache-test: (file: "));
     assert!(requests[2].body_contains_text("Remember the original context."));
     assert!(requests[3].body_contains_text("Remember the original context."));
     assert!(requests[5].body_contains_text(COMPACT_PROMPT));
@@ -604,7 +605,10 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
     assert_eq!(
         (cwd.as_path(), runtime_workspace_roots),
-        (updated_cwd.path(), updated_roots)
+        (
+            updated_cwd.path(),
+            LegacyAppPathString::from_abs_paths(&updated_roots)
+        )
     );
 
     Ok(())

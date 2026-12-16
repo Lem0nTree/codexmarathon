@@ -175,6 +175,7 @@ pub struct CloudConfigBundleLoadError {
     code: CloudConfigBundleLoadErrorCode,
     message: String,
     status_code: Option<u16>,
+    login_required: bool,
 }
 
 impl CloudConfigBundleLoadError {
@@ -187,7 +188,24 @@ impl CloudConfigBundleLoadError {
             code,
             message: message.into(),
             status_code,
+            login_required: false,
         }
+    }
+
+    pub fn login_required(message: impl Into<String>) -> Self {
+        Self {
+            login_required: true,
+            ..Self::new(
+                CloudConfigBundleLoadErrorCode::Auth,
+                /*status_code*/ None,
+                message,
+            )
+        }
+    }
+
+    pub fn requires_login(&self) -> bool {
+        self.login_required
+            || (self.code == CloudConfigBundleLoadErrorCode::Auth && self.status_code == Some(401))
     }
 
     pub fn code(&self) -> CloudConfigBundleLoadErrorCode {
@@ -385,12 +403,37 @@ pub struct CloudConfigBundleBindingGuard<'a> {
 pub struct CloudConfigBundlePolicyChanges(watch::Receiver<CloudConfigBundlePolicyState>);
 
 impl CloudConfigBundlePolicyChanges {
-    pub fn is_active(&self) -> bool {
-        self.0.borrow().phase == CloudConfigBundlePolicyPhase::Active
+    /// Deliver the current active policy once, then wait for a new activation on retry.
+    pub async fn wait_until_active(&mut self) -> Result<(), watch::error::RecvError> {
+        loop {
+            self.0.changed().await?;
+            if self.0.borrow_and_update().phase == CloudConfigBundlePolicyPhase::Active {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Keep runtime discovery with the policy it authenticated, even in frozen snapshots.
+#[derive(Clone)]
+pub enum BundleConfigServer {
+    Configured(crate::ConfigServer),
+    Resolved(Arc<crate::ConfigServerResolution>),
+}
+
+impl BundleConfigServer {
+    pub fn configured(&self) -> &crate::ConfigServer {
+        match self {
+            Self::Configured(server) => server,
+            Self::Resolved(resolution) => &resolution.configured,
+        }
     }
 
-    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
-        self.0.changed().await
+    pub fn resolution(&self) -> Option<&crate::ConfigServerResolution> {
+        match self {
+            Self::Configured(_) => None,
+            Self::Resolved(resolution) => Some(resolution),
+        }
     }
 }
 
@@ -398,7 +441,7 @@ impl CloudConfigBundlePolicyChanges {
 pub struct CloudConfigBundleSnapshot {
     pub bundle: Result<Option<CloudConfigBundle>, CloudConfigBundleLoadError>,
     pub binding: Option<CloudConfigBundleBinding>,
-    pub config_server: Option<crate::ConfigServer>,
+    pub config_server: Option<BundleConfigServer>,
 }
 
 type CloudConfigBundleSnapshotGetter =
@@ -409,7 +452,7 @@ pub struct CloudConfigBundleLoader {
     getter: Arc<CloudConfigBundleGetter>,
     snapshot_getter: Option<Arc<CloudConfigBundleSnapshotGetter>>,
     ema_policy: Option<CloudConfigBundlePolicy>,
-    config_server: Option<crate::ConfigServer>,
+    config_server: Option<BundleConfigServer>,
 }
 
 impl CloudConfigBundleLoader {
@@ -477,25 +520,41 @@ impl CloudConfigBundleLoader {
                 config_server: None,
             },
         };
-        if snapshot.bundle.is_ok() && self.config_server.is_some() {
+        if snapshot.bundle.is_ok() && snapshot.config_server.is_none() {
             snapshot.config_server = self.config_server.clone();
         }
         snapshot
     }
 
     pub fn with_config_server(mut self, service_config: crate::ConfigServer) -> Self {
-        self.config_server = Some(service_config);
+        self.config_server = Some(BundleConfigServer::Configured(service_config));
         self
     }
 
+    pub fn with_config_server_resolution(
+        mut self,
+        resolution: crate::ConfigServerResolution,
+    ) -> Self {
+        self.config_server = Some(BundleConfigServer::Resolved(Arc::new(resolution)));
+        self
+    }
+
+    /// Successful discovery, including anonymous configuration, for the retained loader.
+    pub fn config_server_resolution(&self) -> Option<&crate::ConfigServerResolution> {
+        self.config_server.as_ref()?.resolution()
+    }
+
     pub fn config_server(&self) -> Option<&crate::ConfigServer> {
-        self.config_server.as_ref()
+        self.config_server
+            .as_ref()
+            .map(BundleConfigServer::configured)
     }
 
     pub fn ema_policy_changes(&self) -> Option<CloudConfigBundlePolicyChanges> {
-        self.ema_policy
-            .as_ref()
-            .map(|policy| CloudConfigBundlePolicyChanges(policy.0.subscribe()))
+        let mut changes = self.ema_policy.as_ref()?.0.subscribe();
+        // Discovery may have completed between startup and subscription.
+        changes.mark_changed();
+        Some(CloudConfigBundlePolicyChanges(changes))
     }
 
     /// Stops new EMA admission from this owner without changing generic loader behavior.

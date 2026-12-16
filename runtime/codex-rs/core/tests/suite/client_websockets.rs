@@ -12,8 +12,11 @@ use codex_core::X_CODEX_ROUTING_HINT_HEADER;
 use codex_core::X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER;
 use codex_core::test_support::EmptyUserInstructionsProvider;
 use codex_core::test_support::with_parent_turn;
+use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ModelRequestContributor;
+use codex_extension_api::ThreadLifecycleContributor;
+use codex_extension_api::ThreadReattachInput;
 use codex_features::Feature;
 use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthManager;
@@ -81,11 +84,16 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing_test::traced_test;
 
 #[path = "client_websockets_runtime_auth.rs"]
 mod runtime_auth_tests;
+
+#[path = "client_websockets_catalog_etag.rs"]
+mod catalog_etag_tests;
 
 const MODEL: &str = "gpt-5.4";
 const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
@@ -307,6 +315,10 @@ async fn responses_websocket_streams_request() {
         Some(harness.thread_id.to_string())
     );
     assert_eq!(
+        handshake.header("x-codex-exclude-stream-fields").as_deref(),
+        Some("delta.sequence_number,reasoning.added.encrypted_content")
+    );
+    assert_eq!(
         handshake.header("session-id"),
         Some(harness.session_id.to_string())
     );
@@ -346,6 +358,11 @@ async fn responses_websocket_omits_routing_hint_for_provider_with_own_credential
     let mut provider = websocket_provider(&server);
     provider.name = ModelProviderInfo::create_openai_provider(/*base_url*/ None).name;
     provider.experimental_bearer_token = Some("provider-specific-token".into());
+    // An empty value opts out of the default stream exclusions.
+    provider
+        .http_headers
+        .get_or_insert_default()
+        .insert("X-Codex-Exclude-Stream-Fields".to_string(), "".into());
     let harness = websocket_harness_with_provider_options_and_auth(
         provider,
         /*runtime_metrics_enabled*/ false,
@@ -365,6 +382,10 @@ async fn responses_websocket_omits_routing_hint_for_provider_with_own_credential
         Some("Bearer provider-specific-token".to_string())
     );
     assert_eq!(handshake.header(X_CODEX_ROUTING_HINT_HEADER), None);
+    assert_eq!(
+        handshake.header("x-codex-exclude-stream-fields").as_deref(),
+        Some("")
+    );
 
     server.shutdown().await;
 }
@@ -418,28 +439,6 @@ async fn responses_websocket_omits_unprefixed_item_ids_without_mutating_prompt()
             .as_str(),
         Some("018f9e15-7a6a-7000-8000-000000000001")
     );
-
-    server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_websocket_streams_without_feature_flag_when_provider_supports_websockets() {
-    skip_if_no_network!();
-
-    let server = start_websocket_server(vec![vec![vec![
-        ev_response_created("resp-1"),
-        ev_completed("resp-1"),
-    ]]])
-    .await;
-
-    let harness = websocket_harness_with_options(&server, /*runtime_metrics_enabled*/ false).await;
-    let mut client_session = harness.client.new_session();
-    let prompt = prompt_with_input(vec![message_item("hello")]);
-
-    stream_until_complete(&mut client_session, &harness, &prompt).await;
-
-    assert_eq!(server.handshakes().len(), 1);
-    assert_eq!(server.single_connection().len(), 1);
 
     server.shutdown().await;
 }
@@ -615,8 +614,28 @@ async fn responses_websocket_preconnect_reuses_connection_without_replacing_turn
     server.shutdown().await;
 }
 
+struct ReattachProbe {
+    started: mpsc::UnboundedSender<String>,
+    finish_callback: CancellationToken,
+}
+
+impl ThreadLifecycleContributor<codex_core::config::Config> for ReattachProbe {
+    fn on_thread_reattach<'a>(&'a self, input: ThreadReattachInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            self.started
+                .send(input.thread_store.level_id().to_owned())
+                .expect("observe reattach");
+            self.finish_callback.cancelled().await;
+        })
+    }
+}
+
+#[test_case::test_case(false; "gate off")]
+#[test_case::test_case(true; "gate on")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection() -> anyhow::Result<()> {
+async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection(
+    enabled: bool,
+) -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_websocket_server_with_headers(vec![
@@ -647,21 +666,54 @@ async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection() -> a
     .await;
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let (started, mut reattachments) = mpsc::unbounded_channel();
+    let finish_callback = CancellationToken::new();
+    extensions.thread_lifecycle_contributor(Arc::new(ReattachProbe {
+        started,
+        finish_callback: finish_callback.clone(),
+    }));
     let instructions = Arc::new(RecordingUserInstructionsProvider::new(Arc::new(
         EmptyUserInstructionsProvider,
     )));
     let test = test_codex()
+        .with_config(move |config| {
+            config
+                .features
+                .set_enabled(Feature::RestoredHistoryPrewarm, enabled)
+                .expect("configure restored history prewarm");
+        })
         .with_extensions(Arc::new(extensions.build()))
         .with_user_instructions_provider(instructions.clone())
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     test.submit_text_turn("hello").await?;
     ThreadIdle::wait(&test.codex).await;
 
-    // A healthy warm resume skips preparation; only the user turn reloads instructions.
+    // Startup warmup uses the thread-start lifecycle.
+    assert_eq!(
+        reattachments.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    // A healthy connection can skip model preparation. Warm prepare still
+    // awaits the lifecycle callback before returning.
     let instruction_loads = instructions.load_count();
+    let thread_id = test.session_configured.thread_id.to_string();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let prepare = test.codex.prewarm_with_history();
+        tokio::pin!(prepare);
+        let reattached_thread_id = tokio::select! {
+            biased;
+            () = &mut prepare => panic!("warm prepare returned before the reattach hook finished"),
+            result = reattachments.recv() => result,
+        };
+        assert_eq!(reattached_thread_id.as_ref(), Some(&thread_id));
+        assert!((&mut prepare).now_or_never().is_none());
+        finish_callback.cancel();
+        prepare.await;
+    })
+    .await?;
     test.codex.prewarm_with_history().await;
-    test.codex.prewarm_with_history().await;
+    assert_eq!(reattachments.try_recv(), Ok(thread_id));
     test.submit_text_turn("continue").await?;
 
     assert_eq!(instructions.load_count(), instruction_loads + 1);
@@ -707,23 +759,30 @@ async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection() -> a
     assert!(instructions.load_count() > instruction_loads);
     assert_eq!(warmup.body_json()["generate"], false);
     assert!(warmup.body_json().get("previous_response_id").is_none());
-    let mut actual_history: Vec<ResponseItem> =
-        serde_json::from_value(warmup.body_json()["input"].clone())?;
-    let mut expected_history: Vec<ResponseItem> = serde_json::from_value(json!(expected_history))?;
-    for item in actual_history.iter_mut().chain(&mut expected_history) {
-        item.clear_internal_chat_message_metadata_passthrough();
-    }
-    assert_eq!(actual_history, expected_history);
+    assert_eq!(
+        warmup.body_json()["input"].as_array().unwrap().len(),
+        expected_history.len()
+    );
     assert!(warmup.body_json().get("prompt_cache_options").is_none());
 
     test.submit_text_turn("continue after reconnect").await?;
     assert_eq!(server.handshakes().len(), 2);
     let connections = server.connections();
     assert_eq!(connections[1].len(), 2);
-    assert_eq!(
-        connections[1][1].body_json()["previous_response_id"],
-        "warm-2"
-    );
+    let generation = connections[1][1].body_json();
+    assert_eq!(generation["previous_response_id"], "warm-2");
+    let mut actual_history: Vec<ResponseItem> =
+        serde_json::from_value(warmup.body_json()["input"].clone())?;
+    actual_history.extend(serde_json::from_value::<Vec<ResponseItem>>(
+        generation["input"].clone(),
+    )?);
+    let mut expected_history: Vec<ResponseItem> = serde_json::from_value(json!(expected_history))?;
+    expected_history.push(message_item("continue after reconnect"));
+    actual_history.last_mut().unwrap().set_id(/*new_id*/ None);
+    for item in actual_history.iter_mut().chain(&mut expected_history) {
+        item.clear_internal_chat_message_metadata_passthrough();
+    }
+    assert_eq!(actual_history, expected_history);
 
     test.codex.shutdown_and_wait().await?;
     server.shutdown().await;
@@ -791,7 +850,6 @@ async fn responses_websocket_request_prewarm_reuses_connection() {
             harness.summary,
             /*service_tier*/ None,
             &responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -889,7 +947,6 @@ async fn responses_websocket_request_prewarm_uses_caller_supplied_metadata() {
             harness.summary,
             /*service_tier*/ None,
             &responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -935,7 +992,6 @@ async fn responses_websocket_request_prewarm_traces_logical_request() {
             harness.summary,
             /*service_tier*/ None,
             &prewarm_responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -1400,7 +1456,6 @@ async fn responses_websocket_prewarm_reuses_advisory_model_and_tier_routing_hint
             harness.summary,
             warmup_tier.map(str::to_string),
             &responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -1449,6 +1504,8 @@ async fn responses_websocket_v2_requests_use_v2_when_provider_supports_websocket
 
     let connection = server.single_connection();
     assert_eq!(connection.len(), 2);
+    let first = connection.first().expect("missing request").body_json();
+    assert_eq!(first["type"].as_str(), Some("response.create"));
     let second = connection.get(1).expect("missing request").body_json();
     assert_eq!(second["type"].as_str(), Some("response.create"));
     assert_eq!(second["previous_response_id"].as_str(), Some("resp-1"));
@@ -1660,6 +1717,13 @@ async fn responses_websocket_includes_timing_metrics_header_when_runtime_metrics
         serde_json::json!({
             "type": "responsesapi.websocket_timing",
             "timing_metrics": {
+                "response_id": "resp-1",
+                "critical_path": {"scope": "response", "num_engine_calls": 1,
+                    "coverage": "missing_harness_boundary",
+                    "engine_iapi_total_ms": 80, "sampling_and_stream_total_ms": 60},
+                "pre_visible_inference": {"version": 1, "complete": true,
+                    "boundary": "first_output_text_or_refusal", "num_engine_calls": 1,
+                    "engine_service_ttft_ms": 100, "engine_service_sampling_ms": 700},
                 "responses_duration_excl_engine_and_client_tool_time_ms": 120,
                 "engine_service_total_ms": 450,
                 "engine_iapi_ttft_total_ms": 310,
@@ -1678,7 +1742,50 @@ async fn responses_websocket_includes_timing_metrics_header_when_runtime_metrics
     let mut client_session = harness.client.new_session();
     let prompt = prompt_with_input(vec![message_item("hello")]);
 
-    stream_until_complete(&mut client_session, &harness, &prompt).await;
+    let responses_metadata = turn_metadata(&harness, /*turn_id*/ None);
+    let mut stream = client_session
+        .stream(
+            &prompt,
+            &harness.model_info,
+            &harness.session_telemetry,
+            harness.effort.clone(),
+            harness.summary,
+            /*service_tier*/ None,
+            &responses_metadata,
+            &codex_rollout_trace::InferenceTraceContext::disabled(),
+        )
+        .await
+        .expect("stream");
+    let (response_id, engine_timing) = loop {
+        if let ResponseEvent::Completed {
+            response_id,
+            engine_timing,
+            ..
+        } = stream.next().await.expect("completion").expect("event")
+        {
+            break (response_id, engine_timing);
+        }
+    };
+    assert_eq!(response_id, "resp-1");
+    assert_eq!(
+        engine_timing,
+        Some(codex_api::ResponseEngineTiming {
+            response_id: "resp-1".into(),
+            completed: Some(codex_api::ResponseEngineDurations {
+                ttft: Duration::from_millis(20),
+                generation: Duration::from_millis(60),
+            }),
+            pre_visible: Some(codex_protocol::protocol::EngineTiming {
+                version: 1,
+                complete: true,
+                boundary:
+                    codex_protocol::protocol::InferenceTimingBoundary::FirstOutputTextOrRefusal,
+                num_engine_calls: 1,
+                engine_service_ttft_ms: Some(100.0),
+                engine_service_sampling_ms: Some(700.0),
+            }),
+        })
+    );
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let handshake = server.single_handshake();
@@ -1686,7 +1793,6 @@ async fn responses_websocket_includes_timing_metrics_header_when_runtime_metrics
         handshake.header(X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER),
         Some("true".to_string())
     );
-
     let summary = harness
         .session_telemetry
         .runtime_metrics_summary()
@@ -1718,6 +1824,7 @@ async fn responses_websocket_omits_timing_metrics_header_when_runtime_metrics_di
 
     stream_until_complete(&mut client_session, &harness, &prompt).await;
 
+    assert_eq!(server.single_connection().len(), 1);
     let handshake = server.single_handshake();
     assert_eq!(
         handshake.header(X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER),
@@ -1910,7 +2017,7 @@ async fn responses_websocket_usage_limit_error_emits_rate_limit_event() {
         config.model_provider.stream_max_retries = Some(0);
     });
     let test = builder
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await
         .expect("build websocket codex");
 
@@ -2001,7 +2108,7 @@ async fn responses_websocket_invalid_request_error_with_status_is_forwarded() {
         config.model_provider.stream_max_retries = Some(0);
     });
     let test = builder
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await
         .expect("build websocket codex");
 
@@ -2501,48 +2608,6 @@ async fn responses_websocket_creates_when_instructions_change() {
     server.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_websocket_v2_creates_with_previous_response_id_on_prefix() {
-    skip_if_no_network!();
-
-    let server = start_websocket_server(vec![vec![
-        vec![
-            ev_response_created("resp-1"),
-            ev_assistant_message("msg_1", "assistant output"),
-            ev_completed("resp-1"),
-        ],
-        vec![ev_response_created("resp-2"), ev_completed("resp-2")],
-    ]])
-    .await;
-
-    let harness = websocket_harness_with_v2(&server, /*runtime_metrics_enabled*/ true).await;
-    let mut session = harness.client.new_session();
-    let prompt_one = prompt_with_input(vec![message_item("hello")]);
-    let prompt_two = prompt_with_input(vec![
-        message_item("hello"),
-        assistant_message_item("1", "assistant output"),
-        message_item("second"),
-    ]);
-
-    stream_until_complete(&mut session, &harness, &prompt_one).await;
-    stream_until_complete(&mut session, &harness, &prompt_two).await;
-
-    let connection = server.single_connection();
-    assert_eq!(connection.len(), 2);
-    let first = connection.first().expect("missing request").body_json();
-    let second = connection.get(1).expect("missing request").body_json();
-
-    assert_eq!(first["type"].as_str(), Some("response.create"));
-    assert_eq!(second["type"].as_str(), Some("response.create"));
-    assert_eq!(second["previous_response_id"].as_str(), Some("resp-1"));
-    assert_eq!(
-        second["input"],
-        serde_json::to_value(&prompt_two.input[2..]).unwrap()
-    );
-
-    server.shutdown().await;
-}
-
 #[test_case::test_case(None, Some(json!({"type": "object", "properties": {}})), "text_changed"; "output schema")]
 #[test_case::test_case(Some("changed-model"), None, "model_changed"; "model")]
 #[test_case::test_case(Some("changed-model"), Some(json!({"type": "object"})), "model_changed"; "first changed property")]
@@ -2724,6 +2789,30 @@ async fn responses_websocket_v2_after_error_uses_full_create_without_previous_re
     json!({"type": "error", "status": 400, "error": {"code": "budget_reached"}}),
     CodexErrorInfo::SessionBudgetExceeded; "budget HTTP envelope"
 )]
+#[test_case::test_case(
+    json!({"type": "error", "sequence_number": 0, "error": {"code": "bio_policy", "message": "policy rejection"}}),
+    CodexErrorInfo::BioPolicy; "bio policy without status"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "sequence_number": 0, "error": {"code": "cyber_policy", "message": "policy rejection"}}),
+    CodexErrorInfo::CyberPolicy; "cyber policy without status"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "invalid_prompt"}}),
+    CodexErrorInfo::InvalidPrompt; "statusless invalid prompt"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "insufficient_quota"}}),
+    CodexErrorInfo::UsageLimitExceeded; "statusless quota"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "misalignment_policy_violation"}}),
+    CodexErrorInfo::MisalignmentPolicyViolation; "statusless misalignment"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "server_is_overloaded"}}),
+    CodexErrorInfo::ServerOverloaded; "statusless overload without advice"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_websocket_v2_surfaces_terminal_error_without_close_handshake(
     failure: serde_json::Value,
@@ -2786,35 +2875,6 @@ async fn responses_websocket_v2_surfaces_terminal_error_without_close_handshake(
     server.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_websocket_v2_sets_openai_beta_header() {
-    skip_if_no_network!();
-
-    let server = start_websocket_server(vec![vec![vec![
-        ev_response_created("resp-1"),
-        ev_completed("resp-1"),
-    ]]])
-    .await;
-
-    let harness = websocket_harness_with_v2(&server, /*runtime_metrics_enabled*/ true).await;
-    let mut session = harness.client.new_session();
-    let prompt = prompt_with_input(vec![message_item("hello")]);
-
-    stream_until_complete(&mut session, &harness, &prompt).await;
-
-    let handshake = server.single_handshake();
-    let openai_beta_header = handshake
-        .header(OPENAI_BETA_HEADER)
-        .expect("missing OpenAI-Beta header");
-    assert!(
-        openai_beta_header
-            .split(',')
-            .map(str::trim)
-            .any(|value| value == WS_V2_BETA_HEADER_VALUE)
-    );
-    server.shutdown().await;
-}
-
 fn message_item(text: &str) -> ResponseItem {
     ResponseItem::Message {
         status: None,
@@ -2869,6 +2929,7 @@ fn websocket_provider_with_connect_timeout(
         name: "mock-ws".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -3111,7 +3172,7 @@ async fn websocket_harness_with_provider_factory(
         provider_factory(provider.clone(), client_auth_manager),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        codex_thread_context_ids_test_support::thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         config.model_verbosity,
@@ -3158,7 +3219,7 @@ async fn responses_websocket_restored_history_metric(fork: bool) -> anyhow::Resu
     let warmup = vec![ev_response_created("warmup"), ev_completed("warmup")];
     let turn = vec![ev_response_created("turn"), ev_completed("turn")];
     let server = start_websocket_server(vec![vec![warmup, turn]; 2]).await;
-    let mut initial = test_codex().build_with_websocket_server(&server).await?;
+    let mut initial = test_codex().build_with_prewarmed_websocket(&server).await?;
     initial.submit_text_turn("original history marker").await?;
     let rollout_path = initial.codex.rollout_path().expect("persisted history");
     initial.codex.shutdown_and_wait().await?;
@@ -3177,6 +3238,7 @@ async fn responses_websocket_restored_history_metric(fork: bool) -> anyhow::Resu
         manager.start_thread(options).await?
     };
     initial.codex = restored.thread;
+    server.wait_for_warmup(/*connection_index*/ 1).await?;
     initial.submit_text_turn("continue").await?;
     let snapshot = initial.codex.session_telemetry().snapshot_metrics()?;
     assert_counter(
@@ -3235,7 +3297,7 @@ fn assert_continuation_metrics_with_item_types(
     );
 }
 
-fn assert_counter<const N: usize>(
+pub(super) fn assert_counter<const N: usize>(
     snapshot: &ResourceMetrics,
     name: &str,
     tag_names: [&str; N],
@@ -3365,4 +3427,113 @@ async fn stream_until_complete_with_metadata(
             break;
         }
     }
+}
+
+#[test_case::test_case(false; "local preflight")]
+#[test_case::test_case(true; "provider rejected incremental input")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregate_audio_budget_restores_incremental_sampling_after_tool_audio(
+    provider_rejection: bool,
+) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let mut replies = vec![
+        vec![ev_completed("warm")],
+        vec![
+            ev_assistant_message("msg_first", "I heard the first recording."),
+            ev_completed("first"),
+        ],
+        vec![
+            ev_assistant_message("msg_second", "I heard the second recording."),
+            ev_completed("second"),
+        ],
+        vec![ev_completed("follow-up")],
+    ];
+    let connections = if provider_rejection {
+        // A failed Responses WebSocket is retired. The retry and its
+        // incremental follow-up must share a fresh connection.
+        let after_error = replies.split_off(2);
+        replies.push(vec![
+            ev_response_created("rejected"),
+            json!({
+                "type":"response.failed", "response":{"error":{
+                    "code":"audio_too_large", "message":"The combined audio input is too large."
+                }}
+            }),
+        ]);
+        vec![replies, after_error]
+    } else {
+        vec![replies]
+    };
+    let server = start_websocket_server(connections).await;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model_info_override("gpt-5.5", |model| {
+            model
+                .input_modalities
+                .push(codex_protocol::openai_models::InputModality::Audio);
+        })
+        .build_with_prewarmed_websocket(&server)
+        .await?;
+    let minutes = if provider_rejection { 1 } else { 12 };
+    let audio = super::audio_truncation::pcm_wav_data_url_at_rate(
+        /*sample_rate*/ 100,
+        minutes * 60 * 100,
+    );
+    let tool = serde_json::from_value(json!({
+        "type": "function_call_output", "name": "recording",
+        "output": [
+            {"type": "input_text", "text": "Transcript from the first recording"},
+            {"type": "input_audio", "audio_url": &audio}
+        ],
+    }))?;
+    for input in [
+        TurnInputRequest::new(codex_protocol::turn_input::TurnInput::ResponseItem(tool)),
+        TurnInputRequest::user_input(vec![UserInput::Audio {
+            audio: AudioReference::File {
+                file_id: "file_user_recording".into(),
+            },
+        }]),
+    ] {
+        test.codex.start_or_steer_turn(input).await?;
+        let done = core_test_support::wait_for_event_match(&test.codex, |event| match event {
+            EventMsg::TurnComplete(done) => Some(done.clone()),
+            _ => None,
+        })
+        .await;
+        assert!(done.error.is_none(), "{done:?}");
+    }
+    test.submit_text_turn("Compare what you heard.").await?;
+
+    let connections = server.connections();
+    assert_eq!(connections.len(), if provider_rejection { 2 } else { 1 });
+    let mut requests: Vec<_> = connections.into_iter().flatten().collect();
+    if provider_rejection {
+        let rejected = requests.remove(2).body_json();
+        assert_eq!(rejected["previous_response_id"], "first");
+        assert!(
+            rejected["input"]
+                .to_string()
+                .contains("file_user_recording")
+        );
+    }
+    let [_, first, second, follow_up] = &requests[..] else {
+        panic!("expected prewarm and three model requests");
+    };
+    let first = first.body_json();
+    let second = second.body_json();
+    let follow_up = follow_up.body_json();
+    let compacted_input = second["input"].to_string();
+    assert!(first["input"].to_string().contains(&audio));
+    assert!(second["previous_response_id"].is_null());
+    assert!(!compacted_input.contains(&audio));
+    assert!(compacted_input.contains("Transcript from the first recording"));
+    assert!(compacted_input.contains("file_user_recording"));
+    assert_eq!(follow_up["previous_response_id"], "second");
+    assert!(
+        !follow_up["input"]
+            .to_string()
+            .contains("file_user_recording")
+    );
+    server.shutdown().await;
+    Ok(())
 }

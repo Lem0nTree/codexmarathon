@@ -22,7 +22,6 @@ use codex_network_proxy::NetworkProxy;
 use codex_network_proxy::NetworkProxyConfig;
 use codex_network_proxy::NetworkProxyConstraints;
 use codex_network_proxy::NetworkProxyState;
-use codex_network_proxy::build_config_state;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
@@ -158,8 +157,7 @@ fn seatbelt_allows_semaphore_limit_sysconf() {
             sandbox_policy_cwd: workspace.path(),
             enforce_managed_network: false,
             managed_network: None,
-            environment_id: None,
-            network: None,
+
             extra_allow_unix_sockets: &[],
         })
         .expect("create seatbelt args");
@@ -224,8 +222,7 @@ fn filesystem_helper_platform_defaults_do_not_grant_applications_directory() {
                 sandbox_policy_cwd: workspace.path(),
                 enforce_managed_network: false,
                 managed_network: None,
-                environment_id: None,
-                network: None,
+
                 extra_allow_unix_sockets: &[],
             },
             profile,
@@ -304,8 +301,7 @@ fn process_platform_defaults_allow_scratch_without_granting_it_to_filesystem_hel
                 sandbox_policy_cwd: workspace.path(),
                 enforce_managed_network: false,
                 managed_network: None,
-                environment_id: None,
-                network: None,
+
                 extra_allow_unix_sockets: &[],
             },
             profile,
@@ -478,8 +474,7 @@ fn explicit_unreadable_paths_are_excluded_from_full_disk_read_and_write_access()
         sandbox_policy_cwd: Path::new("/"),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -618,8 +613,7 @@ denied /bin/mv "$workspace" "$destination/workspace"
             sandbox_policy_cwd: &workspace,
             enforce_managed_network: false,
             managed_network: None,
-            environment_id: None,
-            network: None,
+
             extra_allow_unix_sockets: &[],
         })
         .expect("generate full Seatbelt policy");
@@ -672,8 +666,7 @@ fn scoped_or_nonliteral_basename_denies_still_block_directory_moves() {
             sandbox_policy_cwd: &workspace,
             enforce_managed_network: false,
             managed_network: None,
-            environment_id: None,
-            network: None,
+
             extra_allow_unix_sockets: &[],
         })
         .expect("generate full Seatbelt policy");
@@ -809,8 +802,7 @@ fn nested_protected_paths_cannot_be_bypassed_by_renaming_ancestors() {
                     sandbox_policy_cwd: &workspace,
                     enforce_managed_network: false,
                     managed_network: None,
-                    environment_id: None,
-                    network: None,
+
                     extra_allow_unix_sockets: &[],
                 })
                 .expect("create seatbelt policy")
@@ -909,8 +901,7 @@ fn prepared_managed_network_context_allows_only_its_proxy_ports() {
         sandbox_policy_cwd: Path::new("/"),
         enforce_managed_network: true,
         managed_network: Some(&managed_network),
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -923,108 +914,12 @@ fn prepared_managed_network_context_allows_only_its_proxy_ports() {
     assert!(!policy.contains("(allow network-outbound)\n"));
     assert!(!policy.contains("(allow system-socket (socket-domain AF_UNIX))"));
     assert!(!policy.contains("(allow network-outbound (remote unix-socket))"));
-}
-
-#[tokio::test]
-async fn prepared_managed_network_context_takes_precedence_over_live_proxy_socket_policy()
--> anyhow::Result<()> {
-    let cwd = TempDir::new().expect("temp cwd");
-    let file_system_policy = FileSystemSandboxPolicy::read_only();
-    let network_config = NetworkProxyConfig {
-        enabled: true,
-        mode: NetworkMode::Full,
-        dangerously_allow_all_unix_sockets: Some(true),
-        ..Default::default()
-    };
-    let state = build_config_state(
-        network_config,
-        NetworkProxyConstraints::default(),
-        codex_utils_path_uri::Platform::native(),
-    )?;
-    let network_proxy = NetworkProxy::builder()
-        .state(Arc::new(NetworkProxyState::with_reloader(
-            state,
-            Arc::new(TestConfigReloader),
-        )))
-        .managed_by_codex(/*managed_by_codex*/ false)
-        .build()
-        .await?;
-    let prepared_socket = "/tmp/codex-prepared-use";
-    let explicit_socket = "/tmp/codex-browser-use";
-    let managed_network = ManagedNetworkSandboxContext {
-        loopback_ports: vec![43123],
-        allow_unix_sockets: vec![prepared_socket.to_string(), "relative.sock".to_string()],
-        ..Default::default()
-    };
-    let extra_allow_unix_sockets = vec![absolute_path(explicit_socket)];
-    let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
-        command: vec!["/usr/bin/true".to_string()],
-        file_system_sandbox_policy: &file_system_policy,
-        network_sandbox_policy: NetworkSandboxPolicy::Restricted,
-        sandbox_policy_cwd: cwd.path(),
-        enforce_managed_network: true,
-        managed_network: Some(&managed_network),
-        environment_id: None,
-        network: Some(&network_proxy),
-        extra_allow_unix_sockets: &extra_allow_unix_sockets,
-    })
-    .expect("create seatbelt args");
-
-    let policy = seatbelt_policy_arg(&args);
-    assert!(policy.contains("(allow network-outbound (remote ip \"localhost:43123\"))"));
-    assert!(policy.contains("(allow system-socket (socket-domain AF_UNIX))"));
     assert!(!policy.contains("(allow network-bind (local unix-socket))"));
-    assert!(!policy.contains("(allow network-outbound (remote unix-socket))"));
-    let expected_explicit_socket = normalize_path_for_sandbox(Path::new(explicit_socket))
-        .expect("explicit socket root should normalize");
-    let expected_prepared_socket = normalize_path_for_sandbox(Path::new(prepared_socket))
-        .expect("prepared socket root should normalize");
-    assert_eq!(
-        args.iter()
-            .filter(|arg| arg.starts_with("-DUNIX_SOCKET_PATH_"))
-            .cloned()
-            .collect::<Vec<_>>(),
-        vec![
-            format!(
-                "-DUNIX_SOCKET_PATH_0={}",
-                expected_explicit_socket.display()
-            ),
-            format!(
-                "-DUNIX_SOCKET_PATH_1={}",
-                expected_prepared_socket.display()
-            ),
-        ]
-    );
-
-    // An empty prepared policy must not inherit the live proxy's allow-all grant.
-    let managed_network = ManagedNetworkSandboxContext {
-        loopback_ports: vec![43123],
-        ..Default::default()
-    };
-    let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
-        command: vec!["/usr/bin/true".to_string()],
-        file_system_sandbox_policy: &file_system_policy,
-        network_sandbox_policy: NetworkSandboxPolicy::Restricted,
-        sandbox_policy_cwd: cwd.path(),
-        enforce_managed_network: true,
-        managed_network: Some(&managed_network),
-        environment_id: None,
-        network: Some(&network_proxy),
-        extra_allow_unix_sockets: &[],
-    })
-    .expect("create seatbelt args for empty prepared policy");
-
-    let policy = seatbelt_policy_arg(&args);
-    assert!(policy.contains("(allow network-outbound (remote ip \"localhost:43123\"))"));
-    assert!(!policy.contains("(allow system-socket (socket-domain AF_UNIX))"));
-    assert!(!policy.contains("(allow network-bind (local unix-socket))"));
-    assert!(!policy.contains("(allow network-outbound (remote unix-socket))"));
     assert!(
         !args
             .iter()
             .any(|arg| arg.starts_with("-DUNIX_SOCKET_PATH_"))
     );
-    Ok(())
 }
 
 #[test]
@@ -1051,8 +946,7 @@ fn explicit_unreadable_paths_are_excluded_from_readable_roots() {
         sandbox_policy_cwd: Path::new("/"),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -1201,8 +1095,7 @@ fn unreadable_glob_policy_includes_canonicalized_static_prefix() {
             sandbox_policy_cwd: temp_dir.path(),
             enforce_managed_network: false,
             managed_network: None,
-            environment_id: None,
-            network: None,
+
             extra_allow_unix_sockets: &[],
         })
         .expect("generate Seatbelt command");
@@ -1272,8 +1165,7 @@ fn preferences_access_requires_unrestricted_reads() {
                     sandbox_policy_cwd: cwd,
                     enforce_managed_network: false,
                     managed_network: None,
-                    environment_id: None,
-                    network: None,
+
                     extra_allow_unix_sockets: &[],
                 },
                 profile,
@@ -1387,8 +1279,7 @@ fn restricted_reads_cannot_read_preferences_outside_allowed_roots() {
             sandbox_policy_cwd: workspace.path(),
             enforce_managed_network: false,
             managed_network: None,
-            environment_id: None,
-            network: None,
+
             extra_allow_unix_sockets: &[],
         })
         .expect("build seatbelt command");
@@ -1606,8 +1497,7 @@ fn create_seatbelt_args_allowlists_explicit_unix_socket_paths_without_proxy() {
         sandbox_policy_cwd: cwd.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &extra_allow_unix_sockets,
     })
     .unwrap();
@@ -1646,7 +1536,7 @@ async fn create_seatbelt_args_merges_proxy_and_explicit_unix_socket_paths() -> a
         ..Default::default()
     };
     network_config.set_allow_unix_sockets(vec![network_socket.to_string()]);
-    let state = build_config_state(
+    let state = ConfigState::new(
         network_config,
         NetworkProxyConstraints::default(),
         codex_utils_path_uri::Platform::native(),
@@ -1656,9 +1546,10 @@ async fn create_seatbelt_args_merges_proxy_and_explicit_unix_socket_paths() -> a
             state,
             Arc::new(TestConfigReloader),
         )))
-        .managed_by_codex(/*managed_by_codex*/ false)
-        .build()
+        .build_standalone()
         .await?;
+    let prepared = network_proxy
+        .prepare_for_optional_environment(Default::default(), /*environment_id*/ None)?;
     let extra_allow_unix_sockets = vec![absolute_path(explicit_socket)];
 
     let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
@@ -1667,9 +1558,8 @@ async fn create_seatbelt_args_merges_proxy_and_explicit_unix_socket_paths() -> a
         network_sandbox_policy: NetworkSandboxPolicy::Restricted,
         sandbox_policy_cwd: cwd.path(),
         enforce_managed_network: false,
-        managed_network: None,
-        environment_id: None,
-        network: Some(&network_proxy),
+        managed_network: Some(&prepared.sandbox_context.portable),
+
         extra_allow_unix_sockets: &extra_allow_unix_sockets,
     })
     .unwrap();
@@ -1709,8 +1599,7 @@ fn create_seatbelt_args_preserves_full_network_with_explicit_unix_socket_paths()
         sandbox_policy_cwd: cwd.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &extra_allow_unix_sockets,
     })
     .unwrap();
@@ -1899,8 +1788,7 @@ fn create_seatbelt_args_with_read_only_git_and_codex_subpaths() {
         sandbox_policy_cwd: &cwd,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -2052,8 +1940,7 @@ fn create_seatbelt_args_with_read_only_git_and_codex_subpaths() {
         sandbox_policy_cwd: &cwd,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -2095,8 +1982,7 @@ fn create_seatbelt_args_with_read_only_git_and_codex_subpaths() {
         sandbox_policy_cwd: &cwd,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -2150,8 +2036,7 @@ fn create_seatbelt_args_rejects_symlinked_writable_root() {
         sandbox_policy_cwd: &workspace,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect_err("symlinked workspace should be rejected");
@@ -2196,8 +2081,7 @@ fn seatbelt_prevents_writable_root_replacement() {
         sandbox_policy_cwd: &workspace,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("build seatbelt command");
@@ -2243,8 +2127,7 @@ fn create_seatbelt_args_uses_literal_non_directory_writable_roots() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("file writable root should be supported");
@@ -2297,8 +2180,7 @@ fn seatbelt_allows_file_root_replacement_and_deletion() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("build seatbelt command");
@@ -2324,8 +2206,7 @@ fn seatbelt_allows_file_root_replacement_and_deletion() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("deleted file roots should remain usable by later commands");
@@ -2355,8 +2236,7 @@ fn seatbelt_file_root_does_not_follow_replacement_symlink() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("build seatbelt command");
@@ -2396,8 +2276,7 @@ fn seatbelt_protects_file_root_replaced_with_directory() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("build seatbelt command");
@@ -2449,8 +2328,7 @@ fn seatbelt_does_not_follow_rebound_writable_root_ancestor() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("build seatbelt command");
@@ -2492,8 +2370,7 @@ fn seatbelt_prevents_writable_directory_root_rename() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("build seatbelt command");
@@ -2537,8 +2414,7 @@ fn seatbelt_protects_writable_root_created_as_directory() {
         sandbox_policy_cwd: tmp.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("build seatbelt command");
@@ -2618,8 +2494,7 @@ fn seatbelt_protects_aws_in_extra_writable_home() {
                 sandbox_policy_cwd: &workspace,
                 enforce_managed_network: false,
                 managed_network: None,
-                environment_id: None,
-                network: None,
+
                 extra_allow_unix_sockets: &[],
             })
             .expect("build seatbelt command");
@@ -2698,8 +2573,7 @@ fn seatbelt_protects_case_variants_of_metadata() {
                     sandbox_policy_cwd: &workspace,
                     enforce_managed_network: false,
                     managed_network: None,
-                    environment_id: None,
-                    network: None,
+
                     extra_allow_unix_sockets: &[],
                 })
                 .expect("build seatbelt command");
@@ -2741,36 +2615,306 @@ fn seatbelt_protects_case_variants_of_metadata() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn shared_tmpdir_metadata_cannot_restrict_the_workspace() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    const WORKSPACE: &str = "CODEX_TEST_SHARED_TMPDIR_METADATA_WORKSPACE";
+    let Some(workspace) = std::env::var_os(WORKSPACE).map(PathBuf::from) else {
+        let private = TempDir::new_in("/private/tmp")?;
+        let workspace = private.path().join("workspace");
+        let scratch = private.path().join("container/scratch");
+        fs::create_dir(&workspace)?;
+        fs::create_dir_all(&scratch)?;
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "seatbelt::tests::shared_tmpdir_metadata_cannot_restrict_the_workspace",
+                "--nocapture",
+            ])
+            .env(WORKSPACE, workspace)
+            .env("TMPDIR", scratch)
+            .output()?;
+        assert!(
+            child.status.success() && private.path().join("workspace/sibling").is_file(),
+            "{child:?}"
+        );
+        return Ok(());
+    };
+    let scratch = workspace.with_file_name("container").join("scratch");
+    assert_eq!(std::env::temp_dir(), scratch);
+    let temp_grant = FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Tmpdir,
+        },
+        FileSystemAccessMode::Write,
+    );
+    let mut policy = restricted_write_policy(&[&workspace]);
+    policy.entries.push(temp_grant.clone());
+    let can_write = |policy: &FileSystemSandboxPolicy, path: PathBuf| -> anyhow::Result<bool> {
+        let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
+            command: vec![
+                "/bin/bash".into(),
+                "-c".into(),
+                r#"echo started; if test -L "$1"; then /bin/rm "$1"; elif test -d "$1"; then /bin/mv "$1" "$1.moved"; else printf ok > "$1"; fi"#.into(),
+                "bash".into(),
+                path.display().to_string(),
+            ],
+            file_system_sandbox_policy: policy,
+            network_sandbox_policy: NetworkSandboxPolicy::Restricted,
+            sandbox_policy_cwd: &workspace,
+            enforce_managed_network: false,
+            managed_network: None,
+            extra_allow_unix_sockets: &[],
+        })
+        .expect("prepare Seatbelt policy");
+        let output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
+            .args(args)
+            .current_dir(&workspace)
+            .output()?;
+        assert_eq!(output.stdout, b"started\n", "{output:?}");
+        if !output.status.success() {
+            if path.is_dir() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.starts_with("mv:") && stderr.contains("Operation not permitted"),
+                    "{stderr}"
+                );
+            } else {
+                assert_seatbelt_denied(&output.stderr, &path);
+            }
+        }
+        Ok(output.status.success())
+    };
+
+    let sibling_scratch = workspace.with_file_name("second-scratch");
+    fs::create_dir(&sibling_scratch)?;
+    let minimal = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Minimal,
+        },
+        FileSystemAccessMode::Read,
+    )]);
+    let defaults = [
+        AbsolutePathBuf::from_absolute_path(&scratch)?,
+        AbsolutePathBuf::from_absolute_path(&sibling_scratch)?,
+    ];
+    let sibling_writable = |policy: &FileSystemSandboxPolicy| -> anyhow::Result<bool> {
+        let resolved = policy.resolve_for_seatbelt(&workspace, &defaults)?;
+        Ok(resolved
+            .writable_roots
+            .iter()
+            .any(|root| root.is_path_writable(&sibling_scratch.join("sibling"))))
+    };
+    let mut default_deny = minimal.clone();
+    default_deny.entries.push(FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Root,
+        },
+        FileSystemAccessMode::Deny,
+    ));
+    assert!(can_write(&default_deny, scratch.join("allowed"))?);
+    default_deny.entries.push(FileSystemSandboxEntry::new(
+        defaults[0].clone().into(),
+        FileSystemAccessMode::Read,
+    ));
+    assert!(!can_write(&default_deny, scratch.join("blocked"))?);
+
+    let alias = Path::new("/private/TMP").join(scratch.strip_prefix("/private/tmp")?);
+    if alias.is_dir() {
+        let mut aliased = minimal.clone();
+        aliased.entries.push(FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(alias)?.into(),
+            FileSystemAccessMode::Write,
+        ));
+        let credentials = scratch.join(".aws");
+        fs::write(&credentials, "original")?;
+        assert!(!can_write(&aliased, credentials)?);
+        assert!(can_write(&aliased, scratch.join("other"))?);
+    }
+
+    let mut shared = minimal.clone();
+    shared.entries.push(temp_grant.clone());
+    fs::create_dir(scratch.join(".git"))?;
+    assert!(!can_write(&shared, scratch.join(".git/config"))?);
+    assert!(can_write(&shared, scratch.join("allowed"))?);
+    assert!(!can_write(&shared, workspace.with_file_name("container"))?);
+    let peer = workspace.with_file_name("peer");
+    fs::create_dir(&peer)?;
+    assert!(can_write(&shared, peer)?);
+    let settings = scratch.join("settings");
+    fs::write(&settings, "original")?;
+    symlink("settings", scratch.join(".codex"))?;
+    assert!(!can_write(&shared, settings)?);
+    assert!(can_write(&shared, scratch.join("sibling"))?);
+    fs::remove_file(scratch.join(".codex"))?;
+    fs::remove_dir(scratch.join(".git"))?;
+    let admin = scratch.join("~/admin");
+    fs::create_dir_all(&admin)?;
+    fs::write(
+        scratch.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )?;
+    assert!(!can_write(&shared, admin.join("config"))?);
+    assert!(can_write(&shared, scratch.join("sibling"))?);
+    fs::remove_file(scratch.join(".git"))?;
+    let mut overlapping = shared.clone();
+    overlapping.entries.push(FileSystemSandboxEntry::new(
+        AbsolutePathBuf::from_absolute_path(workspace.with_file_name("container"))?.into(),
+        FileSystemAccessMode::Write,
+    ));
+    fs::create_dir(scratch.join(".git"))?;
+    assert!(!can_write(&overlapping, scratch.join(".git/config"))?);
+    assert!(can_write(&overlapping, scratch.join("sibling"))?);
+    fs::remove_dir(scratch.join(".git"))?;
+    symlink("/private/tmp", scratch.join(".codex"))?;
+    let mut both = shared.clone();
+    both.entries.push(FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::SlashTmp,
+        },
+        FileSystemAccessMode::Write,
+    ));
+    assert!(can_write(&both, workspace.with_file_name("allowed"))?);
+    fs::remove_file(scratch.join(".codex"))?;
+    symlink("/", scratch.join(".codex"))?;
+    assert!(sibling_writable(&minimal)?);
+    assert!(sibling_writable(&shared)?);
+    let scratch_grant =
+        FileSystemSandboxEntry::new(defaults[0].clone().into(), FileSystemAccessMode::Write);
+    let mut authored_scratch = minimal.clone();
+    authored_scratch.entries.push(scratch_grant.clone());
+    assert!(!sibling_writable(&authored_scratch)?);
+    assert!(can_write(&policy, workspace.join("sibling"))?);
+    assert!(!can_write(&policy, scratch.join("sibling"))?);
+    let mut explicit = policy.clone();
+    explicit.entries.push(scratch_grant);
+    assert!(!can_write(&explicit, workspace.join("sibling"))?);
+
+    fs::remove_file(scratch.join(".codex"))?;
+    let nested = scratch.join("project");
+    fs::create_dir(&nested)?;
+    let nested_metadata = nested.join(".codex");
+    for path in [&nested, &nested_metadata] {
+        authored_scratch.entries.push(FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(path)?.into(),
+            FileSystemAccessMode::Write,
+        ));
+        let resolved = authored_scratch.resolve_for_seatbelt(&workspace, &defaults[..1])?;
+        let writable = |candidate: &Path| {
+            resolved
+                .writable_roots
+                .iter()
+                .any(|root| root.is_path_writable(candidate))
+        };
+        assert!(writable(&nested.join("sibling")));
+        assert_eq!(writable(&nested_metadata), path == &nested_metadata);
+    }
+    let redirect = nested.join("redirect");
+    symlink("../other", &redirect)?;
+    symlink(&redirect, scratch.join(".codex"))?;
+    let mut overlapping = restricted_write_policy(&[&workspace, &nested]);
+    overlapping.entries.push(temp_grant);
+    assert!(can_write(&overlapping, redirect.clone())?);
+    assert!(!redirect.is_symlink());
+    fs::remove_file(scratch.join(".codex"))?;
+    let git = nested.join(".git");
+    fs::create_dir(&git)?;
+    symlink(&git, scratch.join(".codex"))?;
+    assert!(!can_write(&overlapping, git.join("config"))?);
+    assert!(can_write(&overlapping, nested.join("sibling"))?);
+    fs::remove_file(scratch.join(".codex"))?;
+    for exists in [false, true] {
+        let build = nested.join(if exists { "present" } else { "missing" });
+        fs::create_dir(&build)?;
+        let future = build.join("future");
+        if exists {
+            fs::create_dir(&future)?;
+        }
+        symlink(future, scratch.join(".codex"))?;
+        assert!(can_write(&overlapping, build.clone())?);
+        assert!(build.with_extension("moved").is_dir());
+        fs::remove_file(scratch.join(".codex"))?;
+    }
+    symlink(scratch.join("missing/target"), workspace.join(".codex"))?;
+    symlink("local/target", scratch.join(".codex"))?;
+    assert!(can_write(&policy, scratch.join("sibling"))?);
+    assert!(!can_write(&policy, scratch.join("missing"))?);
+    assert!(!can_write(&policy, scratch.join("local"))?);
+
+    fs::remove_file(scratch.join(".codex"))?;
+    symlink("hop0", scratch.join(".codex"))?;
+    for i in 0..41 {
+        symlink(format!("hop{}", i + 1), scratch.join(format!("hop{i}")))?;
+    }
+    assert!(sibling_writable(&minimal)?);
+    assert!(can_write(&policy, workspace.join("sibling"))?);
+    assert!(!can_write(&policy, scratch.join("sibling"))?);
+    let host = policy.resolve_for_enforcement(
+        &workspace,
+        codex_protocol::permissions::FileSystemPolicyProjection::PreSandboxExecutable,
+    )?;
+    assert!(
+        host.writable_roots
+            .iter()
+            .any(|root| root.is_path_writable(&scratch.join("probe")))
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn seatbelt_protects_resolved_target_of_symlinked_metadata_directory() {
     use std::os::unix::fs::symlink;
 
-    for (name, config_name) in [(".codex", "config.toml"), (".aws", "config")] {
+    for (name, config_name, cross_root) in [
+        (".codex", "config.toml", false),
+        (".aws", "config", false),
+        (".codex", "config.toml", true),
+        (".aws", "config", true),
+    ] {
         let tmp = TempDir::new().expect("tempdir");
         let writable_root = tmp.path().join("workspace");
-        let actual_config = writable_root.join("actual-config");
+        let other = if cross_root {
+            tmp.path().join("other")
+        } else {
+            writable_root.clone()
+        };
+        let actual_config = other.join("actual-config");
         let metadata_dir = writable_root.join(name);
         let config = actual_config.join(config_name);
         let probe = writable_root.join("probe");
+        fs::create_dir_all(&writable_root).expect("create workspace");
         fs::create_dir_all(&actual_config).expect("create actual config directory");
         fs::write(&config, "original").expect("write config");
-        symlink(&actual_config, &metadata_dir).expect("create metadata symlink");
-        let policy = restricted_write_policy(&[writable_root.as_path()]);
+        let (hop, policy) = if cross_root {
+            let hop = other.join("current");
+            symlink("actual-config", &hop).expect("create intermediate link");
+            symlink(&hop, &metadata_dir).expect("create metadata symlink");
+            (hop, restricted_write_policy(&[&writable_root, &other]))
+        } else {
+            symlink(&actual_config, &metadata_dir).expect("create metadata symlink");
+            (metadata_dir, restricted_write_policy(&[&writable_root]))
+        };
         let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
             command: vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                "printf ran > \"$2\" && printf escaped > \"$1\"".to_string(),
+                r#"printf ran > "$2" && printf ran > "$4" || exit 40
+                    if /bin/rm "$3"; then exit 41; fi
+                    printf escaped > "$1""#
+                    .to_string(),
                 "sh".to_string(),
                 config.display().to_string(),
                 probe.display().to_string(),
+                hop.display().to_string(),
+                other.join("sibling").display().to_string(),
             ],
             file_system_sandbox_policy: &policy,
             network_sandbox_policy: NetworkSandboxPolicy::Restricted,
             sandbox_policy_cwd: &writable_root,
             enforce_managed_network: false,
             managed_network: None,
-            environment_id: None,
-            network: None,
+
             extra_allow_unix_sockets: &[],
         })
         .expect("build seatbelt command");
@@ -2785,6 +2929,8 @@ fn seatbelt_protects_resolved_target_of_symlinked_metadata_directory() {
             fs::read_to_string(&probe).expect("read sibling probe"),
             "ran"
         );
+        assert!(hop.is_symlink());
+        assert_eq!(fs::read_to_string(other.join("sibling")).unwrap(), "ran");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success() && stderr.contains("Operation not permitted"),
@@ -2840,8 +2986,7 @@ fn create_seatbelt_args_block_first_time_dot_codex_creation_with_metadata_name_r
         sandbox_policy_cwd: repo_root.as_path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -2899,8 +3044,7 @@ fn create_seatbelt_args_with_read_only_git_pointer_file() {
         sandbox_policy_cwd: &cwd,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -2942,8 +3086,7 @@ fn create_seatbelt_args_with_read_only_git_pointer_file() {
         sandbox_policy_cwd: &cwd,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();
@@ -3000,8 +3143,7 @@ fn workspace_write_protects_linked_worktree_gitdir_under_tmp() {
         sandbox_policy_cwd: &worktree,
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .expect("create seatbelt args");
@@ -3076,8 +3218,7 @@ fn create_seatbelt_args_for_cwd_as_git_repo() {
         sandbox_policy_cwd: vulnerable_root.as_path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
+
         extra_allow_unix_sockets: &[],
     })
     .unwrap();

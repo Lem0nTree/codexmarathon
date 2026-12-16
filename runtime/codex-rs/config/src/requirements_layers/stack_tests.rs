@@ -1,9 +1,11 @@
+#![cfg(test)]
+
+//! Composition order, source tracking and configuration that must stay local.
+
 use super::super::RequirementsLayerEntry;
-use super::super::hooks::HookDirectoryField;
 use super::RequirementsCompositionError;
 use super::compose_requirements_for_hostname;
-use super::compose_requirements_for_hostname_and_hook_directory;
-use super::compose_requirements_with_hostname_resolver;
+use crate::ConfigRequirements;
 use crate::ConfigRequirementsToml;
 use crate::ConfigRequirementsWithSources;
 use crate::OtelHeadersHelperTargets;
@@ -12,7 +14,6 @@ use crate::Sourced;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use pretty_assertions::assert_eq;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use tempfile::TempDir;
 use tempfile::tempdir;
@@ -36,18 +37,6 @@ fn compose(
     )
 }
 
-fn compose_with_hook_directory_field(
-    layers: Vec<RequirementsLayerEntry>,
-    hook_directory_field: HookDirectoryField,
-) -> Result<Option<ConfigRequirementsToml>, RequirementsCompositionError> {
-    Ok(compose_requirements_for_hostname_and_hook_directory(
-        layers,
-        /*hostname*/ None,
-        hook_directory_field,
-    )?
-    .map(ConfigRequirementsWithSources::into_toml))
-}
-
 fn expected_requirements(contents: impl AsRef<str>) -> ConfigRequirementsToml {
     let mut expected: ConfigRequirementsToml =
         toml::from_str(contents.as_ref()).expect("parse expected requirements TOML");
@@ -61,10 +50,71 @@ fn expected_requirements(contents: impl AsRef<str>) -> ConfigRequirementsToml {
     expected
 }
 
+#[track_caller]
+fn assert_composed(low: &str, high: &str, expected: &str) {
+    let composed = compose(vec![
+        layer("req_low", "Low", low),
+        layer("req_high", "High", high),
+    ])
+    .expect("compose requirements")
+    .expect("requirements present");
+
+    assert_eq!(composed, expected_requirements(expected));
+}
+
 #[test]
 fn empty_layers_compose_to_none() {
     let composed = compose(Vec::new()).expect("compose empty layers");
     assert_eq!(composed, None);
+}
+
+#[test]
+fn allow_local_defaults_to_true_after_composition() {
+    for (contents, configured, allowed) in [
+        ("", None, true),
+        ("allow_local = true", Some(true), true),
+        ("allow_local = false", Some(false), false),
+    ] {
+        let raw: ConfigRequirementsToml = toml::from_str(contents).expect("valid requirements");
+        assert_eq!(raw.is_empty(), configured.is_none());
+
+        let composed = compose_requirements_for_hostname(
+            vec![
+                layer("baseline", "Baseline", contents),
+                layer("other", "Other settings", "allow_remote_control = false"),
+            ],
+            /*hostname*/ None,
+        )
+        .expect("compose requirements")
+        .expect("other settings present");
+        let toml = composed.clone().into_toml();
+        assert_eq!(toml.allow_local, configured);
+        assert_eq!(toml.local_allowed(), allowed);
+
+        let normalized = ConfigRequirements::try_from(composed).expect("normalize requirements");
+        assert_eq!(normalized.local_allowed(), allowed);
+        assert_eq!(
+            normalized.allow_local,
+            configured.map(|value| Sourced::new(
+                value,
+                RequirementSource::EnterpriseManaged {
+                    id: "baseline".to_string(),
+                    name: "Baseline".to_string(),
+                }
+            ))
+        );
+    }
+}
+
+#[test]
+fn allow_local_rejects_non_boolean_requirements() {
+    let err = compose(vec![layer(
+        "invalid",
+        "Invalid",
+        r#"allow_local = "false""#,
+    )])
+    .expect_err("a string cannot configure a boolean requirement");
+    assert!(err.to_string().contains("allow_local"), "{err}");
 }
 
 #[test]
@@ -103,14 +153,11 @@ allow_login_shell = false"#
 
 #[test]
 fn top_level_values_use_toml_priority() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 allowed_approval_policies = ["on-request"]
 allowed_sandbox_modes = ["workspace-write"]
 default_permissions = ":workspace"
+allow_local = true
 allow_remote_control = true
 unsafe_enforce_sqlite_journal_mode = false
 additional_developer_instructions = "Lower-priority instructions."
@@ -118,15 +165,12 @@ additional_developer_instructions = "Lower-priority instructions."
 [allowed_permission_profiles]
 ":read-only" = true
 ":workspace" = true
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 allowed_approval_policies = ["never"]
 allowed_sandbox_modes = ["read-only"]
 default_permissions = ":read-only"
+allow_local = false
 allow_remote_control = false
 unsafe_enforce_sqlite_journal_mode = true
 additional_developer_instructions = ""
@@ -134,19 +178,12 @@ additional_developer_instructions = ""
 [allowed_permission_profiles]
 ":danger-full-access" = false
 ":workspace" = false
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
+"#;
+    let expected = r#"
 allowed_approval_policies = ["never"]
 allowed_sandbox_modes = ["read-only"]
 default_permissions = ":read-only"
+allow_local = false
 allow_remote_control = false
 unsafe_enforce_sqlite_journal_mode = true
 additional_developer_instructions = ""
@@ -155,49 +192,33 @@ additional_developer_instructions = ""
 ":danger-full-access" = false
 ":read-only" = true
 ":workspace" = false
-"#
-        )
-    );
+"#;
+
+    assert_composed(low, high, expected);
 }
 
 #[test]
 fn new_thread_model_defaults_use_toml_priority() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 [models.new_thread]
 model = "low-priority-model"
 model_reasoning_effort = "low"
 service_tier = "flex"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 [models.new_thread]
 model = "high-priority-model"
 model_reasoning_effort = "high"
 service_tier = "fast"
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
+"#;
+    let expected = r#"
+[models.new_thread]
+model = "high-priority-model"
+model_reasoning_effort = "high"
+service_tier = "fast"
+"#;
 
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-[models.new_thread]
-model = "high-priority-model"
-model_reasoning_effort = "high"
-service_tier = "fast"
-"#
-        )
-    );
+    assert_composed(low, high, expected);
 }
 
 #[test]
@@ -523,6 +544,21 @@ exporter = { otlp-http = { endpoint = "", protocol = "binary" } }
 }
 
 #[test]
+fn cloud_requirements_cannot_configure_daemon_updates() {
+    for table in ["features", "feature_requirements"] {
+        let err = compose(vec![layer(
+            "cloud",
+            "Cloud",
+            &format!("[{table}]\ndaemon_updates = false"),
+        )])
+        .unwrap_err();
+        assert!(
+            matches!(err, RequirementsCompositionError::Parse { message, .. } if message.contains("local managed requirements"))
+        );
+    }
+}
+
+#[test]
 fn otel_cloud_requirements_cannot_install_or_reschedule_a_helper() {
     for setting in [
         "headers_helper = 'headers'",
@@ -692,11 +728,7 @@ allow_managed_hooks_only = true
 
 #[test]
 fn regular_toml_merge_recurses_into_tables() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 [features]
 beta = false
 shared = false
@@ -709,12 +741,8 @@ approval_mode = "prompt"
 
 [apps.connector_1.tools.list]
 approval_mode = "prompt"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 [features]
 alpha = true
 shared = true
@@ -724,16 +752,8 @@ enabled = true
 
 [apps.connector_1.tools.search]
 approval_mode = "approve"
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
+"#;
+    let expected = r#"
 [features]
 alpha = true
 beta = false
@@ -747,9 +767,9 @@ approval_mode = "prompt"
 
 [apps.connector_1.tools.search]
 approval_mode = "approve"
-"#
-        )
-    );
+"#;
+
+    assert_composed(low, high, expected);
 }
 
 #[test]
@@ -827,330 +847,31 @@ alpha = true
 
 #[test]
 fn mcp_requirements_use_regular_toml_merge() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 [mcp_servers.shared.identity]
 command = "low-mcp"
 
 [mcp_servers.low.identity]
 url = "https://low.example.com/mcp"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 [mcp_servers.shared.identity]
 command = "high-mcp"
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
+"#;
+    let expected = r#"
 [mcp_servers.low.identity]
 url = "https://low.example.com/mcp"
 
 [mcp_servers.shared.identity]
 command = "high-mcp"
-"#
-        )
-    );
-}
+"#;
 
-#[test]
-fn network_maps_use_regular_toml_merge() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
-[experimental_network.domains]
-"example.com" = "deny"
-"low.example.com" = "deny"
-"internal.example.com" = "allow"
-
-[experimental_network.unix_sockets]
-"/tmp/shared.sock" = "deny"
-"/tmp/low.sock" = "allow"
-"/tmp/admin.sock" = "allow"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
-[experimental_network.domains]
-"example.com" = "allow"
-"high.example.com" = "allow"
-"internal.example.com" = "deny"
-
-[experimental_network.unix_sockets]
-"/tmp/shared.sock" = "allow"
-"/tmp/high.sock" = "allow"
-"/tmp/admin.sock" = "deny"
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-[permissions.network.domains]
-"example.com" = "allow"
-"high.example.com" = "allow"
-"internal.example.com" = "deny"
-"low.example.com" = "deny"
-
-[permissions.network.unix_sockets]
-"/tmp/admin.sock" = "deny"
-"/tmp/high.sock" = "allow"
-"/tmp/low.sock" = "allow"
-"/tmp/shared.sock" = "allow"
-"#
-        )
-    );
-}
-
-#[test]
-fn network_aliases_merge_with_layer_precedence_and_sources() {
-    for (low_key, high_key) in [
-        ("network_proxy", "experimental_network"),
-        ("experimental_network", "network_proxy"),
-    ] {
-        let low = layer(
-            "req_low",
-            "Low",
-            &format!(
-                "[{low_key}]\nenabled = true\nallow_local_binding = false\n\
-                 [{low_key}.domains]\n'low.example.com' = 'allow'\n'shared.example.com' = 'allow'"
-            ),
-        );
-        let high = layer(
-            "req_high",
-            "High",
-            &format!(
-                "[{high_key}]\nenabled = false\nallow_upstream_proxy = true\n\
-                 [{high_key}.domains]\n'high.example.com' = 'allow'\n'shared.example.com' = 'deny'"
-            ),
-        );
-        let expected_source =
-            RequirementSource::composite([high.source.clone(), low.source.clone()]);
-        let composed = compose_requirements_for_hostname(vec![low, high], /*hostname*/ None)
-            .expect("compose network aliases")
-            .expect("requirements present");
-        let expected: crate::NetworkRequirementsToml = toml::from_str(
-            "enabled = false\nallow_local_binding = false\nallow_upstream_proxy = true\n[domains]\n'low.example.com' = 'allow'\n'high.example.com' = 'allow'\n'shared.example.com' = 'deny'",
-        ).expect("expected network");
-        assert_eq!(
-            composed,
-            ConfigRequirementsWithSources {
-                permissions_network: Some(Box::new(Sourced::new(
-                    expected.clone(),
-                    expected_source
-                ))),
-                ..Default::default()
-            }
-        );
-        let public_view = composed.into_toml();
-        assert_eq!(public_view.network.as_ref(), Some(&expected));
-        assert_eq!(
-            public_view
-                .permissions
-                .and_then(|permissions| permissions.network),
-            Some(Box::new(expected))
-        );
-    }
-}
-
-#[test]
-fn permissions_network_conflicts_with_top_level_network_across_layers() {
-    for table in ["network_proxy", "experimental_network"] {
-        for (root_first, root_values) in [(true, "enabled = true"), (false, "")] {
-            let root = layer("root", "Root", &format!("[{table}]\n{root_values}"));
-            let permissions = layer(
-                "permissions",
-                "Permissions",
-                "[permissions.network]\nenabled = true",
-            );
-            let root_source = root.source.clone();
-            let permissions_source = permissions.source.clone();
-            let layers = if root_first {
-                vec![root, permissions]
-            } else {
-                vec![permissions, root]
-            };
-            let err = compose_requirements_for_hostname(layers, /*hostname*/ None)
-                .expect_err("network requirement surfaces must not coexist")
-                .to_string();
-            assert!(err.contains(&root_source.to_string()), "{err}");
-            assert!(err.contains(&permissions_source.to_string()), "{err}");
-        }
-    }
-}
-
-#[test]
-fn shadowed_allows_agree_across_network_spellings() {
-    let legacy = "[experimental_network]\nallowed_domains = ['a.test', 'b.test']\ndenied_domains = ['a.test', 'b.test']";
-    let expected = expected_requirements(
-        "[permissions.network.domains]\n'a.test' = 'deny'\n'b.test' = 'deny'",
-    );
-    for nested in [
-        "[permissions.network]\nallowed_domains = ['a.test']\ndenied_domains = ['a.test', 'b.test']",
-        "[permissions.network.domains]\n'a.test' = 'deny'\n'b.test' = 'deny'",
-    ] {
-        let dual = format!("{legacy}\n{nested}");
-        assert_eq!(
-            compose(vec![layer("same", "Same", &dual)]).expect("both hosts remain denied"),
-            Some(expected.clone()),
-        );
-    }
-}
-
-#[test]
-fn empty_network_allowlist_clears_inherited_allows() {
-    for table in ["experimental_network", "permissions.network"] {
-        let low = format!(
-            "[{table}]\nallowed_domains = ['inherited.test']\ndenied_domains = ['blocked.test']"
-        );
-        let clear = format!("[{table}]\nallowed_domains = []");
-        assert_eq!(
-            compose(vec![
-                layer("low", "Low", &low),
-                layer("high", "High", &clear)
-            ])
-            .expect("clear inherited allowlist"),
-            Some(expected_requirements(
-                "[permissions.network.domains]\n'blocked.test' = 'deny'"
-            ))
-        );
-    }
-}
-
-#[test]
-fn network_surfaces_in_one_layer_must_agree() {
-    for table in ["network_proxy", "experimental_network"] {
-        for fields in ["", "allowed_domains = []", "description = 'device policy'"] {
-            let entry = layer("device", "Device", &format!("[{table}]\n{fields}"));
-            let expected = Sourced::new(
-                crate::NetworkRequirementsToml::default(),
-                entry.source.clone(),
-            );
-            assert_eq!(
-                compose_requirements_for_hostname([entry], /*hostname*/ None)
-                    .expect("valid legacy input"),
-                Some(ConfigRequirementsWithSources {
-                    permissions_network: Some(Box::new(expected)),
-                    ..Default::default()
-                }),
-            );
-        }
-        let legacy_lists = "allowed_domains = ['MANAGED.TEST.']\ndenied_domains = ['2001:db8::1']";
-        let legacy_map = "domains = { 'MANAGED.TEST.' = 'allow', '2001:db8::1' = 'deny' }";
-        let nested_lists =
-            "allowed_domains = ['managed.test']\ndenied_domains = ['2001:0db8:0:0:0:0:0:1']";
-        let nested_map = "domains = { 'managed.test' = 'allow', '2001:0db8:0:0:0:0:0:1' = 'deny' }";
-        let expected = expected_requirements(format!(
-            "[permissions.network]\n{legacy_lists}\nreview_domains = ['*.First.Test.', 'second.test', '2001:db8::2']"
-        ));
-        for legacy in [legacy_lists, legacy_map] {
-            for nested in [nested_lists, nested_map] {
-                let dual = format!(
-                    "[{table}]\n{legacy}\nreview_domains = ['*.First.Test.', 'second.test', '2001:db8::2']\n\
-                     [permissions.network]\n{nested}\nreview_domains = ['SECOND.TEST.', '?*.first.test', '*.first.test', '2001:0db8:0:0:0:0:0:2']"
-                );
-                assert_eq!(
-                    compose(vec![layer("same", "Same", &dual)]).expect("equivalent copies"),
-                    Some(expected.clone())
-                );
-            }
-        }
-        // An exact allow/deny pair stays a single denial even when only the nested
-        // copy supplies the shadowed allow. The published denial keeps the legacy text.
-        for (left, right, published) in [
-            (
-                "allowed_domains = ['ONE.TEST.']\ndenied_domains = ['ONE.TEST.']",
-                "denied_domains = ['one.test']",
-                "ONE.TEST.",
-            ),
-            (
-                "denied_domains = ['one.test']",
-                "allowed_domains = ['ONE.TEST.']\ndenied_domains = ['ONE.TEST.']",
-                "one.test",
-            ),
-        ] {
-            let dual = format!("[{table}]\n{left}\n[permissions.network]\n{right}");
-            assert_eq!(
-                compose(vec![layer("same", "Same", &dual)]).expect("equivalent list operations"),
-                Some(expected_requirements(format!(
-                    "[permissions.network]\ndenied_domains = ['{published}']"
-                ))),
-            );
-        }
-        for (legacy, nested) in [
-            (
-                "allowed_domains = ['127.0.0.1:*']",
-                "allowed_domains = ['127.0.0.1']",
-            ),
-            (
-                "allowed_domains = ['one.test']",
-                "allowed_domains = ['one.test:443/path']",
-            ),
-            (
-                "review_domains = ['*.one.test']",
-                "review_domains = ['**.ONE.TEST.']",
-            ),
-            (
-                "allowed_domains = ['ONE.TEST.']\ndenied_domains = ['one.test']",
-                "denied_domains = ['one.test']",
-            ),
-        ] {
-            let conflicting = format!("[{table}]\n{legacy}\n[permissions.network]\n{nested}");
-            assert!(matches!(
-                compose(vec![layer("conflict", "Conflict", &conflicting)]),
-                Err(RequirementsCompositionError::Parse { .. })
-            ));
-        }
-        let shadowed = format!(
-            "[{table}]\nallowed_domains = ['host.test']\ndenied_domains = ['host.test']\n[permissions.network]\nallowed_domains = []\ndenied_domains = ['host.test']"
-        );
-        assert!(matches!(
-            compose(vec![layer("dual", "Dual", &shadowed)]),
-            Err(RequirementsCompositionError::Parse { message, .. }) if message.contains("different allowed_domains replacements")
-        ));
-        let entry = layer(
-            "invalid",
-            "Invalid",
-            &format!("[{table}]\n[permissions.network]\nenabled = false"),
-        );
-        let source = entry.source.clone();
-        let err = compose_requirements_for_hostname(vec![entry], /*hostname*/ None)
-            .expect_err("conflicting network requirement surfaces must fail within one layer");
-        assert!(
-            matches!(&err, RequirementsCompositionError::Parse { layer_source, .. } if *layer_source == source),
-            "{err}"
-        );
-        assert!(err.to_string().contains("same network policy"), "{err}");
-    }
+    assert_composed(low, high, expected);
 }
 
 #[test]
 fn browser_and_computer_use_requirements_use_regular_toml_merge() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 allow_browser_and_computer_use = true
 
 [browser_use]
@@ -1174,12 +895,8 @@ default_app_access = "allow"
 
 [computer_use.windows.aumids]
 "Microsoft.Paint_8wekyb3d8bbwe!App" = "allow"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 allow_browser_and_computer_use = false
 
 [browser_use]
@@ -1205,16 +922,8 @@ publisher_name = "CN=Google LLC"
 product_name = "Google Chrome"
 binary_name = "chrome.exe"
 access = "deny"
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
+"#;
+    let expected = r#"
 allow_browser_and_computer_use = false
 
 [browser_use]
@@ -1247,9 +956,9 @@ publisher_name = "CN=Google LLC"
 product_name = "Google Chrome"
 binary_name = "chrome.exe"
 access = "deny"
-"#
-        )
-    );
+"#;
+
+    assert_composed(low, high, expected);
 }
 
 #[test]
@@ -1281,641 +990,20 @@ fn webmcp_requirements_preserve_managed_layer_precedence() {
 
 #[test]
 fn windows_requirements_use_regular_toml_merge() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 [windows]
 allowed_sandbox_implementations = ["unelevated"]
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 [windows]
 allowed_sandbox_implementations = ["elevated"]
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
+"#;
+    let expected = r#"
 [windows]
 allowed_sandbox_implementations = ["elevated"]
-"#
-        )
-    );
-}
+"#;
 
-#[test]
-fn remote_sandbox_config_is_applied_per_layer() {
-    let composed = compose_requirements_for_hostname(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-allowed_sandbox_modes = ["read-only"]
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[[remote_sandbox_config]]
-hostname_patterns = ["build-*.example.com"]
-allowed_sandbox_modes = ["workspace-write"]
-"#,
-            ),
-        ],
-        Some("BUILD-01.EXAMPLE.COM."),
-    )
-    .expect("compose requirements")
-    .expect("requirements present")
-    .into_toml();
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-allowed_sandbox_modes = ["workspace-write"]
-"#
-        )
-    );
-}
-
-#[test]
-fn unmatched_remote_sandbox_config_does_not_shadow_lower_layers() {
-    let composed = compose_requirements_for_hostname(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-allowed_sandbox_modes = ["read-only"]
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[[remote_sandbox_config]]
-hostname_patterns = ["mac-*.example.com"]
-allowed_sandbox_modes = ["workspace-write"]
-"#,
-            ),
-        ],
-        Some("linux-01.example.com"),
-    )
-    .expect("compose requirements")
-    .expect("requirements present")
-    .into_toml();
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-allowed_sandbox_modes = ["read-only"]
-"#
-        )
-    );
-}
-
-#[test]
-fn hostname_resolver_is_not_called_without_remote_sandbox_config() {
-    let calls = Cell::<usize>::default();
-    let composed = compose_requirements_with_hostname_resolver(
-        vec![layer(
-            "req",
-            "No remote selector",
-            r#"
-allowed_sandbox_modes = ["read-only"]
-"#,
-        )],
-        || {
-            calls.set(calls.get() + 1);
-            Some("build-01.example.com".to_string())
-        },
-    )
-    .expect("compose requirements")
-    .expect("requirements present")
-    .into_toml();
-
-    assert_eq!(calls.get(), 0);
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-allowed_sandbox_modes = ["read-only"]
-"#
-        )
-    );
-}
-
-#[test]
-fn hostname_resolver_is_called_once_for_multiple_remote_sandbox_layers() {
-    let calls = Cell::<usize>::default();
-    let composed = compose_requirements_with_hostname_resolver(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-[[remote_sandbox_config]]
-hostname_patterns = ["build-*.example.com"]
-allowed_sandbox_modes = ["read-only"]
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[[remote_sandbox_config]]
-hostname_patterns = ["build-*.example.com"]
-allowed_sandbox_modes = ["workspace-write"]
-"#,
-            ),
-        ],
-        || {
-            calls.set(calls.get() + 1);
-            Some("build-01.example.com".to_string())
-        },
-    )
-    .expect("compose requirements")
-    .expect("requirements present")
-    .into_toml();
-
-    assert_eq!(calls.get(), 1);
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-allowed_sandbox_modes = ["workspace-write"]
-"#
-        )
-    );
-}
-
-#[test]
-fn rules_are_appended_in_priority_order() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
-[[rules.prefix_rules]]
-pattern = [{ token = "npm" }]
-decision = "prompt"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
-[[rules.prefix_rules]]
-pattern = [{ token = "git" }]
-decision = "forbidden"
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-[[rules.prefix_rules]]
-pattern = [{ token = "git" }]
-decision = "forbidden"
-
-[[rules.prefix_rules]]
-pattern = [{ token = "npm" }]
-decision = "prompt"
-"#
-        )
-    );
-}
-
-#[test]
-fn hooks_append_groups_and_reject_conflicting_managed_dirs() {
-    let composed = compose_with_hook_directory_field(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-[hooks]
-managed_dir = "/managed/hooks"
-
-[[hooks.PreToolUse]]
-matcher = "Bash"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "low"
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[hooks]
-managed_dir = "/managed/hooks"
-
-[[hooks.PreToolUse]]
-matcher = "Edit"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "high"
-"#,
-            ),
-        ],
-        HookDirectoryField::ManagedDir,
-    )
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-[hooks]
-managed_dir = "/managed/hooks"
-
-[[hooks.PreToolUse]]
-matcher = "Edit"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "high"
-
-[[hooks.PreToolUse]]
-matcher = "Bash"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "low"
-"#
-        )
-    );
-
-    let err = compose_with_hook_directory_field(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-[hooks]
-managed_dir = "/managed/low"
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[hooks]
-managed_dir = "/managed/high"
-"#,
-            ),
-        ],
-        HookDirectoryField::ManagedDir,
-    )
-    .expect_err("conflicting managed dirs should fail closed");
-    assert!(err.to_string().contains("hooks.managed_dir"));
-    assert!(err.to_string().contains("High (req_high)"));
-    assert!(err.to_string().contains("Low (req_low)"));
-}
-
-#[test]
-fn active_windows_managed_dir_conflicts_fail_closed() {
-    let err = compose_with_hook_directory_field(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-[hooks]
-windows_managed_dir = 'C:\managed\low'
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[hooks]
-windows_managed_dir = 'C:\managed\high'
-"#,
-            ),
-        ],
-        HookDirectoryField::WindowsManagedDir,
-    )
-    .expect_err("conflicting windows managed dirs should fail closed");
-
-    assert!(err.to_string().contains("hooks.windows_managed_dir"));
-    assert!(err.to_string().contains("High (req_high)"));
-    assert!(err.to_string().contains("Low (req_low)"));
-}
-
-#[test]
-fn inactive_hook_dir_conflicts_do_not_fail_composition() {
-    let composed = compose_with_hook_directory_field(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-[hooks]
-managed_dir = "/managed/hooks"
-windows_managed_dir = 'C:\managed\low'
-
-[[hooks.PreToolUse]]
-matcher = "Bash"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "low"
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[hooks]
-managed_dir = "/managed/hooks"
-windows_managed_dir = 'C:\managed\high'
-
-[[hooks.PreToolUse]]
-matcher = "Edit"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "high"
-"#,
-            ),
-        ],
-        HookDirectoryField::ManagedDir,
-    )
-    .expect("inactive windows managed dir conflict should not fail")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-[hooks]
-managed_dir = "/managed/hooks"
-windows_managed_dir = 'C:\managed\high'
-
-[[hooks.PreToolUse]]
-matcher = "Edit"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "high"
-
-[[hooks.PreToolUse]]
-matcher = "Bash"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "low"
-"#
-        )
-    );
-
-    let composed = compose_with_hook_directory_field(
-        vec![
-            layer(
-                "req_low",
-                "Low",
-                r#"
-[hooks]
-managed_dir = "/managed/low"
-windows_managed_dir = 'C:\managed\hooks'
-
-[[hooks.PreToolUse]]
-matcher = "Bash"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "low"
-"#,
-            ),
-            layer(
-                "req_high",
-                "High",
-                r#"
-[hooks]
-managed_dir = "/managed/high"
-windows_managed_dir = 'C:\managed\hooks'
-
-[[hooks.PreToolUse]]
-matcher = "Edit"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "high"
-"#,
-            ),
-        ],
-        HookDirectoryField::WindowsManagedDir,
-    )
-    .expect("inactive managed dir conflict should not fail")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
-[hooks]
-managed_dir = "/managed/high"
-windows_managed_dir = 'C:\managed\hooks'
-
-[[hooks.PreToolUse]]
-matcher = "Edit"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "high"
-
-[[hooks.PreToolUse]]
-matcher = "Bash"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "low"
-"#
-        )
-    );
-}
-
-#[test]
-fn permissions_deny_read_unions_while_profiles_use_regular_toml_merge() {
-    let high_path = if cfg!(windows) {
-        "C:\\secret"
-    } else {
-        "/secret"
-    };
-    let low_path = if cfg!(windows) {
-        "C:\\other-secret"
-    } else {
-        "/other-secret"
-    };
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            &format!(
-                r#"
-[permissions.filesystem]
-deny_read = [{high_path:?}, {low_path:?}]
-
-[permissions.managed-standard]
-description = "Low profile"
-extends = ":workspace"
-"#
-            ),
-        ),
-        layer(
-            "req_high",
-            "High",
-            &format!(
-                r#"
-[permissions.filesystem]
-deny_read = [{high_path:?}]
-
-[permissions.managed-standard]
-description = "High profile"
-"#
-            ),
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(format!(
-            r#"
-[permissions.filesystem]
-deny_read = [{high_path:?}, {low_path:?}]
-
-[permissions.managed-standard]
-description = "High profile"
-extends = ":workspace"
-"#
-        ))
-    );
-}
-
-#[test]
-fn permissions_network_merges_with_higher_precedence_filesystem_requirements() {
-    let denied_path = if cfg!(windows) {
-        "C:\\secret"
-    } else {
-        "/secret"
-    };
-    let low = layer(
-        "req_low",
-        "Low",
-        "[permissions.network]\nenabled = true\n[permissions.managed]\nextends = ':workspace'",
-    );
-    let high = layer(
-        "req_high",
-        "High",
-        &format!(
-            r#"
-[permissions.filesystem]
-deny_read = [{denied_path:?}]
-
-[permissions.network.domains]
-'example.com' = 'allow'
-"#
-        ),
-    );
-    let network_source = RequirementSource::composite([high.source.clone(), low.source.clone()]);
-    let filesystem_source = high.source.clone();
-    let composed = compose_requirements_for_hostname(
-        [
-            low,
-            high,
-            layer(
-                "profile",
-                "Profile",
-                "[permissions.other]\nextends = ':workspace'\n[permissions.other.network]\nenabled = false",
-            ),
-        ],
-        /*hostname*/ None,
-    )
-    .expect("compose requirements")
-    .expect("requirements present");
-    let effective = crate::ConfigRequirements::try_from(composed.clone()).expect("requirements");
-    assert_eq!(effective.network.expect("network").source, network_source);
-    assert_eq!(
-        effective.filesystem.expect("filesystem").source,
-        filesystem_source
-    );
-    assert_eq!(
-        composed.into_toml(),
-        expected_requirements(format!(
-            r#"
-[permissions.filesystem]
-deny_read = [{denied_path:?}]
-
-[permissions.network]
-enabled = true
-[permissions.network.domains]
-'example.com' = 'allow'
-
-[permissions.other]
-extends = ":workspace"
-[permissions.other.network]
-enabled = false
-
-[permissions.managed]
-extends = ":workspace"
-"#
-        ))
-    );
-}
-
-#[test]
-fn deny_read_only_layers_do_not_leave_empty_permissions_tables() {
-    let path = if cfg!(windows) {
-        "C:\\secret"
-    } else {
-        "/secret"
-    };
-    let composed = compose(vec![layer(
-        "req_high",
-        "High",
-        &format!(
-            r#"
-[permissions.filesystem]
-deny_read = [{path:?}]
-"#
-        ),
-    )])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(format!(
-            r#"
-[permissions.filesystem]
-deny_read = [{path:?}]
-"#
-        ))
-    );
+    assert_composed(low, high, expected);
 }
 
 #[test]
@@ -1933,11 +1021,7 @@ fn parse_error_names_layer() {
 
 #[test]
 fn marketplace_allowed_sources_use_default_toml_merge() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 [marketplaces]
 restrict_to_allowed_sources = true
 
@@ -1949,24 +1033,12 @@ ref = "main"
 [marketplaces.allowed_sources.other]
 source = "git"
 url = "https://github.com/example/other.git"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 [marketplaces.allowed_sources.shared]
 ref = "release"
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
+"#;
+    let expected = r#"
 [marketplaces]
 restrict_to_allowed_sources = true
 
@@ -1978,49 +1050,33 @@ ref = "release"
 [marketplaces.allowed_sources.other]
 source = "git"
 url = "https://github.com/example/other.git"
-"#,
-        )
-    );
+"#;
+
+    assert_composed(low, high, expected);
 }
 
 #[test]
 fn marketplace_source_switch_uses_default_toml_merge() {
-    let composed = compose(vec![
-        layer(
-            "req_low",
-            "Low",
-            r#"
+    let low = r#"
 [marketplaces.allowed_sources.company]
 source = "git"
 url = "https://github.com/example/plugins.git"
 ref = "main"
-"#,
-        ),
-        layer(
-            "req_high",
-            "High",
-            r#"
+"#;
+    let high = r#"
 [marketplaces.allowed_sources.company]
 source = "host_pattern"
 host_pattern = '^github\.example\.com$'
-"#,
-        ),
-    ])
-    .expect("compose requirements")
-    .expect("requirements present");
-
-    assert_eq!(
-        composed,
-        expected_requirements(
-            r#"
+"#;
+    let expected = r#"
 [marketplaces.allowed_sources.company]
 source = "host_pattern"
 url = "https://github.com/example/plugins.git"
 ref = "main"
 host_pattern = '^github\.example\.com$'
-"#,
-        )
-    );
+"#;
+
+    assert_composed(low, high, expected);
 }
 
 #[test]
@@ -2105,6 +1161,227 @@ request_headers = [{ name = "x-old", value = "old" }]"#,
     }
 }
 
+const GATEWAY_AUTH: &str = r#"
+authorization_url = "https://login.example/authorize"
+token_url = "https://login.example/token"
+client_id = "native-client"
+scopes = ["gateway.access", "offline_access"]
+"#;
+
+fn mdm_gateway() -> RequirementsLayerEntry {
+    RequirementsLayerEntry::from_toml(
+        RequirementSource::MdmManagedPreferences {
+            domain: "com.openai.codex".into(),
+            key: "requirements_toml_base64".into(),
+        },
+        format!(
+            "[gateway]\nbase_url = 'https://new.example/team/'\n[gateway.auth]\n{GATEWAY_AUTH}"
+        ),
+    )
+}
+
+#[test]
+fn mdm_gateway_replaces_system_enrollment_as_a_unit() {
+    let system = RequirementsLayerEntry::from_toml(
+        RequirementSource::SystemRequirementsToml {
+            file: AbsolutePathBuf::from_absolute_path(
+                std::env::temp_dir().join("requirements.toml"),
+            )
+            .unwrap(),
+        },
+        format!(
+            "[gateway]\nname = 'Acme Gateway'\nbase_url = 'https://old.example'\n[gateway.auth]\nresource = 'old-audience'\n{GATEWAY_AUTH}"
+        ),
+    );
+    let system_only = compose(vec![system.clone()]).unwrap().unwrap();
+    assert_eq!(system_only.model_provider.as_deref(), Some("gateway"));
+    assert_eq!(
+        system_only.model_providers.unwrap()["gateway"].name,
+        "Acme Gateway"
+    );
+
+    let actual = compose(vec![
+        system,
+        layer("remote", "Policy", "allow_login_shell = false"),
+        mdm_gateway(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        actual,
+        expected_requirements(format!(
+            r#"
+allow_login_shell = false
+model_provider = "gateway"
+allowed_model_providers = ["gateway"]
+
+[config_server]
+base_url = "https://new.example/team"
+[config_server.oauth]
+{GATEWAY_AUTH}
+[model_providers.gateway]
+name = "Gateway"
+base_url = "https://new.example/team/v1"
+model_catalog_url = "https://new.example/team/v1/models"
+usage_url = "https://new.example/team/v1/usage/me"
+wire_api = "responses"
+requires_openai_auth = false
+[model_providers.gateway.gateway_oauth]
+{GATEWAY_AUTH}
+"#
+        ))
+    );
+}
+
+#[test]
+fn gateway_adds_itself_to_the_winning_list_without_trusting_a_lower_local_file() {
+    let system = RequirementsLayerEntry::from_toml(
+        RequirementSource::SystemRequirementsToml {
+            file: AbsolutePathBuf::from_absolute_path(
+                std::env::temp_dir().join("requirements.toml"),
+            )
+            .unwrap(),
+        },
+        "chatgpt_base_url = 'https://local.example'\nallowed_model_providers = ['local']\n[model_providers.company]\nname = 'Local'\nbase_url = 'https://local.example'",
+    );
+    let cloud = layer(
+        "remote",
+        "Policy",
+        "allowed_model_providers = ['company', 'gateway', 'openai']\n[model_providers.company]\nname = 'Company'",
+    );
+    let policy = compose(vec![system.clone(), cloud.clone(), mdm_gateway()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        policy.allowed_model_providers,
+        Some(vec!["gateway".into(), "company".into(), "openai".into()])
+    );
+    assert_eq!(policy.chatgpt_base_url, None);
+    assert_eq!(policy.model_provider, None);
+    assert_eq!(policy.model_providers.unwrap()["company"].base_url, None);
+
+    let mdm = RequirementsLayerEntry::from_toml(
+        mdm_gateway().source,
+        "allowed_model_providers = []\n[gateway]\nbase_url = 'https://gateway.example'",
+    );
+    let policy = compose(vec![system, cloud, mdm]).unwrap().unwrap();
+    assert_eq!(
+        policy.chatgpt_base_url.as_deref(),
+        Some("https://local.example")
+    );
+    assert_eq!(policy.allowed_model_providers, Some(vec!["gateway".into()]));
+    assert_eq!(policy.model_provider.as_deref(), Some("gateway"));
+}
+
+#[test]
+fn gateway_keeps_provider_auth_out_of_config_server_oauth() {
+    let expected = expected_requirements(format!(
+        "[config_server]\nbase_url = 'https://gateway.example'\n[config_server.oauth]\n{GATEWAY_AUTH}"
+    ));
+    for (opt_in, requires_openai_auth) in [("", false), ("requires_openai_auth = true", true)] {
+        let entry = RequirementsLayerEntry::from_toml(
+            mdm_gateway().source,
+            format!(
+                r#"
+[gateway]
+base_url = "https://gateway.example"
+{opt_in}
+[gateway.auth]
+{GATEWAY_AUTH}
+[gateway.auth.delivery]
+kind = "header"
+name = "X-Gateway-Authorization"
+"#
+            ),
+        );
+        let requirements = compose(vec![entry]).unwrap().unwrap();
+        assert_eq!(requirements.config_server, expected.config_server);
+        let providers = requirements.model_providers.unwrap();
+        let provider = &providers["gateway"];
+        assert_eq!(provider.requires_openai_auth, requires_openai_auth);
+        assert_eq!(
+            provider.usage_url.as_deref().map(String::as_str),
+            Some("https://gateway.example/v1/usage/me")
+        );
+        assert_eq!(
+            provider.gateway_oauth.as_ref().unwrap().delivery(),
+            &codex_model_provider_info::GatewayOAuthDelivery::Header {
+                name: "X-Gateway-Authorization".into(),
+                scheme: "Bearer".into(),
+            }
+        );
+    }
+}
+
+#[test]
+fn remote_requirements_cannot_enroll_or_reroute_gateway() {
+    for (contents, field) in [
+        (
+            "[gateway]\nbase_url = 'https://other.example'",
+            "local managed requirements",
+        ),
+        ("model_provider = 'other'", "model_provider"),
+        (
+            "[model_providers.gateway]\nbase_url = 'https://other.example/v1'",
+            "model_providers.gateway",
+        ),
+    ] {
+        let err = compose(vec![mdm_gateway(), layer("remote", "Policy", contents)]).unwrap_err();
+        assert!(err.to_string().contains(field), "{err}");
+    }
+}
+
+#[test]
+fn gateway_accepts_loopback_http() {
+    let entry = RequirementsLayerEntry::from_toml(
+        mdm_gateway().source,
+        format!("[gateway]\nbase_url = 'http://127.0.0.1:8887'\n[gateway.auth]\n{GATEWAY_AUTH}"),
+    );
+    let policy = compose(vec![entry]).unwrap().unwrap();
+    assert_eq!(
+        policy.config_server.unwrap().base_url,
+        "http://127.0.0.1:8887"
+    );
+}
+
+#[test]
+fn gateway_rejects_invalid_enrollment() {
+    let named_gateway = |name: &str| {
+        format!(
+            "[gateway]\nname = '{name}'\nbase_url = 'https://gateway.example'\n[gateway.auth]\n{GATEWAY_AUTH}"
+        )
+    };
+    for (contents, error) in [
+        (named_gateway(" "), "gateway.name"),
+        ("[gateway]\nbase_url = 'https://gateway.example'\n[gateway.auth]\nauthorization_url = 'https://login.example/authorize'".to_string(), "token_url"),
+        ("[gateway]\nbase_url = 'https://gateway.example'\n[gateway.auth]\nclient_di = 'typo'".to_string(), "gateway"),
+        (
+            format!(
+                "[gateway]\nbase_url = 'https://gateway.example'\nrequires_openai_auth = true\n[gateway.auth]\n{GATEWAY_AUTH}"
+            ),
+            "Header conflict",
+        ),
+        (named_gateway("OpenAI"), "gateway.name"),
+        (named_gateway("Azure"), "gateway.name"),
+        (
+            format!(
+                "[gateway]\nbase_url = 'http://gateway.example'\n[gateway.auth]\n{GATEWAY_AUTH}"
+            ),
+            "HTTPS",
+        ),
+        (
+            format!(
+                "[config_server]\nbase_url = 'https://other.example'\n[gateway]\nbase_url = 'https://gateway.example'\n[gateway.auth]\n{GATEWAY_AUTH}"
+            ),
+            "config_server",
+        ),
+    ] {
+        let layer = RequirementsLayerEntry::from_toml(mdm_gateway().source, contents);
+        let err = compose(vec![layer]).unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
+}
+
 #[test]
 fn higher_priority_config_server_replaces_previous_oauth_settings() {
     let actual = crate::compose_requirements([
@@ -2163,3 +1440,7 @@ fn fetched_policy_cannot_change_config_server() {
             .contains("only be configured in local managed requirements")
     );
 }
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod policy;

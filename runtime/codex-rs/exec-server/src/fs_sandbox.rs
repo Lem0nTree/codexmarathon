@@ -1,10 +1,15 @@
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 #[cfg(any(windows, test))]
 use std::time::Duration;
 
 use codex_exec_server_protocol::JSONRPCErrorError;
+use codex_protocol::permissions::FileSystemPath;
+use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_sandboxing::SandboxCommand;
 use codex_sandboxing::SandboxExecRequest;
+use codex_sandboxing::SandboxExecutables;
 use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxTransformRequest;
 use codex_utils_path_uri::PathUri;
@@ -14,9 +19,7 @@ use codex_utils_pty::Command;
 #[cfg(target_os = "macos")]
 use codex_utils_pty::DescriptorPolicy;
 use codex_utils_pty::SpawnFallback;
-#[cfg(any(windows, test))]
 use tokio::io::AsyncBufReadExt;
-#[cfg(any(windows, test))]
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
@@ -26,13 +29,13 @@ use crate::fs_helper::CODEX_FS_HELPER_ARG1;
 use crate::fs_helper::FsHelperPayload;
 use crate::fs_helper::FsHelperRequest;
 use crate::fs_helper::FsHelperResponse;
+use crate::fs_helper_pool::HelperPool;
 use crate::rpc::internal_error;
 use crate::rpc::invalid_request;
 
 const FS_HELPER_ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "TMP", "TEMP"];
 #[cfg(any(windows, test))]
 const FS_HELPER_EXIT_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 2);
-#[cfg(any(windows, test))]
 const MAX_FS_HELPER_STDERR_BYTES: u64 = 4096;
 #[cfg(debug_assertions)]
 const FS_HELPER_BAZEL_BWRAP_ENV_ALLOWLIST: &[&str] = &[
@@ -44,15 +47,24 @@ const FS_HELPER_BAZEL_BWRAP_ENV_ALLOWLIST: &[&str] = &[
     "TEST_WORKSPACE",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct FileSystemSandboxRunner {
+    helpers: Arc<HelperPool>,
+    sandbox_manager: SandboxManager,
     runtime_paths: ExecServerRuntimeOptions,
     helper_env: HashMap<String, String>,
 }
 
 impl FileSystemSandboxRunner {
     pub(crate) fn new(runtime_paths: ExecServerRuntimeOptions) -> Self {
+        let sandbox_manager = SandboxManager::for_file_system_helpers()
+            .with_linux_sandbox_pid_namespace(runtime_paths.linux_sandbox_pid_namespace);
+        #[cfg(target_os = "macos")]
+        let sandbox_manager = sandbox_manager
+            .with_allowed_symlinked_codex_home(runtime_paths.allowed_symlinked_codex_home.clone());
         Self {
+            helpers: Arc::default(),
+            sandbox_manager,
             runtime_paths,
             helper_env: helper_env(),
         }
@@ -66,6 +78,16 @@ impl FileSystemSandboxRunner {
     ) -> Result<FsHelperPayload, JSONRPCErrorError> {
         let command = self.prepare_command(sandbox).await?;
         let request_json = serde_json::to_vec(&request).map_err(json_error)?;
+        if let Some(response) = self
+            .helpers
+            .try_read(&command, &request, &request_json)
+            .await
+        {
+            return match response {
+                FsHelperResponse::Ok(payload) => Ok(payload),
+                FsHelperResponse::Error(error) => Err(error),
+            };
+        }
         run_command(command, request_json).await
     }
 
@@ -88,22 +110,6 @@ impl FileSystemSandboxRunner {
         sandbox: &FileSystemSandboxContext,
     ) -> Result<SandboxExecRequest, JSONRPCErrorError> {
         let helper = &self.runtime_paths.codex_self_exe;
-        let mut helper_readable_paths = Vec::new();
-        if !sandbox.use_legacy_landlock {
-            helper_readable_paths.push(helper.clone());
-            if let Some(linux_helper) = &self.runtime_paths.codex_linux_sandbox_exe
-                && linux_helper != helper
-            {
-                helper_readable_paths.push(linux_helper.clone());
-            }
-        }
-
-        let sandbox_manager = SandboxManager::for_file_system_helpers()
-            .with_linux_sandbox_pid_namespace(self.runtime_paths.linux_sandbox_pid_namespace);
-        #[cfg(target_os = "macos")]
-        let sandbox_manager = sandbox_manager.with_allowed_symlinked_codex_home(
-            self.runtime_paths.allowed_symlinked_codex_home.clone(),
-        );
         let (selection, windows_sandbox_level) =
             crate::sandbox_selection::sandbox_selection(sandbox);
         // Requests use absolute paths. Start at the filesystem root even if the policy cwd was
@@ -115,27 +121,63 @@ impl FileSystemSandboxRunner {
             .ancestors()
             .last()
             .ok_or_else(|| invalid_request("filesystem sandbox cwd has no root".to_string()))?;
+        // The Linux binder freezes :tmpdir into the policy before the helper starts at /.
+        // Resolve against the executor's current cwd, just as environment/info does.
+        let tmpdir_rule = FileSystemPath::Special {
+            value: FileSystemSpecialPath::Tmpdir,
+        };
+        let mut policy_env = self.helper_env.clone();
+        let original_tmpdir = if cfg!(target_os = "linux")
+            && let Some(tmpdir) = policy_env.get_mut("TMPDIR")
+            && !tmpdir.is_empty()
+            && Path::new(tmpdir).is_relative()
+            && sandbox
+                .permissions
+                .file_system_sandbox_policy()
+                .entries
+                .iter()
+                .any(|entry| entry.path == tmpdir_rule)
+        {
+            let directories = crate::EnvironmentInfo::local_temporary_directories();
+            if let Some(expected) = &sandbox.temporary_directories
+                && *expected != directories
+            {
+                return Err(invalid_request(
+                    "temporary directories do not match the executor".into(),
+                ));
+            }
+            let resolved = directories
+                .first()
+                .and_then(|uri| uri.to_abs_path().ok())
+                .and_then(|path| path.as_path().to_str().map(str::to_owned))
+                .ok_or_else(|| {
+                    invalid_request("cannot resolve relative TMPDIR on the executor".into())
+                })?;
+            Some(std::mem::replace(tmpdir, resolved))
+        } else {
+            None
+        };
         let command = SandboxCommand {
             program: helper.as_os_str().to_owned(),
             args: vec![CODEX_FS_HELPER_ARG1.to_string()],
             cwd: PathUri::from_abs_path(&helper_cwd),
-            env: self.helper_env.clone(),
+            env: policy_env,
             managed_network: None,
             additional_permissions: None,
         };
-        let mut request = sandbox_manager
+        let mut request = self
+            .sandbox_manager
             .transform(SandboxTransformRequest {
                 command,
                 permissions: &sandbox.permissions,
                 workspace_roots: Some(&sandbox.workspace_roots),
-                runtime_readable_paths: Some(&helper_readable_paths),
                 selection,
                 network: Default::default(),
                 sandbox_policy_cwd: &sandbox.cwd,
-                sandbox_exe: if cfg!(windows) {
-                    Some(helper.as_path())
-                } else {
-                    self.runtime_paths.codex_linux_sandbox_exe.as_deref()
+                executables: SandboxExecutables::Executor {
+                    codex: helper,
+                    linux_sandbox: self.runtime_paths.codex_linux_sandbox_exe.as_ref(),
+                    arg0: None,
                 },
                 use_legacy_landlock: sandbox.use_legacy_landlock,
                 windows_sandbox_level,
@@ -151,6 +193,10 @@ impl FileSystemSandboxRunner {
             })?
             .into_command_request()
             .map_err(io_error)?;
+        // Only the policy uses the resolved path. Keep the helper's scratch directory unchanged.
+        if let Some(tmpdir) = original_tmpdir {
+            request.env.insert("TMPDIR".into(), tmpdir);
+        }
         request.sandbox_override = sandbox.sandbox_override;
         Ok(request)
     }
@@ -240,7 +286,6 @@ async fn run_command(
     }
 }
 
-#[cfg(any(windows, test))]
 pub(crate) async fn read_helper_response(
     stdout: impl tokio::io::AsyncRead + Unpin,
 ) -> Result<Vec<u8>, JSONRPCErrorError> {
@@ -257,7 +302,6 @@ pub(crate) async fn read_helper_response(
     Ok(response)
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn drain_helper_stderr(
     child: &mut Child,
 ) -> tokio::task::JoinHandle<Result<Vec<u8>, std::io::Error>> {
@@ -323,6 +367,7 @@ pub(crate) async fn wait_for_helper_output(
     Ok(output)
 }
 
+#[tracing::instrument(name = "fs.sandbox_spawn", skip_all)]
 pub(crate) fn spawn_command(
     request: SandboxExecRequest,
     stdin: ChildStdin,
@@ -332,6 +377,8 @@ pub(crate) fn spawn_command(
     };
     let mut command = Command::new(program);
     command.args(args);
+    #[cfg(unix)]
+    command.inherit_fds(request.attached_fds.as_slice());
     #[cfg(unix)]
     if let Some(arg0) = request.arg0 {
         command.arg0(arg0);
@@ -714,10 +761,8 @@ mod tests {
             /*codex_linux_sandbox_exe*/ None,
         )
         .expect("runtime paths");
-        let runner = FileSystemSandboxRunner {
-            runtime_paths,
-            helper_env: HashMap::new(),
-        };
+        let mut runner = FileSystemSandboxRunner::new(runtime_paths);
+        runner.helper_env.clear();
         let policy = restricted_policy(vec![
             special_entry(FileSystemSpecialPath::Root, FileSystemAccessMode::Read),
             special_entry(

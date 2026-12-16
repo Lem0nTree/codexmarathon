@@ -25,6 +25,87 @@ use wiremock::matchers::method;
 use wiremock::matchers::path;
 use wiremock::matchers::query_param;
 
+#[tokio::test]
+async fn cold_resume_dispatch_target_honors_the_configured_route() {
+    let endpoint = "https://provider.test/api/models";
+    assert_eq!(catalog_dispatch_target(endpoint), "unclassified");
+    for (expected_query, request_url, target) in [
+        (
+            "",
+            "https://provider.test/api/models?client_version=1",
+            "configured",
+        ),
+        ("", "https://other.test/api/models", "other"),
+        ("", "https://provider.test/models", "other"),
+        (
+            "?deployment=team%20one",
+            "https://provider.test/api/models?client_version=1&deployment=team+one&api-version=2",
+            "configured",
+        ),
+        (
+            "?deployment=one",
+            "https://provider.test/api/models?client_version=1",
+            "other",
+        ),
+        (
+            "?deployment=one",
+            "https://provider.test/api/models?deployment=two",
+            "other",
+        ),
+        (
+            "?deployment=one",
+            "https://provider.test/api/models?deployment=one&deployment=two",
+            "other",
+        ),
+        (
+            "?route=a&route=b",
+            "https://provider.test/api/models?route=a&client_version=1&route=b",
+            "configured",
+        ),
+        (
+            "?route=a&route=b",
+            "https://provider.test/api/models?route=b&route=a",
+            "other",
+        ),
+        (
+            "?route=a&route=b",
+            "https://provider.test/api/models?route=a&route=b&route=b",
+            "other",
+        ),
+    ] {
+        let target_label = CatalogLookupPurpose::ColdResume
+            .scope_with_endpoint(format!("{endpoint}{expected_query}"), async {
+                catalog_dispatch_target(request_url)
+            })
+            .await;
+        assert_eq!(target_label, target, "{request_url}");
+    }
+}
+
+#[tokio::test]
+async fn cold_resume_dispatch_target_handles_builder_appended_values() {
+    let provider = ModelProviderInfo {
+        query_params: Some(HashMap::from([("deployment".to_string(), "one".into())])),
+        ..ModelProviderInfo::create_openai_provider(Some("https://provider.test/api".to_string()))
+    };
+    let provider = resolve_api_provider(&provider, /*auth*/ None).unwrap();
+    for (query, expected_target) in [
+        ("deployment=one", "configured"),
+        ("deployment=two", "other"),
+        ("client_version=1", "configured"),
+        ("client_version=2", "other"),
+    ] {
+        let endpoint = format!("https://provider.test/api/models?{query}");
+        let request_url =
+            ModelsClient::<ReqwestTransport>::catalog_request_url(&provider, &endpoint, "1")
+                .unwrap();
+        let target = CatalogLookupPurpose::ColdResume
+            .scope_with_endpoint(endpoint, async { catalog_dispatch_target(&request_url) })
+            .await;
+        assert_eq!(target, expected_target, "{request_url}");
+    }
+}
+
 #[derive(Debug)]
 struct RecordingTransportBuilder {
     observed_request: Arc<Mutex<Option<(OutboundProxyPolicy, String)>>>,
@@ -83,7 +164,7 @@ async fn api_key_discovery_respects_provider_routing() {
             "test-api-key",
             "Azure",
             Some("https://example.openai.azure.com/openai/v1"),
-            None,
+            Some("https://example.openai.azure.com/openai/v1/models"),
             "https://example.openai.azure.com/openai/v1",
         ),
         (
@@ -436,6 +517,7 @@ async fn command_auth_refresh_fetches_a_catalog_for_the_current_credentials() {
     );
     // The cached identity still matches here; resolving command auth must
     // detect the next token before deciding whether a refresh is needed.
+    assert!(manager.needs_initialization());
     manager
         .refresh_after_auth_change(HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault))
         .await;
@@ -510,7 +592,13 @@ async fn explicit_catalog_reuses_auth_headers_and_query_parameters() {
             .expect(1)
             .mount(&server)
             .await;
+        let use_external_auth = auth.api_key() == Some("test-key");
         let auth_manager = AuthManager::from_auth_for_testing(auth);
+        let auth_manager = if use_external_auth {
+            AuthManager::from_api_key("test-key", auth_manager.runtime_config())
+        } else {
+            auth_manager
+        };
         // The parallel residency test must not change this catalog's cache identity.
         let provider = ModelProviderInfo {
             model_catalog_url: Some(format!("{}/codex/models?deployment=one", server.uri()).into()),
@@ -553,6 +641,16 @@ async fn explicit_catalog_reuses_auth_headers_and_query_parameters() {
                     .await,
                 expected
             );
+        }
+        if use_external_auth {
+            assert!(!manager.needs_initialization());
+            auth_manager
+                .set_external_auth(Arc::new(RotatingAuth(std::sync::atomic::AtomicUsize::new(
+                    100,
+                ))))
+                .await
+                .unwrap();
+            assert!(manager.needs_initialization());
         }
     }
 }

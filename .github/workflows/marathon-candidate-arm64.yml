@@ -1,0 +1,133 @@
+name: Build Marathon ARM64 candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [upgrade/codex-0.178.0]
+    paths:
+      - runtime/**
+      - scripts/**
+      - .github/upstream-base.txt
+      - .github/workflows/marathon-candidate-arm64.yml
+permissions:
+  contents: read
+concurrency:
+  group: marathon-arm64-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+      RUST_MIN_STACK: '16777216'
+      RUST_TEST_THREADS: '2'
+      CODEXMARATHON_OUTPUT: ${{ github.workspace }}/candidate-artifacts
+      CODEXMARATHON_VERSION: codexmarathon-v0.178.0-candidate
+      CODEXMARATHON_UPSTREAM_COMMIT: 1009efd55b938f3e7c7e04d2ca19e4e54b2d389d
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+      - name: Prepare disk and native dependencies
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libcap-dev libsqlite3-dev libasound2-dev bubblewrap cmake protobuf-compiler clang-19 libclang-19-dev lld-19
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          echo LIBCLANG_PATH=/usr/lib/llvm-19/lib >> "$GITHUB_ENV"
+          git config --global pack.threads 2
+          free -h
+          df -h .
+          test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 26214400
+      - name: Install pinned Rust toolchain
+        timeout-minutes: 10
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt
+      - name: Pin Rust for this workspace
+        timeout-minutes: 2
+        run: rustup override set 1.99.1
+      - uses: actions/cache/restore@v4
+        timeout-minutes: 10
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            runtime/codex-rs/target/debug
+          key: native-${{ runner.os }}-${{ runner.arch }}-rust1991-${{ hashFiles('runtime/codex-rs/Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: native-${{ runner.os }}-${{ runner.arch }}-rust1991-${{ hashFiles('runtime/codex-rs/Cargo.lock') }}-
+      - name: Check formatting and focused native regressions
+        timeout-minutes: 90
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p candidate-artifacts
+          cd runtime/codex-rs
+          cargo fmt --all -- --check
+          run_tests() {
+            local label="$1" package="$2"
+            shift 2
+            local log="../../candidate-artifacts/${label}.log"
+            cargo test --locked -p "$package" --lib "$@" 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"
+          }
+          run_tests protocol-schema-tests codex-app-server-protocol schema_fixtures_tests::
+          run_tests accountd-tests codexmarathon-accountd
+          run_tests runtime-tests codexmarathon-runtime
+          run_tests login-transition-tests codex-login transition_
+          run_tests transport-cache-tests codex-core auth_transition_invalidates_old_sessions_without_resetting_fallback
+          run_tests admission-drain-tests codex-app-server transition_drains_admitted_start_before_acquiring_auth_lock
+          run_tests running-turn-tests codex-app-server switch_defers_for_running_turn_and_reopens_admission
+          run_tests owner-fence-tests codex-app-server marathon_owner_fence_allows_token_refresh_but_rejects_replaced_login
+          run_tests usage-order-tests codex-app-server usage_error_is_enqueued_before_turn_becomes_idle
+          run_tests notification-tests codex-app-server guaranteed_delivery_helpers_cover_required_server_notifications
+          run_tests tui-recovery-tests codex-tui marathon_auth_signal_only_marks_the_recovery_parked_at_transition_start
+      - uses: actions/cache/save@v4
+        if: always()
+        timeout-minutes: 15
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            runtime/codex-rs/target/debug
+          key: native-${{ runner.os }}-${{ runner.arch }}-rust1991-${{ hashFiles('runtime/codex-rs/Cargo.lock') }}-${{ github.run_id }}
+      - name: Reclaim test objects before release build
+        timeout-minutes: 2
+        run: rm -rf runtime/codex-rs/target/debug
+      - name: Build native release package
+        timeout-minutes: 180
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=60s 170m bash scripts/build-release.sh 2>&1 | tee candidate-artifacts/release-build.log
+          git rev-parse HEAD > candidate-artifacts/source-commit.txt
+          git rev-parse HEAD:runtime/codex-rs > candidate-artifacts/runtime-source-tree.txt
+          cd candidate-artifacts
+          sha256sum codexmarathon-v0.178.0-candidate-linux-aarch64.tar.gz > codexmarathon-v0.178.0-candidate-linux-aarch64.tar.gz.sha256
+          sha256sum codex codexmarathon-accountd codexmarathon-reset-executor codex-code-mode-host bwrap > SHA256SUMS
+      - name: Collect resource diagnostics
+        timeout-minutes: 2
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p candidate-artifacts
+          df -h . > candidate-artifacts/disk.txt
+          free -h > candidate-artifacts/memory.txt
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 15
+        if: always()
+        with:
+          name: codexmarathon-arm64-candidate
+          path: |
+            candidate-artifacts/*.tar.gz
+            candidate-artifacts/*.sha256
+            candidate-artifacts/SHA256SUMS
+            candidate-artifacts/*.txt
+            candidate-artifacts/*.log
+          if-no-files-found: warn
+          retention-days: 7

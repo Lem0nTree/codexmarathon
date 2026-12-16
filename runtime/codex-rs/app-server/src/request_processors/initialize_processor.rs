@@ -1,6 +1,3 @@
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-
 use axum::http::HeaderValue;
 use codex_analytics::AppServerRpcTransport;
 use codex_login::default_client::SetOriginatorError;
@@ -15,6 +12,7 @@ use super::*;
 use crate::message_processor::ConnectionSessionState;
 use crate::message_processor::InitializedConnectionSessionState;
 use crate::transport::ConnectionOrigin;
+use crate::transport::DeliveryPolicy;
 
 const NON_ORIGINATING_CLIENT_NAMES: &[&str] = &["codex_app_server_daemon", "codex-backend"];
 
@@ -56,11 +54,7 @@ impl InitializeRequestProcessor {
         request_id: RequestId,
         params: InitializeParams,
         session: &ConnectionSessionState,
-        // `Some(...)` means the caller wants initialize to immediately mark the
-        // connection outbound-ready. Websocket JSON-RPC calls pass `None` so
-        // lib.rs can deliver connection-scoped initialize notifications first.
-        outbound_initialized: Option<&AtomicBool>,
-    ) -> Result<bool, JSONRPCErrorError> {
+    ) -> Result<(), JSONRPCErrorError> {
         let connection_request_id = ConnectionRequestId {
             connection_id,
             request_id,
@@ -84,9 +78,6 @@ impl InitializeRequestProcessor {
             extensions,
             capabilities.mcp_server_openai_form_elicitation,
         );
-        let opt_out_notification_methods = capabilities
-            .opt_out_notification_methods
-            .unwrap_or_default();
         let ClientInfo {
             name,
             title: _title,
@@ -128,10 +119,21 @@ impl InitializeRequestProcessor {
         let user_agent_suffix = format!("{name}; {version}");
         let mutates_global_identity = !NON_ORIGINATING_CLIENT_NAMES.contains(&name.as_str());
         let codex_home = self.config.codex_home.clone();
+        let mut opt_out_notification_methods: HashSet<_> = capabilities
+            .opt_out_notification_methods
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if session.origin == ConnectionOrigin::RemoteControl && is_chatgpt_mobile_client(&name) {
+            opt_out_notification_methods.insert("mcpServer/startupStatus/updated".to_owned());
+        }
+        let policy = Arc::new(DeliveryPolicy::new(
+            experimental_api_enabled,
+            opt_out_notification_methods,
+        ));
         if session
             .initialize(InitializedConnectionSessionState {
-                experimental_api_enabled,
-                opted_out_notification_methods: opt_out_notification_methods.into_iter().collect(),
+                policy,
                 app_server_client_name: name.clone(),
                 client_version: version,
                 request_attestation,
@@ -223,12 +225,7 @@ impl InitializeRequestProcessor {
             .send_response(connection_request_id, response)
             .await;
 
-        if let Some(outbound_initialized) = outbound_initialized {
-            outbound_initialized.store(true, Ordering::Release);
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(())
     }
 
     pub(crate) fn track_initialized_request(

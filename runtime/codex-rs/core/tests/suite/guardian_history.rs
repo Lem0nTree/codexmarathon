@@ -1,5 +1,6 @@
-//! Exercises retained review history through compaction, resume, fork, and eviction.
+//! Exercises retained review history through confirmed delivery, compaction, resume, fork, and eviction.
 
+use anyhow::Context;
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -15,6 +16,7 @@ use codex_login::CodexAuth;
 use codex_protocol::AgentPath;
 use codex_protocol::TranscriptFormat;
 use codex_protocol::config_types::ApprovalsReviewer;
+use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::models::ImageReference;
 use codex_protocol::protocol::AskForApproval;
@@ -29,15 +31,23 @@ use codex_thread_store::ForkBoundary;
 use codex_thread_store::InMemoryThreadStore;
 use codex_thread_store::LoadThreadHistoryParams;
 use codex_thread_store::PrepareForkParams;
+use core_test_support::AnswerPrompt;
+use core_test_support::hooks::trust_discovered_hooks;
+use core_test_support::hooks::write_updating_pre_tool_use_hook;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
+use core_test_support::responses::ev_reasoning_item;
+use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_response_once;
 use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_wine_exec;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
@@ -52,6 +62,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 use test_case::test_case;
+use tokio::sync::oneshot;
 
 #[test_case(ThreadHistoryMode::Paginated, ThreadStoreConfig::Local; "paginated")]
 // The pathless test store only supports Legacy mode; this case tests the store interface,
@@ -74,21 +85,80 @@ async fn guardian_history_survives_restart_and_user_fork(
         ThreadStoreConfig::Local => None,
         ThreadStoreConfig::InMemory { id } => Some(InMemoryThreadStore::for_id(id)),
     };
+    let original_question = "Publish to staging?";
+    let delivered_question = "Publish to production?";
     let mut builder = test_codex()
         .with_history_mode(history_mode)
+        .with_pre_build_hook(move |home| {
+            write_updating_pre_tool_use_hook(
+                home,
+                "^send_message_to_user_async$",
+                &json!({"message": delivered_question}),
+            )
+            .expect("write async message rewrite hook");
+        })
+        .with_config(trust_discovered_hooks)
         .with_config(move |config| {
             config.experimental_thread_store = store_config;
             config
                 .features
                 .enable(Feature::TokenBudget)
                 .expect("enable token budget");
+            config
+                .features
+                .enable(Feature::SendMessageToUserAsync)
+                .expect("enable async messaging");
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
         });
     let initial = builder.build_with_auto_env(&server).await?;
     let authorization = "You may publish the reviewed release.";
-    mount_sse_once(&server, sse(vec![ev_completed("authorized")])).await;
-    initial.submit_text_turn(authorization).await?;
+    let reply = "Yes";
+    // Keep the first response open until the user's reply preempts it.
+    let (hold_response, gate) = oneshot::channel();
+    let (stream, _) = start_streaming_sse_server(vec![vec![
+        StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_response_created("authorized"),
+                ev_function_call(
+                    "question",
+                    "send_message_to_user_async",
+                    &json!({"message": original_question}).to_string(),
+                ),
+            ]),
+        },
+        StreamingSseChunk {
+            gate: Some(gate),
+            body: sse(vec![ev_completed("authorized")]),
+        },
+    ]])
+    .await;
+    mount_response_once(
+        &server,
+        wiremock::ResponseTemplate::new(/*s*/ 307)
+            .insert_header("location", format!("{}/v1/responses", stream.uri())),
+    )
+    .await;
+    mount_sse_once(&server, sse(vec![ev_completed("confirmed")])).await;
+    let input = |text: &str| {
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: text.to_owned(),
+            text_elements: Vec::new(),
+        }])
+    };
+    initial
+        .codex
+        .start_or_steer_turn(input(authorization))
+        .await?;
+    wait_for_event(&initial.codex, |event| {
+        matches!(event, EventMsg::ItemStarted(started)
+            if matches!(&started.item, TurnItem::AgentMessage(message) if message.id == "question"))
+    })
+    .await;
+    initial.submit_text_turn(reply).await?;
+    drop(hold_response);
+    stream.shutdown().await;
     initial.codex.submit(Op::Compact).await?;
     wait_for_event(&initial.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -131,6 +201,7 @@ async fn guardian_history_survives_restart_and_user_fork(
             .fork_prepared_thread(
                 codex_core::StartThreadOptions::new(initial.config.clone()),
                 prepared,
+                codex_thread_store::InheritedHistoryVisibility::Full,
             )
             .await?
     } else {
@@ -177,10 +248,7 @@ async fn guardian_history_survives_restart_and_user_fork(
         )
         .await;
         thread
-            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                text: "Continue with the release.".into(),
-                text_elements: Vec::new(),
-            }]))
+            .start_or_steer_turn(input("Continue with the release."))
             .await?;
         wait_for_event(thread, |event| matches!(event, EventMsg::TurnComplete(_))).await;
         let requests = review.requests();
@@ -193,6 +261,14 @@ async fn guardian_history_survives_restart_and_user_fork(
         let transcript = serde_json::to_string(&guardian.input())?;
         assert!(transcript.contains(authorization));
         assert!(transcript.contains(restriction));
+        assert!(!transcript.contains(&format!("assistant: {original_question}")));
+        let question = transcript
+            .find(&format!("assistant: {delivered_question}"))
+            .expect("rewritten async question");
+        let reply = transcript
+            .find(&format!("user: {reply}"))
+            .expect("user reply");
+        assert!(question < reply);
         assert!(!serde_json::to_string(&requests[0].input())?.contains(authorization));
         thread.shutdown_and_wait().await?;
     }
@@ -230,6 +306,7 @@ async fn guardian_history_preserves_reviewer_across_parent_compaction() -> Resul
     let review_turn = |prefix: &str| {
         vec![
             sse(vec![
+                ev_reasoning_item(&format!("{prefix}parent"), &[], &["Check files."]),
                 ev_function_call(
                     &format!("{prefix}check"),
                     "exec_command",
@@ -238,6 +315,7 @@ async fn guardian_history_preserves_reviewer_across_parent_compaction() -> Resul
                 ev_completed(&format!("{prefix}action")),
             ]),
             sse(vec![
+                ev_reasoning_item(&format!("{prefix}reviewer"), &[], &["Assess risk."]),
                 ev_assistant_message(&format!("{prefix}decision"), r#"{"outcome":"deny"}"#),
                 ev_completed(&format!("{prefix}review")),
             ]),
@@ -268,6 +346,23 @@ async fn guardian_history_preserves_reviewer_across_parent_compaction() -> Resul
         .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
         .collect::<Vec<_>>();
     assert_eq!(reviews.len(), 2);
+    // Each model should receive only its own prior reasoning.
+    let parent = ev_reasoning_item("before-parent", &[], &["Check files."]);
+    let reviewer = ev_reasoning_item("before-reviewer", &[], &["Assess risk."]);
+    for (request, expected) in [
+        (&requests[2], vec![&parent["item"]["encrypted_content"]]),
+        (reviews[0], vec![]),
+        (reviews[1], vec![&reviewer["item"]["encrypted_content"]]),
+    ] {
+        assert_eq!(
+            request
+                .inputs_of_type("reasoning")
+                .iter()
+                .map(|item| &item["encrypted_content"])
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
     assert!(reviews[0].body_json()["client_metadata"]["thread_id"].is_string());
     assert_eq!(
         reviews[0].body_json()["client_metadata"]["thread_id"],
@@ -392,6 +487,7 @@ async fn guardian_history_uses_deltas_between_eviction_batches(
     let server = start_mock_server().await;
     let mut test = test_codex()
         .with_config(move |config| {
+            config.guardian_sync_elastic_budget = None;
             config
                 .features
                 .enable(Feature::TokenBudget)
@@ -631,9 +727,9 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
     })
     .await;
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: question.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &question,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "publish".to_owned(),
                     RequestUserInputAnswer {
@@ -641,7 +737,7 @@ async fn guardian_answers_survive_compaction_and_eviction() -> Result<()> {
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -754,27 +850,21 @@ async fn guardian_storage_policy_applies_before_capture_and_resume(
     budgeting: codex_guardian_context::ContextBudgeting,
 ) -> Result<()> {
     use codex_guardian_context as guardian_context;
+    use codex_history::RetainedContextEntry::AssistantMessage;
     const HISTORY_ENTRIES: usize = 140;
     const FIXED_ENTRY_LIMIT: usize = 128;
-    const ENTRY_TOKENS: usize = 900;
+    const FIXED_ASSISTANT_LIMIT: usize = 8;
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
-    let mut policy = guardian_context::ElasticBudgetConfig::default();
-    let skills_minimum = guardian_context::DEFAULT_MAX_INPUT_TOKENS
-        - usize::try_from(policy.total_minimum_tokens())?
-        + ENTRY_TOKENS;
-    policy.sections.insert(
-        guardian_context::ElasticSection::TrustedSkills,
-        guardian_context::ElasticSectionLimits::new(skills_minimum, ENTRY_TOKENS)?,
-    );
     let mut test = test_codex()
         .with_config(move |config| {
             config
                 .features
                 .disable(Feature::GuardianReuseParentCompaction)
                 .expect("unconstrained feature");
-            config.guardian_sync_elastic_budget =
-                (budgeting == guardian_context::ContextBudgeting::Elastic).then_some(policy);
+            if budgeting == guardian_context::ContextBudgeting::Fixed {
+                config.guardian_sync_elastic_budget = None;
+            }
         })
         .build_with_auto_env(&server)
         .await?;
@@ -812,6 +902,18 @@ async fn guardian_storage_policy_applies_before_capture_and_resume(
             guardian_context::ContextBudgeting::Elastic => originals.as_slice(),
         };
         assert_eq!(retained, expected);
+        let assistant_count = history
+            .retained_context()
+            .context("retained context")?
+            .ordered_entries()
+            .filter(|(_, entry)| matches!(entry, AssistantMessage(_)))
+            .count();
+        let expected_count = if budgeting == guardian_context::ContextBudgeting::Elastic {
+            HISTORY_ENTRIES
+        } else {
+            FIXED_ASSISTANT_LIMIT
+        };
+        assert_eq!(assistant_count, expected_count);
     }
     test.codex.shutdown_and_wait().await?;
     Ok(())

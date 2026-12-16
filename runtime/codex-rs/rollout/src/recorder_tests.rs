@@ -461,7 +461,11 @@ async fn load_rollout_items_preserves_legacy_guardian_assessment_lines() -> std:
     assert_eq!(loaded_thread_id, Some(thread_id));
     assert_eq!(parse_errors, 0);
     assert_eq!(items.len(), 2);
-    let RolloutItem::EventMsg(EventMsg::GuardianAssessment(assessment)) = &items[1] else {
+    let RolloutItem::EventMsg {
+        event: EventMsg::GuardianAssessment(assessment),
+        ..
+    } = &items[1]
+    else {
         panic!("expected guardian assessment rollout item");
     };
     assert_eq!(assessment.id, "guardian-1");
@@ -1083,12 +1087,36 @@ async fn first_realtime_seal_requires_directory_sync_after_ordinary_writes() -> 
 }
 
 #[tokio::test]
+async fn creation_meta_is_ready_only_after_the_first_line_is_flushed() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let mut state = RolloutWriterState::deferred(
+        home.path().join("rollout.jsonl"),
+        SessionMeta {
+            cwd: home.path().to_path_buf(),
+            ..Default::default()
+        },
+        /*writer_lock*/ None,
+    );
+    let task = Arc::clone(&state.writer_task);
+    let flushed = task.creation_meta_flushed.as_ref().expect("new rollout");
+
+    state.ensure_writer_open().await?;
+    assert!(!flushed.load(Ordering::Acquire));
+
+    state.write_session_meta_if_needed().await?;
+    assert!(flushed.load(Ordering::Acquire));
+    crate::read_session_meta_line(&state.rollout_path).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn writer_state_retries_write_error_before_reporting_flush_success() -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");
     let rollout_path = home.path().join("rollout.jsonl");
     File::create(&rollout_path)?;
     let read_only_file = std::fs::OpenOptions::new().read(true).open(&rollout_path)?;
     let mut state = RolloutWriterState {
+        writer_task: Arc::default(),
         writer: Some(JsonlWriter {
             file: tokio::fs::File::from_std(read_only_file),
         }),

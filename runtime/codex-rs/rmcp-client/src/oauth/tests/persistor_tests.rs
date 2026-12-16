@@ -14,12 +14,11 @@ use http::HeaderMap;
 use keyring::Error as KeyringError;
 use oauth2::AccessToken;
 use oauth2::RefreshToken;
+use oauth2::Scope;
 use oauth2::TokenResponse;
 use pretty_assertions::assert_eq;
-use rmcp::transport::auth::AuthClient;
 use rmcp::transport::auth::AuthError;
 use rmcp::transport::auth::AuthorizationManager;
-use rmcp::transport::auth::OAuthState;
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use tokio::sync::Mutex as TokioMutex;
 use tracing::Event;
@@ -42,6 +41,7 @@ use super::MockKeyringStore;
 use super::TempCodexHome;
 use super::assert_tokens_match_without_expiry;
 use super::sample_tokens;
+use crate::http_client_adapter::RecoveryHandshakeGuard;
 use crate::http_client_adapter::StreamableHttpClientAdapter;
 use crate::http_client_adapter::StreamableHttpRedirectMode;
 use crate::oauth::FallbackTokenEntry;
@@ -55,6 +55,7 @@ use crate::oauth::WrappedOAuthTokenResponse;
 use crate::oauth::compute_expires_at_millis;
 use crate::oauth::compute_store_key;
 use crate::oauth::delete_oauth_tokens;
+use crate::oauth::install_tokens_in_manager;
 use crate::oauth::load_oauth_tokens_from_file;
 use crate::oauth::normalized_oauth_credentials;
 use crate::oauth::read_fallback_file_unlocked;
@@ -198,32 +199,66 @@ async fn legacy_access_token_honors_relative_expiry_without_an_absolute_deadline
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn proactive_refresh_omits_signed_metadata_urls_from_errors() -> Result<()> {
+    for mode in [
+        crate::McpOAuthRefreshMode::Legacy,
+        crate::McpOAuthRefreshMode::Coordinated,
+    ] {
+        let (_env, server, initial) = test_context().await?;
+        save_oauth_tokens_to_file(&initial)?;
+        let runtime = runtime_for(&initial, mode).await?;
+        server.reset().await;
+        Mock::given(path("/mcp"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!(
+                    r#"Bearer resource_metadata="{}/metadata?key=private""#,
+                    server.uri()
+                ),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/metadata"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_servers": [server.uri()]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = runtime
+            .refresh_if_needed()
+            .await
+            .expect_err("missing resource");
+        assert!(
+            format!("{error:#}").contains("missing resource field"),
+            "{error:#}"
+        );
+        assert!(!format!("{error:?}").contains("key=private"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn coordinated_401_refresh_rereads_and_persists_before_retry() -> Result<()> {
     let (_env, server, mut initial) = test_context().await?;
     let fresh = sample_tokens();
     initial.token_response = fresh.token_response;
     initial.expires_at = fresh.expires_at;
     save_oauth_tokens_to_file(&initial)?;
-    let mut manager = authorization_manager_for(&initial).await?;
-    manager.set_credential_store(OAuthCredentialStore::new(
-        initial.clone(),
-        ResolvedOAuthCredentialStore::file(),
-        DefaultKeyringStore,
-        /*oauth_config*/ None,
-    ));
-    let client = AuthClient::new(
-        StreamableHttpClientAdapter::new(
-            Arc::new(RouteAwareHttpClient::new(HttpClientFactory::new(
-                OutboundProxyPolicy::ReqwestDefault,
-            ))),
-            HeaderMap::new(),
-            /*auth_provider*/ None,
-            /*has_configured_headers*/ false,
-            StreamableHttpRedirectMode::Legacy,
-            Arc::default(),
-        ),
-        manager,
+    let runtime = runtime_for(&initial, crate::McpOAuthRefreshMode::Coordinated).await?;
+    let mut adapter = StreamableHttpClientAdapter::new(
+        Arc::new(RouteAwareHttpClient::new(HttpClientFactory::new(
+            OutboundProxyPolicy::ReqwestDefault,
+        ))),
+        HeaderMap::new(),
+        /*auth_provider*/ None,
+        /*has_configured_headers*/ false,
+        StreamableHttpRedirectMode::Legacy,
+        Arc::default(),
     );
+    let handshake = RecoveryHandshakeGuard::new();
+    adapter.enable_recovery_cancellation(handshake.handle());
+    let client = OAuthStreamableHttpClient::new(adapter, runtime);
     let mut durable = initial.clone();
     durable
         .token_response
@@ -233,10 +268,30 @@ async fn coordinated_401_refresh_rereads_and_persists_before_retry() -> Result<(
         .token_response
         .0
         .set_refresh_token(Some(RefreshToken::new("durable-refresh-token".into())));
+    durable
+        .token_response
+        .0
+        .set_scopes(Some(vec![Scope::new("replacement".into())]));
     save_oauth_tokens_to_file(&durable)?;
 
     Mock::given(method("POST"))
         .and(path("/mcp"))
+        .and(body_string_contains("\"method\":\"initialize\""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("mcp-session-id", "session-a")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {"protocolVersion": "2025-06-18", "capabilities": {},
+                        "serverInfo": {"name": "test", "version": "1"}}
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("mcp-session-id", "session-a"))
         .and(header("authorization", "Bearer access-token"))
         .respond_with(ResponseTemplate::new(401).insert_header("www-authenticate", "Bearer"))
         .expect(1)
@@ -245,6 +300,7 @@ async fn coordinated_401_refresh_rereads_and_persists_before_retry() -> Result<(
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .and(body_string_contains("refresh_token=durable-refresh-token"))
+        .and(body_string_contains("scope=replacement"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "access_token": "refreshed-access-token",
             "refresh_token": "rotated-refresh-token",
@@ -256,6 +312,7 @@ async fn coordinated_401_refresh_rereads_and_persists_before_retry() -> Result<(
         .await;
     Mock::given(method("POST"))
         .and(path("/mcp"))
+        .and(header("mcp-session-id", "session-a"))
         .and(header("authorization", "Bearer refreshed-access-token"))
         .respond_with(move |_: &wiremock::Request| {
             let saved = load_oauth_tokens_from_file(&durable.server_name, &durable.url)
@@ -271,17 +328,156 @@ async fn coordinated_401_refresh_rereads_and_persists_before_retry() -> Result<(
         .expect(1)
         .mount(&server)
         .await;
+    Mock::given(method("DELETE"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&server)
+        .await;
+    client
+        .post_message(
+            initial.url.clone().into(),
+            serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}}
+            }))?,
+            None,
+            None,
+            Default::default(),
+        )
+        .await?;
     client
         .post_message(
             initial.url.into(),
             serde_json::from_value(
-                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+                serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             )?,
-            /*session_id*/ None,
+            Some("session-a".into()),
             /*auth_token*/ None,
             Default::default(),
         )
         .await?;
+    handshake.complete();
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_recovery_cleanup_waits_for_refresh_credential_lock() -> Result<()> {
+    let (_env, server, mut initial) = test_context().await?;
+    let fresh = sample_tokens();
+    initial.token_response = fresh.token_response;
+    initial.expires_at = fresh.expires_at;
+    save_oauth_tokens_to_file(&initial)?;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().expect("MCP JSON request");
+            if body["method"] == "initialize" {
+                ResponseTemplate::new(200)
+                    .insert_header("mcp-session-id", "session-a")
+                    .set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": 1,
+                        "result": {"protocolVersion": "2025-06-18", "capabilities": {},
+                            "serverInfo": {"name": "test", "version": "1"}}
+                    }))
+            } else {
+                ResponseTemplate::new(401).insert_header("www-authenticate", "Bearer")
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "refreshed-access-token", "refresh_token": "rotated-refresh-token",
+            "token_type": "Bearer", "expires_in": 3600,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut adapter = StreamableHttpClientAdapter::new(
+        Arc::new(RouteAwareHttpClient::new(HttpClientFactory::new(
+            OutboundProxyPolicy::ReqwestDefault,
+        ))),
+        HeaderMap::new(),
+        /*auth_provider*/ None,
+        /*has_configured_headers*/ false,
+        StreamableHttpRedirectMode::Legacy,
+        Arc::default(),
+    );
+    let handshake = RecoveryHandshakeGuard::new();
+    adapter.enable_recovery_cancellation(handshake.handle());
+    let client = OAuthStreamableHttpClient::new(
+        adapter,
+        runtime_for(&initial, crate::McpOAuthRefreshMode::Legacy).await?,
+    );
+    let uri: Arc<str> = initial.url.clone().into();
+    client
+        .post_message(
+            Arc::clone(&uri),
+            serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}}
+            }))?,
+            None,
+            None,
+            Default::default(),
+        )
+        .await?;
+    let held_lock =
+        RefreshCredentialLock::acquire_for_server(&initial.server_name, &initial.url).await?;
+    let (contended_tx, contended_rx) = mpsc::channel();
+    let subscriber = tracing::subscriber::set_default(LockContentionSubscriber { contended_tx });
+    let caller = tokio::spawn(async move {
+        client
+            .post_message(
+                uri,
+                serde_json::from_value(serde_json::json!({
+                    "jsonrpc": "2.0", "method": "notifications/initialized"
+                }))?,
+                Some("session-a".into()),
+                None,
+                Default::default(),
+            )
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    wait_for_lock_contention(contended_rx, /*expected_count*/ 1).await?;
+    drop(subscriber);
+    assert!(!caller.is_finished());
+    caller.abort();
+    assert!(caller.await.expect_err("caller cancelled").is_cancelled());
+    drop(handshake);
+    drop(held_lock);
+    let requests = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let requests = server.received_requests().await.unwrap();
+            if requests.iter().any(|request| request.method == "DELETE") {
+                break requests;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let deletes: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "DELETE")
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(
+        deletes[0].headers["authorization"],
+        "Bearer refreshed-access-token"
+    );
     server.verify().await;
     Ok(())
 }
@@ -340,6 +536,7 @@ async fn assert_concurrent_refreshes(mode: crate::McpOAuthRefreshMode) -> Result
         .and(path("/oauth/token"))
         .and(body_string_contains("grant_type=refresh_token"))
         .and(body_string_contains("refresh_token=refresh-token"))
+        .and(body_string_contains("scope=scope-a+scope-b"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "access_token": "refreshed-access-token",
             "token_type": "Bearer",
@@ -461,6 +658,73 @@ async fn missing_authoritative_credentials_require_reauthorization() -> Result<(
         source.downcast_ref::<AuthError>(),
         Some(AuthError::AuthorizationRequired)
     )));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn successive_refreshes_use_the_last_grant_even_if_a_response_omits_scope() -> Result<()> {
+    for mode in [
+        crate::McpOAuthRefreshMode::Legacy,
+        crate::McpOAuthRefreshMode::Coordinated,
+    ] {
+        let (_env, server, initial) = test_context().await?;
+        save_oauth_tokens_to_file(&initial)?;
+        let runtime = runtime_for(&initial, mode).await?;
+        let mut rejected = "access-token".to_string();
+        for (next, expected) in [
+            ("first", "scope-a+scope-b"),
+            ("second", "concrete"),
+            ("third", "concrete"),
+        ] {
+            let mut response =
+                serde_json::json!({"access_token":next, "token_type":"Bearer","expires_in":3600});
+            if next == "first" {
+                response["scope"] = "concrete".into();
+            }
+            let refresh = Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .and(body_string_contains(format!("scope={expected}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            rejected = runtime.refresh_access_token(&rejected).await?;
+            assert_eq!(rejected, next);
+            drop(refresh);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn refresh_retries_without_scope_only_when_unsupported() -> Result<()> {
+    let (_env, server, initial) = test_context().await?;
+    save_oauth_tokens_to_file(&initial)?;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("scope=scope-a+scope-b"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": "invalid_request", "error_description": "scope parameter not supported"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("refresh_token=refresh-token"))
+        .and(|req: &wiremock::Request| {
+            !url::form_urlencoded::parse(&req.body).any(|(key, _)| key == "scope")
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "renewed", "token_type": "Bearer", "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let runtime = runtime_for(&initial, crate::McpOAuthRefreshMode::Coordinated).await?;
+    runtime.refresh_if_needed().await?;
+    assert_eq!(runtime.get_access_token().await?, "renewed");
+    server.verify().await;
     Ok(())
 }
 
@@ -1053,18 +1317,10 @@ pub(super) async fn authorization_manager_for(
         HeaderMap::new(),
         &tokens.url,
     ));
-    let mut state =
-        OAuthState::new_with_oauth_http_client(tokens.url.clone(), oauth_http_client).await?;
-    state
-        .set_credentials(&tokens.client_id, tokens.token_response.0.clone())
-        .await?;
-    let manager = match state {
-        OAuthState::Authorized(manager) | OAuthState::Unauthorized(manager) => manager,
-        OAuthState::Session(_) | OAuthState::AuthorizedHttpClient(_) => {
-            anyhow::bail!("unexpected OAuth state")
-        }
-        _ => anyhow::bail!("unexpected OAuth state"),
-    };
+    let mut manager =
+        AuthorizationManager::new_with_oauth_http_client(tokens.url.clone(), oauth_http_client)
+            .await?;
+    install_tokens_in_manager(&mut manager, tokens, /*oauth_config*/ None).await?;
     Ok(manager)
 }
 
@@ -1143,6 +1399,7 @@ async fn concurrent_reactive_refreshes_recheck_token_and_expiry() -> Result<()> 
             Mock::given(method("POST"))
                 .and(path("/oauth/token"))
                 .and(body_string_contains("grant_type=refresh_token"))
+                .and(body_string_contains("scope=scope-a+scope-b"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "access_token": "refreshed-access-token",
                     "refresh_token": "rotated-refresh-token",
@@ -1160,6 +1417,8 @@ async fn concurrent_reactive_refreshes_recheck_token_and_expiry() -> Result<()> 
             )?;
             assert_eq!(first, "refreshed-access-token");
             assert_eq!(second, first);
+            let saved = load_oauth_tokens_from_file(&initial.server_name, &initial.url)?.unwrap();
+            assert_eq!(saved.granted_scopes(), initial.granted_scopes());
             if mode == crate::McpOAuthRefreshMode::Coordinated && !expired_replacement {
                 delete_oauth_tokens(
                     &initial.server_name,

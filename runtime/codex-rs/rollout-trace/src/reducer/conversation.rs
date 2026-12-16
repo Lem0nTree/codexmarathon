@@ -10,6 +10,7 @@ use anyhow::Context;
 use anyhow::Ok;
 use anyhow::Result;
 use anyhow::bail;
+use codex_protocol::ResponseItemId;
 use serde_json::Value;
 
 use self::normalize::NormalizedConversationItem;
@@ -17,12 +18,14 @@ use super::TraceReducer;
 use crate::model::CompactionId;
 use crate::model::ConversationBody;
 use crate::model::ConversationItem;
+use crate::model::ConversationItemId;
 use crate::model::ConversationItemKind;
 use crate::model::ConversationPart;
 use crate::model::ConversationRole;
 use crate::model::InferenceCallId;
 use crate::model::ProducerRef;
 use crate::payload::RawPayloadRef;
+use crate::shard::ObservedJson;
 
 mod normalize;
 
@@ -32,36 +35,41 @@ impl TraceReducer {
         thread_id: &str,
         turn_id: Option<String>,
         at_unix_ms: i64,
-        wire_id: &str,
+        wire_id: &ResponseItemId,
         payload: &RawPayloadRef,
     ) -> Result<()> {
         // A snapshot can arrive first, or the recorder can repeat a notification.
-        let key = (thread_id.to_owned(), wire_id.to_owned());
+        let key = (thread_id.to_owned(), wire_id.clone());
         if self.receivable_ids.contains_key(&key) {
             return Ok(());
         }
-        let item =
-            normalize::normalize_model_item(&self.payload_reader.observed_json(payload)?, payload)?;
-        if !item.is_delivery_or_tool_output() || item.responses_item_id.as_deref() != Some(wire_id)
+        let ObservedJson { mut value, missing } = self.payload_reader.observed_json(payload)?;
+        let item = normalize::normalize_model_item(&mut value, payload, &missing)?;
+        if !item.is_delivery_or_tool_output()
+            || item.responses_item_id.as_deref() != Some(wire_id.as_str())
         {
             bail!("accepted item payload does not match {wire_id}");
         }
         let is_delivery = item.agent_message.is_some();
         let produced_by = if let Some(call_id) = &item.call_id
-            && let Some(tool_call_id) = self.single_tool_for_model_visible_call(call_id)?
+            && let Some(tool_call_id) = self.tools_by_visible_id.get(call_id).cloned()
         {
             vec![ProducerRef::Tool { tool_call_id }]
         } else {
             Vec::new()
         };
         let id = self.create_conversation_item(thread_id, turn_id, at_unix_ms, item, produced_by);
-        self.thread_mut(thread_id)?
-            .conversation_item_ids
-            .push(id.clone());
+        self.append_thread_conversation_items(thread_id, std::slice::from_ref(&id))?;
         if is_delivery {
             self.resolve_pending_agent_edges_for_item(&id)?;
         }
-        self.receivable_ids.insert(key, Some(id));
+        self.receivable_ids.insert(
+            key,
+            super::ReceivableItem {
+                item_id: id,
+                awaiting_snapshot: true,
+            },
+        );
         Ok(())
     }
 
@@ -77,11 +85,14 @@ impl TraceReducer {
         codex_turn_id: &str,
         request_payload: &RawPayloadRef,
         stripped_tool_output_ids: Vec<(usize, String)>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ConversationItemId>> {
         if !request_payload.capture.is_complete() {
             return Ok(Vec::new());
         }
-        let mut payload = self.payload_reader.observed_json(request_payload)?;
+        let ObservedJson {
+            value: mut payload,
+            missing,
+        } = self.payload_reader.observed_json(request_payload)?;
         let Some(input) = payload.get_mut("input") else {
             bail!(
                 "inference request payload {} did not contain input",
@@ -101,6 +112,9 @@ impl TraceReducer {
             let item = request_items
                 .get_mut(index)
                 .context("stripped tool output index outside request")?;
+            if missing["input"][index].is_string() {
+                continue; // The captured request has no item to attach the history ID to.
+            }
             if item.get("id").is_some()
                 || !matches!(
                     item["type"].as_str(),
@@ -113,7 +127,8 @@ impl TraceReducer {
             }
             item["id"] = Value::String(history_id);
         }
-        let items = normalize::normalize_model_items(request_items, request_payload)?;
+        let items =
+            normalize::normalize_model_items(request_items, request_payload, &missing["input"])?;
 
         let previous_response_id = payload.get("previous_response_id").and_then(Value::as_str);
         // After compaction, the next full request is compared against the installed replacement
@@ -132,13 +147,11 @@ impl TraceReducer {
             // model-visible input, so rebuild the omitted prefix from the
             // previous request and response before reducing this delta.
             let previous_items = self
-                .rollout
-                .inference_calls
-                .values()
-                .find(|inference| {
-                    inference.thread_id == thread_id
-                        && inference.response_id.as_deref() == Some(previous_response_id)
-                })
+                .inference_calls_by_response
+                .get(thread_id)
+                .and_then(|by_response| by_response.get(previous_response_id))
+                .and_then(|calls| calls.first())
+                .map(|id| &self.rollout.inference_calls[id])
                 .map(|inference| {
                     let mut ids = inference.request_item_ids.clone();
                     ids.extend(inference.response_item_ids.clone());
@@ -199,11 +212,14 @@ impl TraceReducer {
         wall_time_unix_ms: i64,
         inference_call_id: &InferenceCallId,
         response_payload: &RawPayloadRef,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ConversationItemId>> {
         if !response_payload.capture.is_complete() {
             return Ok(Vec::new());
         }
-        let payload = self.payload_reader.observed_json(response_payload)?;
+        let ObservedJson {
+            value: payload,
+            missing,
+        } = self.payload_reader.observed_json(response_payload)?;
         let Some(output_items) = payload.get("output_items").and_then(Value::as_array) else {
             bail!(
                 "inference response payload {} did not contain output_items",
@@ -220,21 +236,34 @@ impl TraceReducer {
             bail!("inference response referenced unknown call {inference_call_id}");
         };
 
-        let items = normalize::normalize_model_items(output_items, response_payload)?;
+        let items = normalize::normalize_model_items(
+            output_items,
+            response_payload,
+            &missing["output_items"],
+        )?;
         // A later request or compaction can be recorded before this response.
         // Only match items with source IDs, so retries with identical text stay distinct.
-        let candidates = self.rollout.threads[&thread_id]
-            .conversation_item_ids
-            .iter()
-            .filter(|id| {
-                let source_id = &self.rollout.conversation_items[*id].responses_item_id;
-                source_id.is_some()
-                    && items
-                        .iter()
-                        .any(|item| &item.responses_item_id == source_id)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let candidates = if self.observed_wire_ids.get(&thread_id).is_some_and(|seen| {
+            items
+                .iter()
+                .filter_map(|item| item.responses_item_id.as_ref())
+                .any(|id| seen.contains(id))
+        }) {
+            self.rollout.threads[&thread_id]
+                .conversation_item_ids
+                .iter()
+                .filter(|id| {
+                    let source_id = &self.rollout.conversation_items[*id].responses_item_id;
+                    source_id.is_some()
+                        && items
+                            .iter()
+                            .any(|item| &item.responses_item_id == source_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let response_item_ids = self.reconcile_detached_conversation_items(
             items,
             DetachedReconcileItems {
@@ -249,14 +278,8 @@ impl TraceReducer {
         )?;
         self.append_thread_conversation_items(&thread_id, &response_item_ids)?;
         let inference = &self.rollout.inference_calls[inference_call_id];
-        let latest = self
-            .rollout
-            .inference_calls
-            .values()
-            .filter(|call| call.thread_id == thread_id)
-            .max_by_key(|call| call.execution.started_seq);
         // A late response must not replace a newer request or compaction snapshot.
-        if latest.is_some_and(|call| call.inference_call_id == *inference_call_id)
+        if self.latest_inference_by_thread.get(&thread_id) == Some(inference_call_id)
             && !self
                 .pending_compaction_replacement_item_ids
                 .contains_key(&thread_id)
@@ -282,7 +305,7 @@ impl TraceReducer {
         &mut self,
         items: Vec<NormalizedConversationItem>,
         context: ReconcileItems<'_>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ConversationItemId>> {
         let previous_snapshot = context.snapshot_override.map_or_else(
             || {
                 self.thread_conversation_snapshots
@@ -380,12 +403,23 @@ impl TraceReducer {
         checkpoint_payload: &RawPayloadRef,
     ) -> Result<ReducedCompactionCheckpoint> {
         let (input_items, replacement_items) = if checkpoint_payload.capture.is_complete() {
-            let payload = self.payload_reader.observed_json(checkpoint_payload)?;
+            let ObservedJson {
+                value: payload,
+                missing,
+            } = self.payload_reader.observed_json(checkpoint_payload)?;
             let input = required_array(&payload, "input_history", checkpoint_payload)?;
             let replacement = required_array(&payload, "replacement_history", checkpoint_payload)?;
             (
-                normalize::normalize_model_items(input, checkpoint_payload)?,
-                normalize::normalize_model_items(replacement, checkpoint_payload)?,
+                normalize::normalize_model_items(
+                    input,
+                    checkpoint_payload,
+                    &missing["input_history"],
+                )?,
+                normalize::normalize_model_items(
+                    replacement,
+                    checkpoint_payload,
+                    &missing["replacement_history"],
+                )?,
             )
         } else {
             // The install event still establishes a compaction boundary.
@@ -414,6 +448,7 @@ impl TraceReducer {
             Some(codex_turn_id.to_string()),
             wall_time_unix_ms,
             NormalizedConversationItem {
+                structured_output_hash: None,
                 responses_item_id: None,
                 role: ConversationRole::Assistant,
                 channel: None,
@@ -457,7 +492,7 @@ impl TraceReducer {
         &mut self,
         items: Vec<NormalizedConversationItem>,
         context: DetachedReconcileItems<'_>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ConversationItemId>> {
         let mut item_ids = Vec::with_capacity(items.len());
         let mut used_item_ids = HashSet::with_capacity(items.len());
 
@@ -505,18 +540,45 @@ impl TraceReducer {
         first_seen_at_unix_ms: i64,
         item: NormalizedConversationItem,
         produced_by: Vec<ProducerRef>,
-    ) -> String {
+    ) -> ConversationItemId {
         // A request or checkpoint can contain a trimmed version of an accepted item.
         // Reuse its graph ID and retain the representation actually seen by the model.
         if item.is_delivery_or_tool_output()
             && let Some(wire_id) = &item.responses_item_id
         {
-            let key = (thread_id.to_owned(), wire_id.clone());
-            if let Some(Some(id)) = self.receivable_ids.get(&key) {
-                return id.clone();
+            let key = (
+                thread_id.to_owned(),
+                ResponseItemId::from_server(wire_id.clone()),
+            );
+            if let Some(receipt) = self.receivable_ids.get(&key)
+                && receipt.awaiting_snapshot
+            {
+                return receipt.item_id.clone();
             }
         }
+        if let Some(id) = &item.responses_item_id {
+            self.observed_wire_ids
+                .entry(thread_id.to_owned())
+                .or_default()
+                .insert(id.clone());
+        }
         let item_id = self.next_conversation_item_id();
+        if matches!(
+            item.kind,
+            ConversationItemKind::FunctionCall
+                | ConversationItemKind::CustomToolCall
+                | ConversationItemKind::CustomToolCallOutput
+                | ConversationItemKind::FunctionCallOutput
+        ) && let Some(call_id) = &item.call_id
+        {
+            self.model_visible_items_by_call
+                .entry(call_id.clone())
+                .or_default()
+                .push(item_id.clone());
+        }
+        if let Some(hash) = item.structured_output_hash {
+            self.structured_output_hashes.insert(item_id.clone(), hash);
+        }
         self.rollout.conversation_items.insert(
             item_id.clone(),
             ConversationItem {
@@ -541,7 +603,7 @@ impl TraceReducer {
 
     fn update_conversation_item_from_sighting(
         &mut self,
-        item_id: &str,
+        item_id: &ConversationItemId,
         normalized: &NormalizedConversationItem,
         produced_by: &[ProducerRef],
     ) -> Result<()> {
@@ -549,9 +611,14 @@ impl TraceReducer {
             bail!("conversation item {item_id} was referenced before it was created");
         };
 
-        if item.responses_item_id.is_none() {
-            item.responses_item_id
-                .clone_from(&normalized.responses_item_id);
+        if item.responses_item_id.is_none()
+            && let Some(id) = &normalized.responses_item_id
+        {
+            item.responses_item_id = Some(id.clone());
+            self.observed_wire_ids
+                .entry(item.thread_id.clone())
+                .or_default()
+                .insert(id.clone());
         }
         if item.kind == ConversationItemKind::Reasoning {
             merge_reasoning_body(&mut item.body, &normalized.body)?;
@@ -561,13 +628,27 @@ impl TraceReducer {
         if normalized.is_delivery_or_tool_output()
             && let Some(wire_id) = &normalized.responses_item_id
         {
-            let key = (item.thread_id.clone(), wire_id.clone());
-            let accepted_id = self.receivable_ids.entry(key).or_default();
-            if accepted_id.as_deref() == Some(item_id) {
-                *accepted_id = None;
+            let key = (
+                item.thread_id.clone(),
+                ResponseItemId::from_server(wire_id.clone()),
+            );
+            let receipt = self
+                .receivable_ids
+                .entry(key)
+                .or_insert_with(|| super::ReceivableItem {
+                    item_id: item_id.clone(),
+                    awaiting_snapshot: false,
+                });
+            if receipt.awaiting_snapshot && &receipt.item_id == item_id {
+                receipt.awaiting_snapshot = false;
                 item.body.clone_from(&normalized.body);
+                if let Some(hash) = normalized.structured_output_hash {
+                    self.structured_output_hashes.insert(item_id.clone(), hash);
+                } else {
+                    self.structured_output_hashes.remove(item_id);
+                }
                 if normalized.agent_message.is_none() {
-                    self.snapshot_output_anchors.insert(item_id.to_owned());
+                    self.snapshot_output_anchors.insert(item_id.clone());
                 }
             }
         }
@@ -582,7 +663,7 @@ impl TraceReducer {
     fn append_thread_conversation_items(
         &mut self,
         thread_id: &str,
-        item_ids: &[String],
+        item_ids: &[ConversationItemId],
     ) -> Result<()> {
         let history = &mut self
             .rollout
@@ -590,6 +671,10 @@ impl TraceReducer {
             .get_mut(thread_id)
             .context("unknown thread")?
             .conversation_item_ids;
+        let members = self
+            .thread_history_members
+            .entry(thread_id.to_owned())
+            .or_default();
         let mut new_prefix = history.len();
         for id in item_ids {
             if self.snapshot_output_anchors.remove(id) {
@@ -604,19 +689,56 @@ impl TraceReducer {
                     history.splice(anchor..anchor, prefix);
                 }
                 new_prefix = history.len();
-            } else if !history.contains(id) {
+            } else if !members.contains(id) {
+                members.insert(id.clone());
                 history.push(id.clone());
             }
         }
         Ok(())
     }
 
+    pub(super) fn model_visible_tool_item_ids(
+        &self,
+        thread_id: &str,
+        call_id: &str,
+        kinds: &[ConversationItemKind],
+    ) -> Vec<ConversationItemId> {
+        let Some(items) = self.model_visible_items_by_call.get(call_id) else {
+            return Vec::new();
+        };
+        let Some(members) = self.thread_history_members.get(thread_id) else {
+            return Vec::new();
+        };
+        let mut matching = items.iter().filter(|id| {
+            kinds.contains(&self.rollout.conversation_items[*id].kind) && members.contains(*id)
+        });
+        let Some(first) = matching.next() else {
+            return Vec::new();
+        };
+        // Multiple versions of an output can survive. The index is in allocation
+        // order, but the accepted-output splice can reorder the thread history.
+        // Use thread order in this case rather than changing the serialized links.
+        if matching.next().is_some() {
+            self.rollout.threads[thread_id]
+                .conversation_item_ids
+                .iter()
+                .filter(|id| {
+                    let item = &self.rollout.conversation_items[*id];
+                    item.call_id.as_deref() == Some(call_id) && kinds.contains(&item.kind)
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![first.clone()]
+        }
+    }
+
     fn find_matching_snapshot_item(
         &self,
-        previous_snapshot: &[String],
-        used_item_ids: &HashSet<String>,
+        previous_snapshot: &[ConversationItemId],
+        used_item_ids: &HashSet<ConversationItemId>,
         normalized: &NormalizedConversationItem,
-    ) -> Option<String> {
+    ) -> Option<ConversationItemId> {
         previous_snapshot
             .iter()
             .find(|item_id| {
@@ -642,9 +764,12 @@ impl TraceReducer {
         let Some(call_id) = normalized.call_id.as_deref() else {
             return Ok(());
         };
-        for item in self.rollout.conversation_items.values() {
+        let Some(invocations) = self.model_visible_items_by_call.get(call_id) else {
+            return Ok(());
+        };
+        for id in invocations {
+            let item = &self.rollout.conversation_items[id];
             if item.thread_id == thread_id
-                && item.call_id.as_deref() == Some(call_id)
                 && item.kind == normalized.kind
                 && !conversation_item_matches(item, normalized)
             {
@@ -654,7 +779,11 @@ impl TraceReducer {
         Ok(())
     }
 
-    fn item_matches(&self, item_id: &str, normalized: &NormalizedConversationItem) -> bool {
+    fn item_matches(
+        &self,
+        item_id: &ConversationItemId,
+        normalized: &NormalizedConversationItem,
+    ) -> bool {
         let Some(item) = self.rollout.conversation_items.get(item_id) else {
             return false;
         };
@@ -664,13 +793,17 @@ impl TraceReducer {
         {
             return false;
         }
+        let existing_hash = self.structured_output_hashes.get(item_id);
+        if existing_hash.is_some() || normalized.structured_output_hash.is_some() {
+            return existing_hash == normalized.structured_output_hash.as_ref();
+        }
         conversation_item_matches(item, normalized)
     }
 
-    fn next_conversation_item_id(&mut self) -> String {
+    fn next_conversation_item_id(&mut self) -> ConversationItemId {
         let ordinal = self.next_conversation_item_ordinal;
         self.next_conversation_item_ordinal += 1;
-        format!("conversation_item:{ordinal}")
+        ConversationItemId::from_ordinal(ordinal)
     }
 }
 
@@ -694,7 +827,7 @@ struct ReconcileItems<'a> {
     produced_by: Vec<ProducerRef>,
     start_index: usize,
     mode: ReconcileMode,
-    snapshot_override: Option<&'a [String]>,
+    snapshot_override: Option<&'a [ConversationItemId]>,
 }
 
 struct DetachedReconcileItems<'a> {
@@ -702,7 +835,7 @@ struct DetachedReconcileItems<'a> {
     codex_turn_id: &'a str,
     wall_time_unix_ms: i64,
     produced_by: Vec<ProducerRef>,
-    candidates: Vec<String>,
+    candidates: Vec<ConversationItemId>,
 }
 
 /// Conversation ids produced when a compaction checkpoint is installed.
@@ -710,9 +843,9 @@ struct DetachedReconcileItems<'a> {
 /// The marker item records the boundary, while replacement items are the live
 /// history that subsequent full requests should treat as their baseline.
 pub(super) struct ReducedCompactionCheckpoint {
-    pub(super) input_item_ids: Vec<String>,
-    pub(super) marker_item_id: String,
-    pub(super) replacement_item_ids: Vec<String>,
+    pub(super) input_item_ids: Vec<ConversationItemId>,
+    pub(super) marker_item_id: ConversationItemId,
+    pub(super) replacement_item_ids: Vec<ConversationItemId>,
 }
 
 fn required_array<'a>(

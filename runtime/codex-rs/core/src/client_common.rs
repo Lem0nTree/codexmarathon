@@ -1,4 +1,5 @@
 pub use codex_api::ResponseEvent;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::models::BaseInstructions;
@@ -72,6 +73,19 @@ impl Prompt {
     }
 }
 
+pub(crate) fn provider_allows_service_tier(
+    provider: &ModelProviderInfo,
+    model: &ModelInfo,
+    service_tier: &str,
+) -> bool {
+    // Bedrock requires an advertised tier, even for Flex.
+    !provider.is_amazon_bedrock()
+        || model
+            .service_tiers
+            .iter()
+            .any(|tier| tier.id == service_tier)
+}
+
 fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
     for item in items {
         match item {
@@ -113,7 +127,7 @@ fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
     }
 }
 
-fn normalize_image_detail(detail: &mut Option<ImageDetail>, model_info: &ModelInfo) {
+pub(crate) fn normalize_image_detail(detail: &mut Option<ImageDetail>, model_info: &ModelInfo) {
     if model_info.use_responses_lite {
         *detail = None;
     } else if *detail == Some(ImageDetail::Original) && !model_info.supports_image_detail_original {
@@ -145,6 +159,45 @@ pub(crate) struct SamplingEvent {
     pub(crate) hook_output: SamplingCharge,
 }
 
+pub(crate) enum SamplingOutput {
+    Status,
+    Provisional,
+    Accepted,
+}
+
+/// A retryable request holds the response identity and empty item headers until
+/// the model yields content, finalizes an item, or successfully completes.
+pub(crate) fn sampling_output(event: &ResponseEvent) -> SamplingOutput {
+    let accepted = match event {
+        ResponseEvent::ServerModel(_)
+        | ResponseEvent::ModelVerifications(_)
+        | ResponseEvent::SafetyBuffering(_)
+        | ResponseEvent::ServerReasoningIncluded(_)
+        | ResponseEvent::RateLimits(_)
+        | ResponseEvent::ModelsEtag(_) => return SamplingOutput::Status,
+        ResponseEvent::Created { .. }
+        | ResponseEvent::TurnModerationMetadata(_)
+        | ResponseEvent::GuardianAssessment(_)
+        | ResponseEvent::ReasoningSummaryPartAdded { .. } => false,
+        ResponseEvent::Completed { .. } | ResponseEvent::OutputItemDone(_) => true,
+        ResponseEvent::OutputItemAdded(item) => match item {
+            ResponseItem::FunctionCall { arguments, .. } => !arguments.is_empty(),
+            ResponseItem::CustomToolCall { input, .. } => !input.is_empty(),
+            _ => crate::turn_timing::response_item_records_turn_ttft(item),
+        },
+        ResponseEvent::OutputTextDelta(delta)
+        | ResponseEvent::ToolCallInputDelta { delta, .. }
+        | ResponseEvent::ReasoningSummaryDelta { delta, .. }
+        | ResponseEvent::ReasoningContentDelta { delta, .. }
+        | ResponseEvent::ReasoningSummaryDone { text: delta, .. } => !delta.is_empty(),
+    };
+    if accepted {
+        SamplingOutput::Accepted
+    } else {
+        SamplingOutput::Provisional
+    }
+}
+
 /// The provider's usage and the hook's contribution describe the same
 /// response. Keeping them separate preserves the provider's original numbers.
 #[derive(Debug)]
@@ -174,6 +227,7 @@ impl From<Result<ResponseEvent>> for SamplingEvent {
 
 /// A sampling consumer receives the hook outcome with the provider event it settles.
 pub(crate) struct SamplingStream {
+    pub(crate) upstream_request_id: Option<String>,
     pub(crate) routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub(crate) rx_event: mpsc::Receiver<SamplingEvent>,
     pub(crate) interrupt: Option<oneshot::Sender<codex_api::ResponseInterrupt>>,

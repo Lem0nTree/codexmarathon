@@ -74,10 +74,6 @@ pub(crate) async fn run_codex_thread_interactive(
         return Err(CodexErr::TurnAborted);
     }
     config.permissions.approval_policy = Constrained::allow_only(AskForApproval::Never);
-    config.model_provider.supports_websockets &= parent_session
-        .services
-        .model_client
-        .responses_websocket_enabled();
 
     let conversation_history = initial_history.unwrap_or(InitialHistory::New);
     let forked_from_thread_id = conversation_history.forked_from_id();
@@ -102,7 +98,21 @@ pub(crate) async fn run_codex_thread_interactive(
     };
     let mut thread_extension_init = codex_extension_api::ExtensionDataInit::default();
     thread_extension_init.insert(isolation);
+    parent_session
+        .services
+        .model_client
+        .inherit_websocket_settings(&mut config.model_provider, &mut thread_extension_init);
+    if config.guardian_model_provider.is_some()
+        && Arc::ptr_eq(&auth_manager, &parent_session.services.auth_manager)
+        && let Some(context) = parent_session
+            .services
+            .thread_extension_data
+            .get::<crate::guardian::GuardianInferenceContext>()
+    {
+        thread_extension_init.insert((*context).clone());
+    }
     let spawn_result = Session::spawn(SessionSpawnArgs {
+        child_service_tier: None,
         attached_thread: false,
         startup: Some(Arc::clone(&startup)),
         config,
@@ -125,9 +135,11 @@ pub(crate) async fn run_codex_thread_interactive(
         skills_service: Arc::clone(&parent_session.services.skills_service),
         plugins_manager: Arc::clone(&parent_session.services.plugins_manager),
         mcp_manager: Arc::clone(&parent_session.services.mcp_manager),
+        network_proxy_hosting: parent_session.services.network_proxy_hosting,
         code_mode_session_provider: parent_session.services.code_mode_service.session_provider(),
         extensions,
         conversation_history,
+        create_preparation: None,
         resume_preparation: None,
         history_initialization,
         disabled_plugin_ids: (isolation == codex_extension_api::SessionIsolation::Inherit)
@@ -151,6 +163,7 @@ pub(crate) async fn run_codex_thread_interactive(
         metrics_service_name: None,
         user_shell_override: None,
         inherited_environments: Some(parent_environments.clone()),
+        inherited_model_id_mapping: Some(Arc::clone(&parent_session.services.model_id_mapping)),
         inherited_exec_policy: Some(Arc::clone(&parent_session.services.exec_policy)),
         parent_rollout_thread_trace: codex_rollout_trace::ThreadTraceContext::disabled(),
         parent_trace: None,

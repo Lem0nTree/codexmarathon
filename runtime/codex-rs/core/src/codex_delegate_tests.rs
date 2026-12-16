@@ -56,6 +56,7 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
             msg: EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: Some("turn-1".to_string()),
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -78,6 +79,7 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
             server: "pending".to_string(),
             environment_id: None,
             status: McpStartupStatus::Starting,
+            duration_ms: None,
         }),
         EventMsg::McpStartupComplete(McpStartupCompleteEvent::default()),
     ] {
@@ -466,6 +468,50 @@ async fn run_codex_thread_interactive_rejects_approval_policy_that_can_prompt() 
                     if message == "Codex delegates require approval policy `never`"
             )
     ));
+}
+
+#[tokio::test]
+async fn delegate_inherits_remaining_websocket_cooldown() {
+    let (parent, context, _events) =
+        crate::session::tests::make_session_and_context_with_rx().await;
+    let parent_client = &parent.services.model_client;
+    assert!(
+        parent_client
+            .new_session()
+            .try_switch_fallback_transport(&context.session_telemetry, &CodexErr::Timeout)
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(2)).await;
+    tokio::time::resume();
+
+    let mut config = context.config.as_ref().clone();
+    config.permissions.approval_policy = Constrained::allow_only(AskForApproval::Never);
+    let (child, io) = run_codex_thread_interactive(
+        config,
+        Arc::clone(&parent.services.auth_manager),
+        Arc::clone(&parent.services.models_manager),
+        Arc::clone(&parent),
+        Arc::clone(&context),
+        context.initial_environments.clone(),
+        CancellationToken::new(),
+        SubAgentSource::Review,
+        codex_extension_api::SessionIsolation::Inherit,
+        /*initial_history*/ None,
+        crate::session::GitEnrichmentPolicy::Fresh,
+        codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
+    )
+    .await
+    .expect("start delegate during fallback");
+    let child_client = &child.services.model_client;
+    child_client.retry_websocket_at_request_start();
+    assert!(!child_client.responses_websocket_enabled());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(3)).await;
+    tokio::time::resume();
+    child_client.retry_websocket_at_request_start();
+    assert!(child_client.responses_websocket_enabled());
+    assert!(!parent_client.responses_websocket_enabled());
+    io.shutdown_and_wait().await.expect("shut down delegate");
 }
 
 /// Private delegates participate in tree shutdown even though they are not manager-visible.

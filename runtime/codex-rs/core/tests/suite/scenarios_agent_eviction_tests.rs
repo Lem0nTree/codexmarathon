@@ -1,8 +1,11 @@
 //! Snapshots a worker's retained history and unread mail across idle eviction and follow-up.
 
 use super::*;
+use crate::suite::turn_input_submission::RecoveryLifecycleBarrier;
+use crate::suite::turn_input_submission::TestAdmission;
 use codex_core::ThreadEvictionOutcome;
 use codex_exec_server::CreateDirectoryOptions;
+use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
@@ -10,32 +13,59 @@ use core_test_support::ThreadIdle;
 use core_test_support::responses;
 use core_test_support::submit_thread_settings;
 use pretty_assertions::assert_eq;
+use std::sync::atomic::Ordering;
 
+#[test_case::test_case(MultiAgentVersion::V2; "v2_followup_task")]
+#[test_case::test_case(MultiAgentVersion::V3; "v3_encrypted_send_message")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
+async fn idle_eviction_preserves_worker_context_for_followup(
+    version: MultiAgentVersion,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
+    let wake = Arc::new(RecoveryLifecycleBarrier::default());
+    let admission = Arc::new(TestAdmission::default());
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.turn_start_admission(admission.clone());
     extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    extensions.turn_lifecycle_contributor(wake.clone());
     let mut test = test_codex()
-        .with_model("gpt-5.6-sol")
         .with_extensions(Arc::new(extensions.build()))
-        .with_config(|config| {
+        .with_config(move |config| {
             configure_scenario_catalog(config);
+            config
+                .features
+                .set_enabled(
+                    Feature::WakeOnAgentMessages,
+                    version == MultiAgentVersion::V3,
+                )
+                .expect("configure message wake");
             // This scenario uses client_echo; omit platform-specific shell schemas.
-            config.features.disable(Feature::ShellTool).unwrap();
+            config
+                .features
+                .disable(Feature::ShellTool)
+                .expect("disable shell tools");
             config
                 .features
                 .enable(Feature::SubagentThreadEnvironments)
                 .expect("enable configured environment inheritance");
-            config.features.enable(Feature::Collab).unwrap();
-            config.features.enable(Feature::MultiAgentV2).unwrap();
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("enable collaboration");
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("enable the worker runtime");
             config
                 .features
                 .enable(Feature::MultiAgentV2DynamicTools)
-                .unwrap();
+                .expect("enable worker access to client_echo");
             config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+        })
+        .with_model_info_override("gpt-5.6-sol", move |model| {
+            model.multi_agent_version = Some(version);
         })
         .build_with_auto_env(&server)
         .await?;
@@ -52,6 +82,7 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
                     "type": "object", "properties": {"message": {"type": "string"}},
                     "required": ["message"], "additionalProperties": false,
                 }),
+                output_schema: None,
                 defer_loading: false,
             })],
             environments: Some(Vec::new()),
@@ -78,6 +109,21 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
     let mut created = test.thread_manager.subscribe_thread_created();
     let mut child_id = None;
 
+    let (idle_tool, idle_arguments, wake_tool, wake_message) = if version == MultiAgentVersion::V3 {
+        (
+            "list_agents",
+            json!({"path_prefix": "/root/worker"}),
+            "send_message",
+            "Continue the migration using the new API.",
+        )
+    } else {
+        (
+            "send_message",
+            json!({"target": "worker", "message": "Use the new API for the migration."}),
+            "followup_task",
+            "Continue the migration with the queued note.",
+        )
+    };
     for (tool, arguments, answer) in [
         (
             "spawn_agent",
@@ -87,14 +133,10 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
             }),
             "Mira owns the API migration.",
         ),
+        (idle_tool, idle_arguments, ""),
         (
-            "send_message",
-            json!({"target": "worker", "message": "Use the new API for the migration."}),
-            "",
-        ),
-        (
-            "followup_task",
-            json!({"target": "worker", "message": "Continue the migration with the queued note."}),
+            wake_tool,
+            json!({"target": "worker", "message": wake_message}),
             "I will continue with Mira using the new API.",
         ),
     ] {
@@ -126,7 +168,7 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
             sse(vec![ev_completed("parent-done")]),
         )
         .await;
-        if tool != "send_message" {
+        if tool != idle_tool {
             let parent_id = parent_id.clone();
             responses::mount_sse_once_match(
                 &server,
@@ -151,11 +193,11 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
             .await?;
         ThreadIdle::wait(&test.codex).await;
 
-        if tool == "send_message" {
+        if tool == idle_tool {
             let id = child_id.expect("spawned child");
             let child = test.thread_manager.get_thread(id).await?;
             assert_eq!(child.environment_selections().await, configured);
-            // Flush submission dispatch so the note is queued before idle cleanup starts.
+            // Flush submission dispatch before idle cleanup starts.
             submit_thread_settings(&child, ThreadSettingsOverrides::default()).await?;
             assert_eq!(
                 test.thread_manager.try_evict_v2_thread(child).await?,
@@ -206,13 +248,35 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
                 })
                 .await?;
             assert_eq!(outcome.await?, TurnSettingsUpdateOutcome::Applied);
+            let events = if version == MultiAgentVersion::V3 && tool == wake_tool {
+                // Drain while the worker is still running and the root is idle.
+                admission.0.store(true, Ordering::SeqCst);
+                wake.block_next.store(true, Ordering::SeqCst);
+                vec![
+                    ev_function_call_with_namespace(
+                        "report",
+                        "collaboration",
+                        "send_message",
+                        &json!({"target": "/root", "message": answer}).to_string(),
+                    ),
+                    ev_function_call_with_namespace(
+                        "stop",
+                        "collaboration",
+                        "stop_agent",
+                        r#"{"target":"/root/worker"}"#,
+                    ),
+                    ev_completed("worker-stopped"),
+                ]
+            } else {
+                vec![
+                    ev_assistant_message("worker-result", answer),
+                    ev_completed("worker-done"),
+                ]
+            };
             responses::mount_sse_once_match(
                 &server,
                 wiremock::matchers::header("thread-id", id.to_string()),
-                sse(vec![
-                    ev_assistant_message("worker-result", answer),
-                    ev_completed("worker-done"),
-                ]),
+                sse(events),
             )
             .await;
             child
@@ -232,6 +296,50 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
         }
     }
 
+    if version == MultiAgentVersion::V3 {
+        // The settings update fences delivery. Only reopening admission may wake the root.
+        assert!(!test.codex.has_active_turn().await);
+        admission.0.store(false, Ordering::SeqCst);
+        admission.1.send_replace(());
+        wake.entered.notified().await;
+        // Stop the wake before the parent reads the report, then hand off the idle tree.
+        test.codex.submit(Op::Interrupt).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnAborted(_))
+        })
+        .await;
+        submit_thread_settings(&test.codex, ThreadSettingsOverrides::default()).await?;
+        let suspended = test
+            .thread_manager
+            .suspend_agent_tree(&test.codex)
+            .await?
+            .expect("suspended root");
+        assert_eq!(suspended.root_turn_id, None);
+        assert_eq!(suspended.wake_root_after, None);
+        // Only the resumed worker's explicit report should survive the interrupted wake.
+        let (history, _, _) = codex_rollout::RolloutRecorder::load_rollout_items(
+            &test.codex.rollout_path().expect("root rollout"),
+        )
+        .await?;
+        let reports: Vec<_> = history
+            .iter()
+            .filter_map(|item| match item {
+                RolloutItem::ResponseItem(item) => match &item.item {
+                    ResponseItem::AgentMessage { content, .. } => Some(content.as_slice()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(
+                reports.as_slice(),
+                [[_, AgentMessageInputContent::EncryptedContent { encrypted_content }]]
+                    if encrypted_content == "I will continue with Mira using the new API."
+            ),
+            "{reports:?}"
+        );
+    }
     let mut requests = responses::received_responses_requests(&server).await;
     // Preserve each stream's complete history while removing parent/child scheduling order.
     requests
@@ -255,8 +363,19 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
             false, false, false, false, false, false, false, true, false, true
         ]
     );
+    let (snapshot, description) = if version == MultiAgentVersion::V3 {
+        (
+            "idle_eviction_v3_send_message",
+            "A V3 worker finishes without sending an automatic result. After eviction an encrypted message wakes the same worker, which reports to the idle parent and stops.",
+        )
+    } else {
+        (
+            "idle_eviction_followup",
+            "A parent with no configured environment delegates an API migration, queues a note while the worker is idle, and follows up after idle eviction. The worker temporarily attaches a workspace, then resumes with no environment, its earlier answer, and the unread note. Complete model streams are grouped as parent, then worker.",
+        )
+    };
     let history = context_snapshot::format_request_history_snapshot(
-        "A parent with no configured environment delegates an API migration, queues a note while the worker is idle, and follows up after idle eviction. The worker temporarily attaches a workspace, then resumes with no environment, its earlier answer, and the unread note. Complete model streams are grouped as parent, then worker.",
+        description,
         &requests,
         &ContextSnapshotOptions::default().rewrite_known_segments(),
     );
@@ -273,7 +392,7 @@ async fn idle_eviction_preserves_worker_context_for_followup() -> Result<()> {
     mailbox.sort_all_objects();
     let mailbox = serde_json::to_string_pretty(&mailbox)?;
     insta::assert_snapshot!(
-        "idle_eviction_followup",
+        snapshot,
         format!("{history}\n\nResumed worker mailbox:\n{mailbox}")
     );
     test.thread_manager

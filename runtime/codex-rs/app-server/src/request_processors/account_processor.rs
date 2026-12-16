@@ -1,13 +1,16 @@
 use super::bedrock_auth::BedrockProviderConfig;
 use super::bedrock_auth::clear_user_model_provider_if_bedrock;
 use super::bedrock_auth::prepare_bedrock_provider;
+use super::config_processor::ReloadScope;
 use super::config_processor::map_error as map_config_error;
+use super::config_processor::refresh_guardian_policy;
 use super::*;
 use crate::auth_mode::auth_mode_to_api;
 use crate::external_auth::ExternalAuthBridge;
 use crate::model_catalog::ModelCatalog;
 use crate::outgoing_message::AccountNotification;
 use chrono::DateTime;
+use codex_app_server_protocol::BedrockProviderId;
 use codex_app_server_protocol::DesktopOnboardingEntrypoint;
 use codex_app_server_protocol::GetAccountRateLimitsParams;
 use codex_core::McpRefreshReason;
@@ -15,9 +18,11 @@ use codex_login::LoginOnboardingEntrypoint;
 use codex_login::login_with_bedrock_access_keys;
 use codex_mcp::ema_auth_scope;
 use codex_model_provider::is_supported_amazon_bedrock_region;
+use codex_model_provider::provider_uses_first_party_auth_path;
 use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_rmcp_client::EnterpriseOAuthCredentialGuard;
 
+mod account_switching_policy;
 mod backend_client;
 mod bedrock_gov_cloud;
 mod bedrock_setup;
@@ -26,6 +31,8 @@ mod gateway_oauth;
 mod gcp_setup;
 mod rate_limit_resets;
 mod security_setup;
+mod usage;
+mod voice_settings;
 mod workspace_routing;
 mod workspace_switching;
 
@@ -514,11 +521,16 @@ impl AccountRequestProcessor {
                 )
                 .await;
             }
-            LoginAccountParams::AmazonBedrock { api_key, region } => {
+            LoginAccountParams::AmazonBedrock {
+                api_key,
+                region,
+                provider_id,
+            } => {
                 self.login_amazon_bedrock_v2(
                     request_id,
                     BedrockLoginCredentials::ApiKey(api_key),
                     region,
+                    provider_id.unwrap_or(BedrockProviderId::AmazonBedrock),
                 )
                 .await;
             }
@@ -527,6 +539,7 @@ impl AccountRequestProcessor {
                 secret_access_key,
                 session_token,
                 region,
+                provider_id,
             } => {
                 self.login_amazon_bedrock_v2(
                     request_id,
@@ -536,6 +549,7 @@ impl AccountRequestProcessor {
                         session_token,
                     },
                     region,
+                    provider_id.unwrap_or(BedrockProviderId::AmazonBedrock),
                 )
                 .await;
             }
@@ -642,6 +656,7 @@ impl AccountRequestProcessor {
         request_id: ConnectionRequestId,
         credentials: BedrockLoginCredentials,
         region: String,
+        provider_id: BedrockProviderId,
     ) {
         let result = async {
             self.ensure_provider_login_allowed(CloudLoginProvider::AmazonBedrock)?;
@@ -675,6 +690,7 @@ impl AccountRequestProcessor {
             let write = prepare_bedrock_provider(
                 &self.config_manager,
                 BedrockProviderConfig {
+                    provider_id,
                     region: matches!(&credentials, BedrockLoginCredentials::AccessKeys { .. })
                         .then_some(region),
                     profile: None,
@@ -753,6 +769,7 @@ impl AccountRequestProcessor {
         }
 
         let mut opts = LoginServerOptions {
+            saved_accounts: self.auth_manager.saved_account_policy(),
             open_browser: false,
             codex_streamlined_login,
             login_success_page,
@@ -1059,7 +1076,8 @@ impl AccountRequestProcessor {
             .await
             .map_err(|err| internal_error(format!("failed to set external auth: {err}")))?;
         self.config_manager
-            .update_managed_config_loader(self.auth_manager.clone(), &self.config);
+            .update_managed_config_loader(self.auth_manager.clone(), &self.config)
+            .await;
         self.config_manager
             .sync_default_client_residency_requirement()
             .await;
@@ -1086,13 +1104,16 @@ impl AccountRequestProcessor {
     ) {
         let auth_changes = self.auth_manager.auth_change_state_receiver();
         let owner_generation = auth_changes.borrow().owner_generation;
-        if payload.success
-            && let Err(error) = self.read_account(/*request*/ None).await
-        {
+        let logged_in = payload.success;
+        if logged_in && let Err(error) = self.read_account(/*request*/ None).await {
             payload.success = false;
             payload.error = Some(error.to_string());
         }
-        if payload.success && auth_changes.borrow().owner_generation == owner_generation {
+        if logged_in && auth_changes.borrow().owner_generation == owner_generation {
+            refresh_guardian_policy(&self.config_manager, &self.thread_manager, ReloadScope::All)
+                .await;
+        }
+        if logged_in && auth_changes.borrow().owner_generation == owner_generation {
             Self::maybe_refresh_plugin_caches_for_current_config(
                 &self.config_manager,
                 &self.thread_manager,
@@ -1101,7 +1122,6 @@ impl AccountRequestProcessor {
             .await;
         }
 
-        let success = payload.success;
         self.outgoing
             .send_account_notification(
                 /*connection_id*/ None,
@@ -1111,7 +1131,7 @@ impl AccountRequestProcessor {
             )
             .await;
 
-        if success {
+        if logged_in {
             let notification = self.current_account_updated_notification();
             self.outgoing
                 .send_account_notification(
@@ -1136,7 +1156,8 @@ impl AccountRequestProcessor {
                 .invalidate_mcp_runtimes_for(McpRefreshReason::AccountAuthReloaded)
                 .await;
             self.config_manager
-                .update_managed_config_loader(self.auth_manager.clone(), &self.config);
+                .update_managed_config_loader(self.auth_manager.clone(), &self.config)
+                .await;
             self.config_manager
                 .sync_default_client_residency_requirement()
                 .await;
@@ -1156,7 +1177,7 @@ impl AccountRequestProcessor {
             return Err(self.configured_auth_owned_by_host_error());
         }
         self.cancel_active_login().await;
-        let config =
+        let (config, _) =
             logout_configured_account(&self.config_manager, &self.auth_manager, &self.config)
                 .await?;
         self.thread_manager
@@ -1167,6 +1188,7 @@ impl AccountRequestProcessor {
         self.model_catalog.invalidate().await;
         *self.workspace_routing.lock().await = None;
 
+        refresh_guardian_policy(&self.config_manager, &self.thread_manager, ReloadScope::All).await;
         Self::maybe_refresh_plugin_caches_for_current_config(
             &self.config_manager,
             &self.thread_manager,
@@ -1300,6 +1322,37 @@ impl AccountRequestProcessor {
         &self,
         params: GetAccountRateLimitsParams,
     ) -> Result<GetAccountRateLimitsResponse, JSONRPCErrorError> {
+        if let Some(thread_id) = params.thread_id.as_deref() {
+            let thread_id = ThreadId::from_string(thread_id)
+                .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+            let thread = self
+                .thread_manager
+                .get_thread(thread_id)
+                .await
+                .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+            let config = thread.config().await;
+            self.config_manager
+                .check_thread_model_provider(&config)
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            if config.model_provider.usage_url.is_some() {
+                return usage::read(&config, Arc::clone(&self.auth_manager)).await;
+            }
+            if !provider_uses_first_party_auth_path(&config.model_provider) {
+                return Err(usage::unavailable(&config.model_provider_id));
+            }
+        }
+
+        // Thread overrides select the provider, but must not redirect ChatGPT account credentials.
+        let config = self
+            .config_manager
+            .load_latest_config(/*fallback_cwd*/ None)
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        if params.thread_id.is_none() && config.model_provider.usage_url.is_some() {
+            return usage::read(&config, Arc::clone(&self.auth_manager)).await;
+        }
+
         let Some((auth, http_client_factory)) =
             self.auth_manager.auth_with_http_client_factory().await
         else {
@@ -1314,7 +1367,9 @@ impl AccountRequestProcessor {
             ));
         }
 
-        let client = self.backend_client(&auth, http_client_factory).await?;
+        let client = self
+            .backend_client_for_config(&config, &auth, http_client_factory)
+            .await?;
 
         let usage_request = async {
             if params.supports_luna_reserve
@@ -1667,67 +1722,142 @@ fn workspace_messages_feature_disabled(err: &BackendRequestError) -> bool {
     err.status().is_some_and(|status| status.as_u16() == 404)
 }
 
+/// Local logout can succeed even when an enterprise grant could not be cleared.
+pub struct LogoutOutcome {
+    pub logged_out: bool,
+    pub enterprise_cleanup_failed: bool,
+}
+
+/// Personal tokens and agent identities can own enterprise grants without a saved ChatGPT login.
+pub(crate) async fn logout_single_account(
+    config: &Config,
+    auth: Option<&CodexAuth>,
+) -> std::io::Result<LogoutOutcome> {
+    let guard = match enterprise_logout_key(auth, Some(config)) {
+        Some(key) => key.lock().await,
+        None => Ok(None),
+    };
+    let logged_out = codex_login::logout_with_revoke(
+        &config.codex_home,
+        config.cli_auth_credentials_store_mode,
+        config.auth_keyring_backend_kind(),
+        &config.auth_route_config(),
+    )
+    .await?;
+    Ok(LogoutOutcome {
+        logged_out,
+        enterprise_cleanup_failed: clear_enterprise_authorization(guard).is_err(),
+    })
+}
+
 /// Remove account credentials using the current account's policy, even during startup recovery.
 pub(crate) async fn logout_configured_account(
     config_manager: &ConfigManager,
     auth_manager: &Arc<AuthManager>,
     fallback_config: &Config,
-) -> Result<Config, JSONRPCErrorError> {
+) -> Result<(Config, LogoutOutcome), JSONRPCErrorError> {
     // Another process may have changed the persisted workspace. Reload both
     // account authority and its policy before selecting a grant to remove.
     auth_manager
         .reload_with_cached_auth()
         .await
         .map_err(|err| internal_error(format!("logout failed: {err}")))?;
-    config_manager.update_managed_config_loader(Arc::clone(auth_manager), fallback_config);
+    let inactive = auth_manager.inactive_accounts_for_logout().await;
     let config = config_manager
-        .load_latest_config(/*fallback_cwd*/ None)
+        .load_account_logout_config(auth_manager, /*inactive*/ None, fallback_config)
         .await;
-    let scope = ema_auth_scope(auth_manager.auth_cached().as_ref());
-    let enterprise_policy_failed = scope.is_some() && config.is_err();
-    // Startup policy may belong to another workspace. Never use that fallback
-    // to select a credential; a policy failure must not block primary logout.
-    let enterprise_grant = config.as_ref().ok().and_then(|config| {
-        scope
-            .as_ref()
-            .zip(config.mcp_enterprise_managed_auth.as_ref())
-            .map(|(scope, profile)| {
-                (
-                    profile.idp.credential_name(scope),
-                    profile.idp.issuer.clone(),
-                    config.auth_keyring_backend_kind(),
-                )
-            })
-    });
-    let config = config.unwrap_or_else(|_| fallback_config.clone());
-
-    // Retain the credential lock through primary logout. Otherwise a second
-    // process can commit after deletion but before the account is removed.
-    let enterprise_guard =
-        if let Some((credential_name, issuer, keyring_backend)) = enterprise_grant {
-            EnterpriseOAuthCredentialGuard::acquire(&credential_name, &issuer, keyring_backend)
-                .await
-                .map(Some)
-        } else {
-            Ok(None)
-        };
-    let cleanup_failed = match &enterprise_guard {
-        Ok(Some(guard)) => guard.delete_tokens().is_err(),
-        Ok(None) => false,
-        Err(_) => true,
-    };
-    if enterprise_policy_failed || cleanup_failed {
-        tracing::warn!("Failed to remove enterprise authorization; continuing account logout");
+    let mut credentials = Vec::new();
+    if let Some(key) =
+        enterprise_logout_key(auth_manager.auth_cached().as_ref(), config.as_ref().ok())
+    {
+        credentials.push(key);
     }
-
-    match auth_manager.logout_with_revoke().await {
-        Ok(_) => {}
-        Err(err) => {
-            return Err(internal_error(format!("logout failed: {err}")));
+    for auth in &inactive {
+        let saved_config = config_manager
+            .load_account_logout_config(auth_manager, Some(auth.clone()), fallback_config)
+            .await;
+        if let Some(key) = enterprise_logout_key(Some(auth), saved_config.as_ref().ok()) {
+            credentials.push(key);
         }
     }
-    drop(enterprise_guard);
-    Ok(config)
+    // Separate processes can have different active accounts. Always take IdP locks in the same order.
+    credentials.sort_by(|left, right| left.name.cmp(&right.name));
+    credentials.dedup_by(|left, right| left.name == right.name);
+    let mut enterprise_guards = Vec::new();
+    for credential in credentials {
+        enterprise_guards.push(credential.lock().await);
+    }
+    let config = config.unwrap_or_else(|_| fallback_config.clone());
+
+    let logged_out = auth_manager
+        .logout_with_inactive_accounts(inactive)
+        .await
+        .map_err(|err| internal_error(format!("logout failed: {err}")))?;
+    let mut enterprise_cleanup_failed = false;
+    for guard in enterprise_guards {
+        enterprise_cleanup_failed |= clear_enterprise_authorization(guard).is_err();
+    }
+    Ok((
+        config,
+        LogoutOutcome {
+            logged_out,
+            enterprise_cleanup_failed,
+        },
+    ))
+}
+
+struct EnterpriseLogoutKey {
+    name: String,
+    issuer: String,
+    backend: codex_config::types::AuthKeyringBackendKind,
+    store_mode: codex_config::types::OAuthCredentialsStoreMode,
+}
+
+fn enterprise_logout_key(
+    auth: Option<&CodexAuth>,
+    config: Option<&Config>,
+) -> Option<EnterpriseLogoutKey> {
+    let scope = ema_auth_scope(auth)?;
+    let Some(config) = config else {
+        tracing::warn!("Failed to load enterprise policy; continuing account logout");
+        return None;
+    };
+    let profile = config.mcp_enterprise_managed_auth.as_ref()?;
+    Some(EnterpriseLogoutKey {
+        name: profile.idp.credential_name(&scope),
+        issuer: profile.idp.issuer.to_string(),
+        backend: config.auth_keyring_backend_kind(),
+        store_mode: config.mcp_oauth_credentials_store_mode,
+    })
+}
+
+impl EnterpriseLogoutKey {
+    /// Keep this account/IdP lock until its primary credential is removed.
+    async fn lock(&self) -> anyhow::Result<Option<EnterpriseOAuthCredentialGuard>> {
+        EnterpriseOAuthCredentialGuard::acquire_for_logout(
+            &self.name,
+            &self.issuer,
+            self.store_mode,
+            self.backend,
+        )
+        .await
+    }
+}
+
+/// Delete the selected IdP grant only after its primary credential removal has committed.
+fn clear_enterprise_authorization(
+    guard: anyhow::Result<Option<EnterpriseOAuthCredentialGuard>>,
+) -> anyhow::Result<()> {
+    guard
+        .and_then(|guard| {
+            if let Some(guard) = guard {
+                guard.delete_tokens()?;
+            }
+            Ok(())
+        })
+        .inspect_err(|_| {
+            tracing::warn!("Failed to remove enterprise authorization after account logout")
+        })
 }
 
 /// Discard account-scoped cloud and provider settings after credentials have been removed.

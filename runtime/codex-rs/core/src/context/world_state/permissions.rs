@@ -70,8 +70,8 @@ impl PermissionDescription {
         exec_permission_approvals_enabled: bool,
         request_permissions_tool_enabled: bool,
     ) -> Self {
-        let build_instructions = |exec_policy| {
-            PermissionsInstructions::from_permission_profile(
+        let (instructions, instructions_without_approved_prefixes) =
+            PermissionsInstructions::with_and_without_approved_prefixes(
                 permission_profile,
                 approval_policy,
                 approval_context,
@@ -80,13 +80,14 @@ impl PermissionDescription {
                 paths,
                 exec_permission_approvals_enabled,
                 request_permissions_tool_enabled,
-            )
-        };
-        let instructions = build_instructions(exec_policy);
-        let instructions_without_approved_prefixes = build_instructions(&Policy::empty());
+            );
         Self {
+            fingerprint: WorldStateHash::from_fragment(
+                instructions_without_approved_prefixes
+                    .as_ref()
+                    .unwrap_or(&instructions),
+            ),
             instructions,
-            fingerprint: WorldStateHash::from_fragment(&instructions_without_approved_prefixes),
         }
     }
 }
@@ -126,6 +127,12 @@ impl PermissionsState {
             descriptions,
         }
     }
+
+    fn has_instructions(&self) -> bool {
+        self.descriptions
+            .values()
+            .any(|description| !description.instructions.is_empty())
+    }
 }
 
 impl WorldStateSection for PermissionsState {
@@ -136,8 +143,9 @@ impl WorldStateSection for PermissionsState {
         role == "developer" && PermissionsInstructions::matches_text(text)
     }
 
-    fn has_retained_fragment_matcher() -> bool {
-        true
+    fn has_current_retained_fragment_matcher(&self) -> bool {
+        // Initially blank instructions can have a checkpoint without a fragment.
+        self.has_instructions()
     }
 
     fn matches_retained_fragment(role: &str, text: &str) -> bool {
@@ -154,6 +162,9 @@ impl WorldStateSection for PermissionsState {
             return (None, Vec::new());
         }
         let current = self.snapshot.clone();
+        if matches!(previous, PreviousSectionState::Absent) && !self.has_instructions() {
+            return (Some(current), Vec::new());
+        }
         if let PermissionsSnapshot::Scoped {
             approved_command_prefixes,
             ..

@@ -221,8 +221,18 @@ where
             StreamableHttpRedirectMode::Legacy
         };
         let config = server.config().clone();
+        let has_request_auth_provider = server.request_auth_provider().is_some();
         let runtime_context = runtime_context.clone();
         async move {
+            if has_request_auth_provider {
+                return (
+                    name,
+                    McpAuthStatusEntry {
+                        config: Some(config),
+                        auth_state: McpAuthState::Unsupported,
+                    },
+                );
+            }
             let auth_state = match compute_auth_status(
                 name.name(),
                 &config,
@@ -309,6 +319,7 @@ async fn compute_auth_status(
             match crate::ema_auth::stored_ema_credentials(
                 registration.idp(),
                 &scope,
+                store_mode,
                 keyring_backend_kind,
             )
             .await?
@@ -358,6 +369,7 @@ async fn compute_auth_status(
             http_headers,
             env_http_headers,
             http_headers_helper,
+            ..
         } => {
             if http_headers_helper.is_some() {
                 // Status inspection must not execute an arbitrary local helper. Existing

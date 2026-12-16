@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::Buffer;
 use super::Emitter;
 use super::TRAILING_OUTPUT_GRACE;
-use super::spawn_exit_watcher;
+use super::exit_watcher;
 use super::start_streaming_output;
 use super::utf8_boundary;
 use crate::session::tests::make_session_and_context_with_rx;
@@ -67,6 +67,59 @@ async fn streaming_output_harness() -> anyhow::Result<StreamingOutputHarness> {
     })
 }
 
+#[test_case::test_case(true; "exit_during_verification")]
+#[test_case::test_case(false; "timeout_after_verification")]
+#[tokio::test]
+async fn steer_does_not_resume_one_shot_timeout(exits_during_review: bool) -> anyhow::Result<()> {
+    let StreamingOutputHarness {
+        process,
+        stdout_tx,
+        exit_tx,
+        context,
+        ..
+    } = streaming_output_harness().await?;
+    let elicitations = &context.session.services.elicitations;
+    tokio::time::pause();
+    let budget = Duration::from_secs(10);
+    let spent = Duration::from_secs(4);
+    let collect = UnifiedExecProcessManager::collect_one_shot_output(
+        &process,
+        Some(elicitations.tool_results.subscribe()),
+        elicitations.command_timeouts.subscribe(),
+        Instant::now() + budget,
+    );
+    tokio::pin!(collect);
+    assert!(futures::poll!(&mut collect).is_pending());
+    tokio::time::advance(spent).await;
+
+    let review = elicitations.register_retained();
+    assert!(futures::poll!(&mut collect).is_pending());
+    let _steer = elicitations.on_user_steer(&Arc::default());
+    // Let the original collection deadline pass with verification still pending.
+    assert!(
+        tokio::time::timeout(budget * 2, &mut collect)
+            .await
+            .is_err()
+    );
+    assert!(!process.has_exited());
+
+    if exits_during_review {
+        stdout_tx.send(b"done".to_vec())?;
+        drop(stdout_tx);
+        exit_tx.send(0).expect("command should still be running");
+        let output = tokio::time::timeout(budget, collect).await?;
+        assert_eq!(output.to_bytes(), b"done");
+        assert_eq!(process.exit_code(), Some(0));
+    } else {
+        drop(review);
+        let resumed = Instant::now();
+        tokio::time::timeout(budget, collect).await?;
+        assert!(resumed.elapsed() >= budget - spent);
+        assert_eq!(process.exit_code(), Some(124));
+    }
+    Ok(())
+}
+
 #[test_case::test_case(b""; "no_late_output")]
 #[test_case::test_case(b"late\n"; "with_late_output")]
 #[tokio::test]
@@ -99,7 +152,7 @@ async fn completed_output_preserves_bytes_before_subscription(
     start_streaming_output(&process, &context);
     #[allow(deprecated)]
     let cwd = context.step_context.turn.cwd.clone().into();
-    spawn_exit_watcher(
+    tokio::spawn(exit_watcher(
         Arc::clone(&process),
         &context,
         vec!["proof".to_string()],
@@ -109,8 +162,9 @@ async fn completed_output_preserves_bytes_before_subscription(
         output_buffer,
         Instant::now(),
         /*network_denial_monitor*/ None,
+        /*publication*/ None,
         /*plugin_metrics_sidecar*/ None,
-    );
+    ));
     stdout_tx.send(late_output.to_vec())?;
     drop(stdout_tx);
     exit_tx.send(0).expect("send exit");
@@ -315,7 +369,7 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
         mode: codex_protocol::openai_models::TruncationMode::Bytes,
         limit: 4,
     };
-    spawn_exit_watcher(
+    tokio::spawn(exit_watcher(
         Arc::clone(&process),
         &context,
         vec!["proof".to_string()],
@@ -325,8 +379,9 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
         output_buffer,
         Instant::now(),
         Some(network_denial_monitor),
+        /*publication*/ None,
         /*plugin_metrics_sidecar*/ None,
-    );
+    ));
 
     let exited_at = Instant::now();
     exit_tx.send(0).expect("send exit");

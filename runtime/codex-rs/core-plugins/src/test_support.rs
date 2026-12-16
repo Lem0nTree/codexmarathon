@@ -11,6 +11,7 @@ use crate::OPENAI_CURATED_MARKETPLACE_NAME;
 use crate::PluginsConfigInput;
 use crate::PluginsManager;
 use crate::http_client_selector::HttpClientSelector;
+use crate::remote::RemotePluginClientCache;
 use crate::remote::RemotePluginServiceConfig;
 use codex_config::LoaderOverrides;
 use codex_config::NoopThreadConfigLoader;
@@ -385,12 +386,12 @@ pub(crate) fn recording_remote_plugin_service_config(
 ) -> (RemotePluginServiceConfig, Arc<Mutex<Vec<String>>>) {
     let (http_clients, selected_urls) = RecordingHttpClientSelector::new();
     (
-        RemotePluginServiceConfig {
-            runtime_auth: None,
+        RemotePluginServiceConfig::with_cached_clients(
             chatgpt_base_url,
-            product_sku: crate::remote::CODEX_PRODUCT_SKU.to_string(),
-            http_clients,
-        },
+            /*product_sku*/ None,
+            /*runtime_auth*/ None,
+            &RemotePluginClientCache::for_test(test_http_client_factory(), http_clients),
+        ),
         selected_urls,
     )
 }
@@ -400,6 +401,25 @@ pub(crate) fn recorded_http_client_urls(selected_urls: &Mutex<Vec<String>>) -> V
         Ok(selected_urls) => selected_urls.clone(),
         Err(error) => panic!("selected URL recorder lock should not be poisoned: {error}"),
     }
+}
+
+pub(crate) fn isolated_loopback_bundle_test(test_name: &str) -> anyhow::Result<bool> {
+    const CHILD: &str = "CODEX_LOOPBACK_BUNDLE_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(test_name) {
+        return Ok(true);
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD, test_name)
+        .env("CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS", "1")
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(false)
 }
 
 pub(crate) fn write_file(path: &Path, contents: &str) {

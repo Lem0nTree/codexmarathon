@@ -64,7 +64,8 @@ const CALENDAR_LIST_EVENTS_RESOURCE_URI: &str = "connector://calendar/tools/cale
 pub const DOCUMENT_EXTRACT_TEXT_RESOURCE_URI: &str =
     "connector://calendar/tools/calendar_extract_text";
 
-type AppsStartupInitializeGate = Arc<Mutex<VecDeque<mpsc::Receiver<()>>>>;
+type AppsStartupInitializeGate =
+    Arc<Mutex<VecDeque<(mpsc::Receiver<()>, Option<ResponseTemplate>)>>>;
 
 pub struct HostedMessagingServer(pub String);
 
@@ -88,6 +89,8 @@ impl McpServerContributor<Config> for HostedMessagingServer {
                     .expect("host-owned messaging MCP config"),
                 ),
                 protocol_mode: None,
+                request_hook: None,
+                auth_provider: None,
             }]
         })
     }
@@ -118,11 +121,20 @@ impl AppsTestServerStartupControl {
     /// Holds one successful startup without turning recovery into a fresh runtime refresh.
     /// Multiple holds are consumed in order, so tests can gate startup and recovery in advance.
     pub fn hold_next_successful_initialize(&self) -> mpsc::Sender<()> {
+        self.hold_initialize(/*response_override*/ None)
+    }
+
+    /// Hold the next successful handshake and return a non-retryable HTTP error on release.
+    pub fn hold_initialize_until_failure(&self) -> mpsc::Sender<()> {
+        self.hold_initialize(Some(ResponseTemplate::new(400)))
+    }
+
+    fn hold_initialize(&self, response_override: Option<ResponseTemplate>) -> mpsc::Sender<()> {
         let (release, gate) = mpsc::channel();
         self.successful_initialize_gate
             .lock()
             .expect("Apps initialization gate lock should not be poisoned")
-            .push_back(gate);
+            .push_back((gate, response_override));
         release
     }
 }
@@ -139,6 +151,7 @@ enum AppsTestToolsListBehavior {
     AvailableWhen(Arc<AtomicBool>),
     AlwaysUnavailable,
     Custom(Arc<Mutex<Vec<Value>>>),
+    SearchableToolSchema { name: String, input_schema: Value },
 }
 
 impl AppsTestServer {
@@ -147,6 +160,28 @@ impl AppsTestServer {
     }
 
     pub async fn mount_searchable(server: &MockServer) -> Result<Self> {
+        Self::mount_searchable_tools(server, AppsTestToolsListBehavior::AlwaysAvailable).await
+    }
+
+    pub async fn mount_searchable_with_tool_schema(
+        server: &MockServer,
+        name: &str,
+        input_schema: Value,
+    ) -> Result<Self> {
+        Self::mount_searchable_tools(
+            server,
+            AppsTestToolsListBehavior::SearchableToolSchema {
+                name: name.to_string(),
+                input_schema,
+            },
+        )
+        .await
+    }
+
+    async fn mount_searchable_tools(
+        server: &MockServer,
+        tools_list_behavior: AppsTestToolsListBehavior,
+    ) -> Result<Self> {
         mount_oauth_metadata(server).await;
         mount_connectors_directory(server).await;
         mount_streamable_http_json_rpc(
@@ -155,7 +190,7 @@ impl AppsTestServer {
             CONNECTOR_DESCRIPTION.to_string(),
             /*searchable*/ true,
             /*include_app_only_tool*/ false,
-            AppsTestToolsListBehavior::AlwaysAvailable,
+            tools_list_behavior,
         )
         .await;
         Ok(Self {
@@ -270,6 +305,31 @@ impl AppsTestServer {
         Self::mount_with_tools_list_behavior(server, AppsTestToolsListBehavior::Custom(tools)).await
     }
 
+    pub async fn mount_search_mcp(server: &MockServer, routed_action: &str) -> Result<Self> {
+        let tool = Self::search_mcp_tool(routed_action);
+        Self::mount_with_tools(server, Arc::new(Mutex::new(vec![tool]))).await
+    }
+
+    pub fn search_mcp_tool(routed_action: &str) -> Value {
+        let connector = "connector_openai_search_service";
+        json!({
+            "name": "search_service.web_run",
+            "title": "web_run",
+            "description": "Search",
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": true},
+            "_meta": {
+                "connector_id": connector,
+                "connector_name": "Search",
+                "_codex_apps": {
+                    "resource_uri": format!("/{connector}/link_search_service/{routed_action}"),
+                    "contains_mcp_source": true,
+                    "connector_id": connector,
+                },
+            },
+        })
+    }
+
     pub async fn mount_without_tools(server: &MockServer) -> Result<Self> {
         Self::mount_with_tools_list_behavior(server, AppsTestToolsListBehavior::AlwaysUnavailable)
             .await
@@ -370,8 +430,10 @@ pub async fn recorded_apps_tool_calls(server: &MockServer) -> Vec<Value> {
         .into_iter()
         .filter_map(|request| {
             let body: Value = serde_json::from_slice(&request.body).ok()?;
-            (request.url.path() == "/api/codex/ps/mcp"
-                && body.get("method").and_then(Value::as_str) == Some("tools/call"))
+            (matches!(
+                request.url.path(),
+                "/api/codex/ps/mcp" | "/backend-api/ps/mcp"
+            ) && body.get("method").and_then(Value::as_str) == Some("tools/call"))
             .then_some(body)
         })
         .collect()
@@ -582,12 +644,15 @@ impl Respond for CodexAppsJsonRpcResponder {
                 });
                 // This responder's dedicated mock server stays paused while the test controls
                 // when this existing client's background retry may finish.
-                if let Some(gate) = gate
-                    && gate.recv().is_err()
-                {
-                    return ResponseTemplate::new(500).set_body_json(json!({
-                        "error": "Apps initialization gate was dropped before release",
-                    }));
+                if let Some((gate, response_override)) = gate {
+                    if gate.recv().is_err() {
+                        return ResponseTemplate::new(500).set_body_json(json!({
+                            "error": "Apps initialization gate was dropped before release",
+                        }));
+                    }
+                    if let Some(response) = response_override {
+                        return response;
+                    }
                 }
                 let id = body.get("id").cloned().unwrap_or(Value::Null);
                 let protocol_version = body
@@ -615,7 +680,8 @@ impl Respond for CodexAppsJsonRpcResponder {
             "tools/list" => {
                 let tools_available = match &self.tools_list_behavior {
                     AppsTestToolsListBehavior::AlwaysAvailable
-                    | AppsTestToolsListBehavior::Custom(_) => true,
+                    | AppsTestToolsListBehavior::Custom(_)
+                    | AppsTestToolsListBehavior::SearchableToolSchema { .. } => true,
                     AppsTestToolsListBehavior::AvailableWhen(tools_available) => {
                         tools_available.load(Ordering::SeqCst)
                     }
@@ -746,19 +812,25 @@ impl Respond for CodexAppsJsonRpcResponder {
                         .and_then(Value::as_array_mut)
                 {
                     for index in 3..SEARCHABLE_TOOL_COUNT {
+                        let name = format!("calendar_timezone_option_{index}");
+                        let input_schema = match &self.tools_list_behavior {
+                            AppsTestToolsListBehavior::SearchableToolSchema {
+                                name: overridden_name,
+                                input_schema,
+                            } if *overridden_name == name => input_schema.clone(),
+                            _ => json!({
+                                "type": "object",
+                                "properties": { "timezone": { "type": "string" } },
+                                "additionalProperties": false
+                            }),
+                        };
                         tools.push(json!({
-                            "name": format!("calendar_timezone_option_{index}"),
+                            "name": name,
                             "description": format!("Read timezone option {index}."),
                             "annotations": {
                                 "readOnlyHint": true
                             },
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "timezone": { "type": "string" }
-                                },
-                                "additionalProperties": false
-                            },
+                            "inputSchema": input_schema,
                             "_meta": {
                                 "connector_id": CONNECTOR_ID,
                                 "connector_name": self.connector_name.clone(),

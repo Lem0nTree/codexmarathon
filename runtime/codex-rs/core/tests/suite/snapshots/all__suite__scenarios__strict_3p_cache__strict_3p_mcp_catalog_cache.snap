@@ -20,11 +20,11 @@ Settings:
         - namespace/functions; hash=<INITIAL_BUILD_HASH>
           - custom/exec
           - function/wait
-          - function/request_user_input
           - function/request_user_input_async
+          - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -35,7 +35,10 @@ Settings:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
-    [02] <COLLABORATION_MODE>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <MULTI_AGENT_ROLE>
 04:message/developer:
@@ -60,7 +63,7 @@ Settings:
 -- request 3 (turn; turn 2: register MCP with lookup; omit-all, direct-only and excluded) --
 10:message/developer:
     <tools>
-    Deferred tool namespaces:
+    Added deferred tool namespaces:
     - mcp__environment
     </tools>
 11:message/user:
@@ -97,7 +100,6 @@ Settings:
     <tools>
     Removed deferred tool namespaces:
     - mcp__environment
-    No deferred tool namespaces remain.
     </tools>
 18:message/user:
     List and call the tools provided by the environment MCP server.

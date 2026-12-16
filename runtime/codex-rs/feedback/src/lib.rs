@@ -56,6 +56,8 @@ pub const DOCTOR_REPORT_ATTACHMENT_FILENAME: &str = "codex-doctor-report.json";
 pub const CODEX_APPS_TOOLS_CACHE_ATTACHMENT_FILENAME: &str = "codex-apps-tools-cache.json";
 /// Filename used for the raw connector directory cache feedback attachment.
 pub const CODEX_APP_DIRECTORY_CACHE_ATTACHMENT_FILENAME: &str = "codex-app-directory-cache.json";
+/// Filename used for the live Guardian board shared by a root thread and its subagents.
+pub const GUARDIAN_MESSAGE_BOARD_ATTACHMENT_FILENAME: &str = "guardian-message-board.json";
 /// Filename used for the Windows sandbox log feedback attachment.
 pub const WINDOWS_SANDBOX_LOG_ATTACHMENT_FILENAME: &str = "windows-sandbox.log";
 const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
@@ -259,6 +261,8 @@ impl CodexFeedback {
                     .with_target("codex_otel.log_only", LevelFilter::OFF)
                     .with_target("codex_http_client::transport", LevelFilter::DEBUG)
                     .with_target("codex_api::sse", LevelFilter::DEBUG)
+                    // rmcp can log untrusted OAuth metadata, including signed URLs.
+                    .with_target("rmcp::transport::auth", LevelFilter::INFO)
                     // `tracing-log` checks legacy log records against their original
                     // target before re-emitting them as `log`; tungstenite TRACE
                     // includes full websocket frames and authenticated handshakes.
@@ -362,10 +366,6 @@ impl RingBuffer {
         }
     }
 
-    fn len(&self) -> usize {
-        self.buf.len()
-    }
-
     fn push_bytes(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
@@ -379,15 +379,7 @@ impl RingBuffer {
             return;
         }
 
-        // Evict from the front if we would exceed capacity.
-        let needed = self.len() + data.len();
-        if needed > self.max {
-            let to_drop = needed - self.max;
-            for _ in 0..to_drop {
-                let _ = self.buf.pop_front();
-            }
-        }
-
+        self.buf.retain_back(self.max - data.len());
         self.buf.extend(data.iter().copied());
     }
 

@@ -144,6 +144,7 @@ async fn paused_helpers(
     let mut config = test_config().await;
     config.codex_home = home.abs();
     config.cwd = home.abs();
+    config.sqlite = codex_state::SqliteConfig::new_for_testing(home.abs());
     config.agent_max_depth = 2;
     config.model_provider.supports_websockets = false;
     config.model_provider.base_url = Some("http://127.0.0.1:9/v1".to_owned());
@@ -154,6 +155,7 @@ async fn paused_helpers(
             model.available_access_programs =
                 Some(codex_protocol::openai_models::ModelAccessPrograms {
                     cyber: programs.clone(),
+                    daybreak_availability: Default::default(),
                 });
         }
     }
@@ -177,6 +179,46 @@ async fn paused_helpers(
         .extensions = Arc::new(extensions.build());
 
     (config, manager, turns)
+}
+
+#[test_case::test_case(false; "enrolled root")]
+#[test_case::test_case(true; "opted out root")]
+#[tokio::test]
+async fn root_opt_out_controls_native_helper_inheritance(prevent: bool) -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let (config, manager, mut turns) = paused_helpers(home.path(), /*programs*/ None).await;
+    let root = manager
+        .start_thread(StartThreadOptions {
+            prevent_daybreak_program_propagation_enrollment: prevent,
+            ..StartThreadOptions::new(config.clone())
+        })
+        .await?;
+    assert!(root.thread.enabled(Feature::DaybreakProgramPropagation));
+    assert_eq!(
+        root.thread.daybreak_program_propagation_enrolled(),
+        !prevent
+    );
+    save_choice(&root.thread, /*enabled*/ true).await;
+    root.thread
+        .start_or_steer_turn(TurnInputRequest::user_input(text()))
+        .await?;
+    let root_turn = admitted_turn(&mut turns, &root.thread).await;
+    let child = spawn_child(
+        &manager,
+        &config,
+        &root.thread,
+        &root_turn,
+        SpawnProgramSource::ParentTurn,
+    )
+    .await?;
+    assert_eq!(child.daybreak_program_propagation_enrolled(), !prevent);
+    let child_turn = admitted_turn(&mut turns, &child).await;
+    let expected = (!prevent).then_some(SavedDaybreakChoice::On);
+    assert_eq!(saved(child.thread_extension_data()), expected);
+    assert_eq!(saved(&child_turn.extension_data), expected);
+    child.shutdown_and_wait().await?;
+    root.thread.shutdown_and_wait().await?;
+    Ok(())
 }
 
 #[test_case::test_case(Some(false), None, None; "saved off")]
@@ -514,4 +556,107 @@ async fn copied_program_rechecks_the_spawning_turn_owner() {
         .expect("stop explicit child");
     child.shutdown_and_wait().await.expect("stop child");
     root.thread.shutdown_and_wait().await.expect("stop root");
+}
+
+#[tokio::test]
+async fn goal_daybreak_retains_saved_choice_without_leaking_to_foreground() {
+    let home = tempdir().expect("create test home");
+    let blue = CyberAccessProgram::DaybreakBlue;
+    let red = CyberAccessProgram::DaybreakRed;
+    let standard = CyberAccessProgram::Standard;
+    let (config, mut manager, mut turns) =
+        paused_helpers(home.path(), Some(vec![blue, red, standard])).await;
+    Arc::get_mut(&mut manager.state)
+        .expect("unshared manager")
+        .auth_manager = codex_login::AuthManager::from_auth_for_testing_with_home(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        home.path().to_owned(),
+    );
+    let root = manager
+        .start_thread(StartThreadOptions::new(config))
+        .await
+        .expect("start root");
+    let thread = &root.thread;
+    save_choice(thread, /*enabled*/ true).await;
+    let saved = thread.capture_saved_goal_daybreak().await;
+    assert!(saved.is_some());
+
+    save_choice(thread, /*enabled*/ false).await;
+    thread
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(text()).on_start(TurnStartOptions {
+                cyber_access_program: Some(red),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("admit foreground turn with explicit override");
+    let foreground = admitted_turn(&mut turns, thread).await;
+    assert_eq!(foreground.cyber_access_program, Some(red));
+
+    let goal_request = || {
+        TurnInputRequest::user_input(Vec::new()).on_start(TurnStartOptions {
+            turn_trigger: Some("goal".to_owned()),
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        thread
+            .start_goal_turn_if_idle(goal_request(), saved.clone())
+            .await
+            .unwrap(),
+        crate::StartIfIdleSubmission::NotSubmitted {
+            reason: crate::NotSubmittedReason::NotIdle,
+        }
+    );
+
+    thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    thread
+        .start_goal_turn_if_idle(goal_request(), saved.clone())
+        .await
+        .unwrap();
+    let continuation = admitted_turn(&mut turns, thread).await;
+    assert_eq!(continuation.cyber_access_program, Some(blue));
+
+    thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    thread
+        .start_or_steer_turn(TurnInputRequest::user_input(text()))
+        .await
+        .unwrap();
+    let next_foreground = admitted_turn(&mut turns, thread).await;
+    assert_eq!(next_foreground.cyber_access_program, None);
+
+    let auth = manager.auth_manager();
+    codex_login::auth::login_with_chatgpt_auth_tokens(
+        home.path(),
+        "header.e30.changed",
+        "other-account",
+        /*chatgpt_plan_type*/ None,
+    )
+    .expect("switch account");
+    auth.reload().await;
+    thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    thread
+        .start_goal_turn_if_idle(goal_request(), saved)
+        .await
+        .expect("admit and reject old owner's program before sampling");
+    let switched = admitted_turn(&mut turns, thread).await;
+    assert_eq!(switched.cyber_access_program, None);
+    let error = switched
+        .extension_data
+        .get::<crate::agent::helper_daybreak::turn::SavedProgramResolution>()
+        .expect("guard old owner's choice")
+        .validate()
+        .expect_err("account switch invalidates old preference");
+    assert!(error.to_string().contains("account for this goal"));
+    thread.shutdown_and_wait().await.expect("shut down root");
 }

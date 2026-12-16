@@ -15,13 +15,13 @@ use codex_extension_api::ThreadResumeInput;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ThreadStopInput;
 use codex_extension_api::TokenUsageContributor;
-use codex_extension_api::ToolCall;
 use codex_extension_api::ToolCallOutcome;
 use codex_extension_api::ToolContributor;
 use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolFinishInput;
 use codex_extension_api::ToolLifecycleContributor;
 use codex_extension_api::ToolLifecycleFuture;
+use codex_extension_api::ToolPolicy;
 use codex_extension_api::TurnAbortInput;
 use codex_extension_api::TurnErrorInput;
 use codex_extension_api::TurnLifecycleContributor;
@@ -29,12 +29,19 @@ use codex_extension_api::TurnStartInput;
 use codex_extension_api::TurnStopInput;
 use codex_otel::MetricsClient;
 use codex_protocol::ThreadId;
+use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::TurnItem;
-use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadGoalStatus;
 use codex_protocol::protocol::TokenUsageInfo;
+use codex_tools::CREATE_GOAL_TOOL_NAME;
+use codex_tools::GOALS_NAMESPACE;
+use codex_tools::TOOL_SEARCH_TOOL_NAME;
+use codex_tools::ToolExposure;
+use codex_tools::ToolName;
+use codex_tools::UPDATE_GOAL_TOOL_NAME;
 
 use crate::accounting::BudgetLimitedGoalDisposition;
 use crate::accounting::GoalAccountingState;
@@ -45,14 +52,13 @@ use crate::metrics::GoalMetrics;
 use crate::runtime::ActiveGoalStopReason;
 use crate::runtime::GoalRuntimeConfig;
 use crate::runtime::GoalRuntimeHandle;
-use crate::spec::CREATE_GOAL_TOOL_NAME;
-use crate::spec::UPDATE_GOAL_TOOL_NAME;
 use crate::steering::budget_limit_steering_item;
 use crate::tool::GoalToolExecutor;
 
 #[derive(Clone, Debug)]
 pub struct GoalExtensionConfig {
     pub enabled: bool,
+    pub deferred: bool,
     pub max_goal_token_budget: Option<i64>,
 }
 
@@ -426,13 +432,14 @@ where
                 return;
             };
 
-            let reason = match input.error {
-                CodexErrorInfo::UsageLimitExceeded => ActiveGoalStopReason::UsageLimit,
+            let reason = if input.error.is_usage_limit() {
+                ActiveGoalStopReason::UsageLimit
+            } else {
                 // The turn has ended because the error was non-retryable or its
                 // retries were exhausted. Block the goal to prevent automatic
                 // continuation from looping and consuming tokens, as can happen
                 // with compaction errors.
-                _ => ActiveGoalStopReason::TurnError,
+                ActiveGoalStopReason::TurnError
             };
             if let Err(err) = runtime
                 .stop_active_goal_for_turn(input.turn_id, reason)
@@ -493,7 +500,8 @@ where
                 input.tool_name,
                 input.outcome,
             );
-            if input.tool_name.is_default_namespace()
+            let goal_namespace = input.tool_name.namespace.as_deref() == Some(GOALS_NAMESPACE);
+            if goal_namespace
                 && input.tool_name.name == CREATE_GOAL_TOOL_NAME
                 && matches!(input.outcome, ToolCallOutcome::Completed { success: true })
             {
@@ -512,8 +520,7 @@ where
             }
             let should_count_for_goal_progress =
                 tool_attempt_counts_for_goal_progress(input.outcome)
-                    && !(input.tool_name.is_default_namespace()
-                        && input.tool_name.name == UPDATE_GOAL_TOOL_NAME);
+                    && !(goal_namespace && input.tool_name.name == UPDATE_GOAL_TOOL_NAME);
             if !should_count_for_goal_progress {
                 return;
             }
@@ -556,22 +563,38 @@ impl<C> ToolContributor for GoalExtension<C>
 where
     C: Send + Sync + 'static,
 {
-    fn tools(
+    fn tools_for_step(
         &self,
         _session_store: &ExtensionData,
         thread_store: &ExtensionData,
-    ) -> Vec<
-        Arc<dyn for<'call> codex_extension_api::ToolExecutor<codex_extension_api::ToolCall<'call>>>,
-    > {
+        step_store: &ExtensionData,
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         let Some(runtime) = goal_runtime_handle(thread_store) else {
             return Vec::new();
         };
         if !runtime.tools_visible() {
             return Vec::new();
         }
-        let max_goal_token_budget = thread_store
-            .get::<GoalExtensionConfig>()
-            .and_then(|config| config.max_goal_token_budget);
+        let config = thread_store.get::<GoalExtensionConfig>();
+        let exposure = if config.as_ref().is_some_and(|config| config.deferred)
+            && step_store
+                .get::<ModelInfo>()
+                .is_some_and(|model| model.supports_search_tool)
+            && thread_store
+                .get::<ToolPolicy>()
+                .is_none_or(|policy| policy.allows(&ToolName::plain(TOOL_SEARCH_TOOL_NAME)))
+            // Goal deferral must not activate native search over a client's own tool.
+            && step_store.get::<Arc<[DynamicToolSpec]>>().is_none_or(|tools| {
+                tools.iter().all(|tool| match tool {
+                    DynamicToolSpec::Function(tool) => tool.name != TOOL_SEARCH_TOOL_NAME,
+                    DynamicToolSpec::Namespace(namespace) => namespace.name != TOOL_SEARCH_TOOL_NAME,
+                })
+            }) {
+            ToolExposure::Deferred
+        } else {
+            ToolExposure::Direct
+        };
+        let max_goal_token_budget = config.and_then(|config| config.max_goal_token_budget);
 
         let tools = [
             GoalToolExecutor::get(
@@ -584,7 +607,6 @@ where
             ),
             GoalToolExecutor::create(
                 &runtime,
-                self.thread_manager.clone(),
                 Arc::clone(&self.state_dbs),
                 self.analytics.clone(),
                 self.event_emitter.clone(),
@@ -604,7 +626,8 @@ where
             .into_iter()
             .map(|mut tool| {
                 tool.execution_allowed = runtime.tools_available();
-                Arc::new(tool) as Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>
+                tool.exposure = exposure;
+                Arc::new(tool) as Arc<dyn ToolExecutor>
             })
             .collect()
     }

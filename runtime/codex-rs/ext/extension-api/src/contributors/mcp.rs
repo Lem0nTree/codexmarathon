@@ -5,6 +5,7 @@ use codex_exec_server_protocol::ExecutorCapabilityDiscoveryV2Snapshot;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnEnvironmentSelection;
+use std::collections::HashMap;
 
 use crate::ExtensionData;
 use crate::ExtensionDataInit;
@@ -30,7 +31,7 @@ pub struct McpServerContributionContext<'a, C> {
     session_source: Option<&'a SessionSource>,
     /// Effective request originator for the active thread, when resolution is thread-scoped.
     originator: Option<&'a str>,
-    /// All selected environments captured for this projection, in priority order.
+    /// All selected environments captured for this projection.
     selected_environments: Option<&'a [TurnEnvironmentSelection]>,
     /// Selected roots resolved against ready environments for this exact step.
     ready_selected_capability_roots: Option<&'a [SelectedCapabilityRoot]>,
@@ -119,8 +120,7 @@ impl<'a, C> McpServerContributionContext<'a, C> {
 
     /// Attaches the same environment snapshot used to project MCP authority.
     ///
-    /// Preserve pending and failed selections: an unavailable primary executor
-    /// must not silently select a different ready executor for hosted tools.
+    /// Include pending and failed executors when checking whether a default exists.
     pub fn with_selected_environments(
         mut self,
         environments: &'a [TurnEnvironmentSelection],
@@ -199,6 +199,8 @@ impl<'a, C> McpServerContributionContext<'a, C> {
 #[derive(Clone, Debug, Default)]
 pub struct SelectedPluginSnapshot {
     pub plugins: Vec<SelectedPluginIdentity>,
+    /// Presentation metadata keyed by the remote ID of each selected hosted plugin.
+    pub hosted_plugin_display_names: HashMap<String, String>,
     /// Selected plugin roots suppressed by the effective plugin feature policy.
     pub disabled_plugin_roots: Vec<String>,
     pub disabled_plugin_ids: Vec<String>,
@@ -212,6 +214,16 @@ pub struct SelectedPluginIdentity {
     pub plugin_id: PluginIdentity,
 }
 
+/// Whether a discovered plugin is enabled and how broadly a disable applies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginEnablement {
+    Enabled,
+    /// The source or executor excluded this installation. Other copies remain eligible.
+    DisabledForInstallation,
+    /// Suppress the shared plugin ID as well as this installation.
+    DisabledForThread,
+}
+
 /// An executor plugin and its deferred MCP data. Callers that only need the identity can drop
 /// `mcp` without loading server or connector configuration. A plugin still owns its skills when
 /// it has no MCP data.
@@ -219,7 +231,7 @@ pub struct SelectedPlugin<'a> {
     pub selected_root_id: String,
     pub plugin_id: String,
     pub identity: PluginIdentity,
-    pub enabled: bool,
+    pub enabled: PluginEnablement,
     pub mcp: ExtensionFuture<'a, SelectedPluginContribution>,
 }
 
@@ -236,24 +248,21 @@ pub struct SelectedPluginContribution {
 /// One extension-owned overlay for the runtime MCP server configuration.
 #[derive(Clone, Debug)]
 pub enum McpServerContribution {
-    /// Adds or replaces a named MCP server.
+    /// Registers an ordinary extension server. Runtime settings apply only if it wins.
     Set {
         name: String,
         config: Box<McpServerConfig>,
-    },
-    /// Adds an ordinary extension-owned server with its own HTTP protocol mode.
-    /// The mode applies only if this registration wins server resolution; it
-    /// does not grant controller-owned Apps cache or environment authority.
-    SetWithProtocolMode {
-        name: String,
-        config: Box<McpServerConfig>,
-        protocol_mode: crate::McpProtocolMode,
+        protocol_mode: Option<crate::McpProtocolMode>,
+        auth_provider: Option<crate::McpRequestAuthProvider>,
+        request_hook: Option<crate::McpRequestHookProvider>,
     },
     /// Registers the controller-owned Apps server under its reserved name.
     HostedApps {
         config: Box<McpServerConfig>,
         /// Overrides the HTTP protocol mode, or uses the hosted Apps default when absent.
         protocol_mode: Option<crate::McpProtocolMode>,
+        request_hook: Option<crate::McpRequestHookProvider>,
+        auth_provider: Option<crate::McpRequestAuthProvider>,
     },
     /// Attributes Apps connectors to an account-hosted plugin. Plugins from executor folders must
     /// use `McpServerContributor::selected_plugins`, even if they only provide Apps connectors.
@@ -264,4 +273,17 @@ pub enum McpServerContribution {
     },
     /// Removes a named MCP server.
     Remove { name: String },
+}
+
+impl McpServerContribution {
+    /// Register a server without overriding its protocol or request authentication.
+    pub fn set(name: String, config: Box<McpServerConfig>) -> Self {
+        Self::Set {
+            name,
+            config,
+            protocol_mode: None,
+            auth_provider: None,
+            request_hook: None,
+        }
+    }
 }

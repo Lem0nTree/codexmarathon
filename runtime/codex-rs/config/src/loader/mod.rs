@@ -1,12 +1,40 @@
 mod application;
+#[cfg(test)]
+#[path = "cloud_layers_tests.rs"]
+mod cloud_layers_tests;
+#[cfg(test)]
+#[path = "diagnostics_tests.rs"]
+mod diagnostics_tests;
 mod layer_io;
+#[cfg(test)]
+#[path = "layer_precedence_tests.rs"]
+mod layer_precedence_tests;
+#[cfg(test)]
+#[path = "layer_selection_tests.rs"]
+mod layer_selection_tests;
 mod local;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "managed_preferences_tests.rs"]
+mod managed_preferences_tests;
 mod managed_requirements;
 mod project_discovery;
 #[cfg(test)]
-mod tests;
+#[path = "project_layers_tests.rs"]
+mod project_layers_tests;
+#[cfg(test)]
+#[path = "project_trust_tests.rs"]
+mod project_trust_tests;
+#[cfg(test)]
+#[path = "requirements_tests.rs"]
+mod requirements_tests;
+#[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;
+#[cfg(test)]
+#[path = "worktree_hooks_tests.rs"]
+mod worktree_hooks_tests;
 
 #[cfg(test)]
 #[path = "projectless_directory_tests.rs"]
@@ -28,15 +56,14 @@ use crate::config_requirements::RequirementSource;
 use crate::config_requirements::SandboxModeRequirement;
 use crate::config_toml::ConfigToml;
 use crate::config_toml::ProjectConfig;
-use crate::diagnostics::ConfigError;
 use crate::diagnostics::config_error_from_toml;
-use crate::diagnostics::first_layer_config_error_from_entries as typed_first_layer_config_error_from_entries;
+use crate::diagnostics::first_layer_config_error_from_entries;
+use crate::diagnostics::first_layer_shell_environment_filter_error;
 use crate::diagnostics::io_error_from_config_error;
 use crate::merge::merge_toml_values;
 use crate::overrides::build_cli_overrides_layer;
 use crate::project_root_markers::default_project_root_markers;
 use crate::project_root_markers::project_root_markers_from_config;
-use crate::shell_environment_policy::ShellEnvironmentPolicyFilterConfigToml;
 use crate::state::ConfigLayerEntry;
 use crate::state::ConfigLayerStack;
 use crate::state::ConfigLoadOptions;
@@ -72,7 +99,22 @@ pub use local::LocalConfigLayers;
 pub use local::LocalTomlLayer;
 pub use local::LocalTomlLayerStack;
 pub use local::load_local_config_layers;
+pub use managed_requirements::load_guardian_policy_snapshot;
 pub use managed_requirements::load_managed_requirements_state;
+pub use managed_requirements::load_managed_requirements_with_layers;
+
+/// Refreshes local managed preferences before enforcing policy in a long-lived process.
+pub async fn refresh_managed_preferences(overrides: &LoaderOverrides) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if overrides.macos_managed_config_requirements_base64.is_none() {
+        tokio::task::spawn_blocking(macos::synchronize_managed_preferences)
+            .await
+            .map_err(std::io::Error::other)??;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = overrides;
+    Ok(())
+}
 #[cfg(windows)]
 pub use windows::WindowsSystemConfigNamespaceProbe;
 #[cfg(windows)]
@@ -102,10 +144,6 @@ const PROJECT_LOCAL_CONFIG_DENYLIST: &[&str] = &[
     "experimental_realtime_ws_base_url",
     "otel",
 ];
-
-async fn first_layer_config_error_from_entries(layers: &[ConfigLayerEntry]) -> Option<ConfigError> {
-    typed_first_layer_config_error_from_entries::<ConfigToml>(layers, CONFIG_TOML_FILE).await
-}
 
 /// To build up the set of admin-enforced constraints, requirements layers are
 /// collected in ascending precedence order, matching config layers, and then
@@ -238,6 +276,7 @@ pub async fn load_config_layers_state(
             &overrides,
             strict_config,
             bundle_requirements_layers,
+            applied_config_server.as_ref(),
         )
         .await?;
     let mut startup_warnings = loaded_config_layers.startup_warnings.clone();
@@ -503,11 +542,7 @@ pub async fn load_config_layers_state(
     }
 
     if let Err(err) = validate_enabled_config_layers(&layers) {
-        if let Some(config_error) = typed_first_layer_config_error_from_entries::<
-            ShellEnvironmentPolicyFilterConfigToml,
-        >(&layers, CONFIG_TOML_FILE)
-        .await
-        {
+        if let Some(config_error) = first_layer_shell_environment_filter_error(&layers).await {
             return Err(io_error_from_config_error(
                 io::ErrorKind::InvalidData,
                 config_error,
@@ -520,7 +555,9 @@ pub async fn load_config_layers_state(
     let mut config_layer_stack =
         ConfigLayerStack::new(layers, requirements, config_requirements_toml.into_toml())?
             .with_cloud_config_binding(cloud_config_binding)
-            .with_applied_config_server(applied_config_server)
+            .with_applied_config_server(
+                applied_config_server.map(|server| server.configured().clone()),
+            )
             .with_user_and_project_exec_policy_rules_ignored(
                 ignore_user_and_project_exec_policy_rules,
             );
@@ -1370,6 +1407,40 @@ fn sanitize_project_config(
         {
             ignored_keys.push("features.shell_snapshot".to_string());
         }
+        // Serde also accepts positional arrays for these structs. Project overrides
+        // must use named settings so the user-only fields below can be filtered.
+        if features.get("guardianv3").is_some_and(TomlValue::is_array) {
+            features.remove("guardianv3");
+            ignored_keys.push("features.guardianv3".to_string());
+        }
+        if let Some(guardian) = features
+            .get_mut("guardianv3")
+            .and_then(TomlValue::as_table_mut)
+        {
+            for key in [
+                "max_instruction_tokens",
+                "shadow_board_limit_mib",
+                "shadow_enabled",
+            ] {
+                if guardian.remove(key).is_some() {
+                    ignored_keys.push(format!("features.guardianv3.{key}"));
+                }
+            }
+            for (section, key) in [
+                ("housekeeper", "routing_instructions"),
+                ("reviewer", "retrieval_instructions"),
+            ] {
+                if guardian.get(section).is_some_and(TomlValue::is_array) {
+                    guardian.remove(section);
+                    ignored_keys.push(format!("features.guardianv3.{section}"));
+                } else if let Some(settings) =
+                    guardian.get_mut(section).and_then(TomlValue::as_table_mut)
+                    && settings.remove(key).is_some()
+                {
+                    ignored_keys.push(format!("features.guardianv3.{section}.{key}"));
+                }
+            }
+        }
         if let Some(multi_agent) = features
             .get_mut("multi_agent_v2")
             .and_then(TomlValue::as_table_mut)
@@ -1381,6 +1452,8 @@ fn sanitize_project_config(
             "respect_system_proxy",
             "system_proxy_fallback",
             "credential_masking",
+            // A quoted dotted key is a literal feature name, outside the table above.
+            "guardianv3.shadow_enabled",
         ] {
             if features.remove(key).is_some() {
                 ignored_keys.push(format!("features.{key}"));
@@ -2053,7 +2126,12 @@ async fn load_root_checkout_project_config(
                 };
                 parsed
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 TomlValue::Table(toml::map::Map::new())
             }
             Err(err) => {
@@ -2082,143 +2160,4 @@ struct LegacyManagedConfigToml {
     approval_policy: Option<AskForApproval>,
     approvals_reviewer: Option<ApprovalsReviewer>,
     sandbox_mode: Option<SandboxMode>,
-}
-
-// Cannot name this `mod tests` because of tests.rs in this folder.
-#[cfg(test)]
-mod unit_tests {
-    use super::*;
-    #[cfg(windows)]
-    use std::path::Path;
-    use tempfile::tempdir;
-
-    #[test]
-    fn ensure_resolve_relative_paths_in_config_toml_preserves_all_fields() -> anyhow::Result<()> {
-        let tmp = tempdir()?;
-        let base_dir = tmp.path();
-        let contents = r#"
-# This is a field recognized by config.toml that is an AbsolutePathBuf in
-# the ConfigToml struct.
-model_instructions_file = "./some_file.md"
-
-# This is a field recognized by config.toml.
-model = "gpt-1000"
-
-# This is a field not recognized by config.toml.
-foo = "xyzzy"
-"#;
-        let user_config: TomlValue = toml::from_str(contents)?;
-
-        let normalized_toml_value = resolve_relative_paths_in_config_toml(user_config, base_dir)?;
-        let mut expected_toml_value = toml::map::Map::new();
-        expected_toml_value.insert(
-            "model_instructions_file".to_string(),
-            TomlValue::String(
-                AbsolutePathBuf::resolve_path_against_base("./some_file.md", base_dir)
-                    .as_path()
-                    .to_string_lossy()
-                    .to_string(),
-            ),
-        );
-        expected_toml_value.insert(
-            "model".to_string(),
-            TomlValue::String("gpt-1000".to_string()),
-        );
-        expected_toml_value.insert("foo".to_string(), TomlValue::String("xyzzy".to_string()));
-        assert_eq!(normalized_toml_value, TomlValue::Table(expected_toml_value));
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_managed_config_backfill_includes_read_only_sandbox_mode() -> io::Result<()> {
-        let legacy = LegacyManagedConfigToml {
-            approval_policy: None,
-            approvals_reviewer: None,
-            sandbox_mode: Some(SandboxMode::WorkspaceWrite),
-        };
-
-        assert_eq!(
-            legacy_requirements_to_toml_value(legacy)?,
-            TomlValue::Table(toml::map::Map::from_iter([(
-                "allowed_sandbox_modes".to_string(),
-                TomlValue::Array(vec![
-                    TomlValue::String("read-only".to_string()),
-                    TomlValue::String("workspace-write".to_string()),
-                ]),
-            )]))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_managed_config_backfill_allows_user_when_guardian_is_required() -> io::Result<()> {
-        let legacy = LegacyManagedConfigToml {
-            approval_policy: None,
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-            sandbox_mode: None,
-        };
-
-        assert_eq!(
-            legacy_requirements_to_toml_value(legacy)?,
-            TomlValue::Table(toml::map::Map::from_iter([(
-                "allowed_approvals_reviewers".to_string(),
-                TomlValue::Array(vec![
-                    TomlValue::String("auto_review".to_string()),
-                    TomlValue::String("user".to_string()),
-                ]),
-            )]))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_managed_config_backfill_preserves_user_only_approvals_reviewer() -> io::Result<()> {
-        let legacy = LegacyManagedConfigToml {
-            approval_policy: None,
-            approvals_reviewer: Some(ApprovalsReviewer::User),
-            sandbox_mode: None,
-        };
-
-        assert_eq!(
-            legacy_requirements_to_toml_value(legacy)?,
-            TomlValue::Table(toml::map::Map::from_iter([(
-                "allowed_approvals_reviewers".to_string(),
-                TomlValue::Array(vec![TomlValue::String("user".to_string())]),
-            )]))
-        );
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_codex_system_dir_uses_expected_suffix() {
-        let expected = windows_program_data_dir_from_known_folder()
-            .unwrap_or_else(|_| PathBuf::from(DEFAULT_PROGRAM_DATA_DIR_WINDOWS))
-            .join("OpenAI")
-            .join("Codex");
-        assert_eq!(windows_codex_system_dir(), expected);
-        assert!(windows_codex_system_dir().ends_with(Path::new("OpenAI").join("Codex")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_system_config_toml_file_uses_expected_suffix() {
-        let expected = windows_program_data_dir_from_known_folder()
-            .unwrap_or_else(|_| PathBuf::from(DEFAULT_PROGRAM_DATA_DIR_WINDOWS))
-            .join("OpenAI")
-            .join("Codex")
-            .join("config.toml");
-        assert_eq!(
-            windows_system_config_toml_file()
-                .expect("config.toml path")
-                .as_path(),
-            expected.as_path()
-        );
-        assert!(
-            windows_system_config_toml_file()
-                .expect("config.toml path")
-                .as_path()
-                .ends_with(Path::new("OpenAI").join("Codex").join("config.toml"))
-        );
-    }
 }

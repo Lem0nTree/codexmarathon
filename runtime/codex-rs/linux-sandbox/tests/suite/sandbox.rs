@@ -36,6 +36,9 @@ mod nested_metadata_tests;
 #[path = "root_metadata_tests.rs"]
 mod root_metadata_tests;
 
+#[path = "credential_file_tests.rs"]
+mod credential_file_tests;
+
 #[path = "denied_files_tests.rs"]
 mod denied_files_tests;
 
@@ -217,6 +220,10 @@ async fn run_cmd_result_with_permission_profile_for_cwd(
 
 fn is_bwrap_unavailable_output(output: &codex_protocol::exec_output::ExecToolCallOutput) -> bool {
     output.stderr.text.contains(BWRAP_UNAVAILABLE_ERR)
+        || output
+            .stderr
+            .text
+            .contains("bwrap: Failed to make / slave: Permission denied")
         || (output
             .stderr
             .text
@@ -707,9 +714,13 @@ async fn sandbox_ignores_missing_writable_roots_under_bwrap() {
     let missing_root = tempdir.path().join("missing");
     std::fs::create_dir(&existing_root).expect("create existing root");
 
+    let loop_root = tempdir.path().join("loop");
+    std::os::unix::fs::symlink("loop", &loop_root).expect("looping mount source");
+    let marker = existing_root.join("marker");
+    let file = marker.to_str().unwrap();
     let output = run_cmd_result_with_writable_roots(
-        &["bash", "-lc", "printf sandbox-ok"],
-        &[existing_root, missing_root],
+        &["sh", "-c", r#"printf sandbox-ok > "$0""#, file],
+        &[existing_root, missing_root, loop_root],
         LONG_TIMEOUT_MS,
         /*use_legacy_landlock*/ false,
         /*network_access*/ true,
@@ -717,18 +728,131 @@ async fn sandbox_ignores_missing_writable_roots_under_bwrap() {
     .await
     .expect("sandboxed command should execute");
 
-    assert_eq!(output.exit_code, 0);
-    assert_eq!(output.stdout.text, "sandbox-ok");
+    assert_eq!(output.exit_code, 0, "{}", output.stderr.text);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "sandbox-ok");
+}
+
+#[tokio::test]
+async fn relative_tmpdir_stays_bound_to_the_prepared_working_directory() -> std::io::Result<()> {
+    use codex_sandboxing::SandboxCommand;
+    use codex_sandboxing::SandboxExecutables;
+    use codex_sandboxing::SandboxManager;
+    use codex_sandboxing::SandboxSelection;
+    use codex_sandboxing::SandboxTransformRequest;
+    use codex_sandboxing::SandboxType;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let cwd = root.join("a/current");
+    let moved = root.join("b/current");
+    let alias = root.join("alias");
+    fs::create_dir_all(&cwd)?;
+    fs::create_dir_all(root.join("b"))?;
+    for parent in ["a", "b"] {
+        let private = root.join(parent).join("private");
+        fs::create_dir(&private)?;
+        fs::write(private.join("key"), "denied")?;
+    }
+    fs::write(cwd.join("allowed"), "allowed")?;
+    symlink(&cwd, &alias)?;
+    let helper = codex_linux_sandbox_exe();
+    let special =
+        |value, access| FileSystemSandboxEntry::new(FileSystemPath::Special { value }, access);
+    let mut policy = FileSystemSandboxPolicy::restricted(vec![
+        special(FileSystemSpecialPath::Minimal, FileSystemAccessMode::Read),
+        special(FileSystemSpecialPath::Tmpdir, FileSystemAccessMode::Deny),
+    ]);
+    let mut env = create_env_from_core_vars();
+    env.insert("TMPDIR".into(), "../private".into());
+    env.insert("PWD".into(), alias.display().to_string());
+    let prepare = |policy: &FileSystemSandboxPolicy| {
+        SandboxManager::new()
+            .transform(SandboxTransformRequest {
+                command: SandboxCommand {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), r#"cat allowed; ! cat "$TMPDIR/key""#.into()],
+                    cwd: AbsolutePathBuf::try_from(alias.as_path())?.into(),
+                    env: env.clone(),
+                    managed_network: None,
+                    additional_permissions: None,
+                },
+                permissions: &PermissionProfile::from_runtime_permissions(
+                    policy,
+                    NetworkSandboxPolicy::Enabled,
+                ),
+                workspace_roots: None,
+                selection: SandboxSelection::Explicit(SandboxType::LinuxSeccomp),
+                network: Default::default(),
+                sandbox_policy_cwd: &AbsolutePathBuf::try_from(root.as_path())?.into(),
+                executables: SandboxExecutables::Launcher(Some(&helper)),
+                use_legacy_landlock: false,
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
+            })
+            .expect("prepare sandbox")
+            .into_direct_command()
+    };
+    let read = |path: &std::path::Path| {
+        FileSystemSandboxEntry::new(
+            AbsolutePathBuf::try_from(path).unwrap().into(),
+            FileSystemAccessMode::Read,
+        )
+    };
+    policy.entries.push(read(&helper));
+    let rejected = |command: &mut std::process::Command| {
+        let output = command.output().unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("working directory changed"),
+            "{output:?}"
+        );
+    };
+    let can_mount = !should_skip_bwrap_tests().await;
+    if can_mount {
+        // A mount for one file synthesizes its parent at the right path but with a different inode.
+        let mut file_only = policy.clone();
+        file_only.entries.push(read(&cwd.join("allowed")));
+        rejected(&mut prepare(&file_only)?);
+    }
+    policy
+        .entries
+        .extend([read(&root.join("a")), read(&root.join("b"))]);
+    let mut command = prepare(&policy)?;
+    if can_mount {
+        // The physical cwd is mounted even though its PWD alias is outside the readable roots.
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"allowed");
+        fs::remove_file(&alias)?;
+        symlink(root.join("b"), &alias)?;
+        assert_eq!(command.output()?.stdout, b"allowed");
+    }
+
+    // Moving the same directory changes where ".." leads.
+    fs::rename(&cwd, &moved)?;
+    symlink(&moved, &cwd)?;
+    rejected(&mut command);
+
+    // A different directory under the original name must also be rejected.
+    fs::remove_file(&cwd)?;
+    fs::create_dir(&cwd)?;
+    rejected(&mut command);
+    Ok(())
 }
 
 #[tokio::test]
 async fn test_no_new_privs_is_enabled() {
+    let probe = [
+        "python3",
+        "-c",
+        "import ctypes; print(ctypes.CDLL(None).prctl(39, 0, 0, 0, 0))",
+    ];
     let output = run_cmd_output(
-        &[
-            "python3",
-            "-c",
-            "import ctypes; print(ctypes.CDLL(None).prctl(39, 0, 0, 0, 0))",
-        ],
+        &probe,
         &[],
         // We have seen timeouts when running this test in CI on GitHub,
         // so we are using a generous timeout until we can diagnose further.
@@ -737,6 +861,61 @@ async fn test_no_new_privs_is_enabled() {
     .await;
     assert_eq!(output.exit_code, 0);
     assert_eq!(output.stdout.text, "1\n");
+
+    use FileSystemAccessMode::Deny;
+    use FileSystemAccessMode::Read;
+    use FileSystemAccessMode::Write;
+    let cwd = AbsolutePathBuf::current_dir().expect("cwd");
+    let temp = tempfile::tempdir().expect("writable tmpdir");
+    for (access, literal_access) in [(Deny, None), (Read, Some(Write)), (Write, Some(Read))] {
+        let mut entries = vec![
+            FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Root,
+                },
+                Write,
+            ),
+            FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Tmpdir,
+                },
+                access,
+            ),
+        ];
+        // A non-root test process cannot create missing metadata mount points directly under /.
+        for name in codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES {
+            let path = AbsolutePathBuf::from_absolute_path(std::path::Path::new("/").join(name))
+                .expect("absolute metadata path");
+            entries.push(FileSystemSandboxEntry::new(path.into(), Write));
+        }
+        let mut env = create_env_from_core_vars();
+        env.remove("TMPDIR");
+        if let Some(literal_access) = literal_access {
+            let tmpdir = temp.path().to_str().expect("UTF-8 tmpdir");
+            env.insert("TMPDIR".into(), tmpdir.into());
+            entries.push(FileSystemSandboxEntry::new(
+                AbsolutePathBuf::from_absolute_path(tmpdir)
+                    .expect("absolute tmpdir")
+                    .into(),
+                literal_access,
+            ));
+        }
+        let permissions = PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::restricted(entries),
+            NetworkSandboxPolicy::Enabled,
+        );
+        let output = run_cmd_result_with_permission_profile_for_cwd(
+            &probe,
+            cwd.clone(),
+            permissions,
+            env,
+            LONG_TIMEOUT_MS,
+            /*use_legacy_landlock*/ false,
+        )
+        .await
+        .expect("restricted launch");
+        assert_eq!((output.exit_code, output.stdout.text.as_str()), (0, "1\n"));
+    }
 }
 
 #[tokio::test]
@@ -981,6 +1160,72 @@ async fn sandbox_blocks_codex_symlink_replacement_attack() {
         ".codex symlink replacement should be denied",
     );
     assert_ne!(codex_output.exit_code, 0);
+
+    // Drop the original checkout on resume. Its target and all names leading to
+    // it must stay in place, without sealing siblings or a temp grant inside a pivot.
+    let project = AbsolutePathBuf::try_from(tmpdir.path()).unwrap();
+    let shared_dir = tempfile::tempdir().unwrap();
+    let shared = AbsolutePathBuf::try_from(shared_dir.path()).unwrap();
+    let team = shared.join("group/team");
+    let settings = team.join("settings");
+    let nested = team.join("pivot/nested");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::remove_file(&dot_codex).unwrap();
+    symlink(&settings, &dot_codex).unwrap();
+    let owner = PermissionProfile::workspace_write_with(
+        std::slice::from_ref(&shared),
+        NetworkSandboxPolicy::Enabled,
+        /*exclude_tmpdir_env_var*/ false,
+        /*exclude_slash_tmp*/ true,
+    )
+    .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&project));
+    let run = async |grant: FileSystemPath, script: &str| {
+        let mut policy = FileSystemSandboxPolicy::read_only();
+        policy.entries.push(FileSystemSandboxEntry::new(
+            grant,
+            FileSystemAccessMode::Write,
+        ));
+        let saved =
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Enabled);
+        let resumed =
+            codex_protocol::intersect_effective_permission_profiles(&owner, &saved, &project)
+                .unwrap();
+        let mut env = create_env_from_core_vars();
+        env.insert("TMPDIR".into(), nested.display().to_string());
+        let output = run_cmd_result_with_permission_profile_for_cwd(
+            &["/bin/sh", "-ec", script],
+            shared.clone(),
+            resumed,
+            env,
+            LONG_TIMEOUT_MS,
+            /*use_legacy_landlock*/ false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr.text);
+    };
+    run(
+        shared.clone().into(),
+        r#"
+mkdir group/team/public
+mv group/team/public group/team/edit
+printf ok > group/team/edit/file
+if (printf wrong > group/team/settings/file); then exit 12; fi
+for dir in group/team group; do
+    if mv "$dir" "$dir-old"; then mv "$dir-old" "$dir"; exit 13; fi
+done"#,
+    )
+    .await;
+    std::fs::remove_file(&dot_codex).unwrap();
+    symlink(team.as_path().join("pivot/../settings"), &dot_codex).unwrap();
+    run(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Tmpdir,
+        },
+        r#"printf ok > "$TMPDIR/file""#,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1400,6 +1645,125 @@ test ! -e "$registry"
     }
 }
 
+enum WritableAliasLayout {
+    RootAndProject,
+    NestedProjects,
+}
+
+#[test_case::test_case(WritableAliasLayout::RootAndProject; "root_and_project")]
+#[test_case::test_case(WritableAliasLayout::NestedProjects; "nested_projects")]
+#[tokio::test]
+async fn writable_aliases_preserve_physical_denials_and_reopened_children(
+    layout: WritableAliasLayout,
+) {
+    use FileSystemAccessMode::Deny;
+    use FileSystemAccessMode::Read;
+    use FileSystemAccessMode::Write;
+
+    if should_skip_bwrap_tests().await {
+        eprintln!("skipping bwrap test: bwrap sandbox prerequisites are unavailable");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("workspace");
+    let workspace = AbsolutePathBuf::try_from(temp.path()).expect("absolute workspace");
+    let data = workspace.join("data");
+    let denied = data.join("private");
+    let reopened = denied.join("reopened");
+    std::fs::create_dir_all(&reopened).expect("reopened directory");
+    std::fs::write(denied.join("secret"), "secret").expect("denied file");
+    std::fs::write(reopened.join("hidden"), "hidden").expect("denied file beneath reopen");
+    std::fs::write(data.join("sibling"), "public").expect("allowed sibling");
+    let readonly = data.join("nested/readonly");
+    let readonly_reopened = readonly.join("reopened");
+    std::fs::create_dir_all(&readonly_reopened).expect("writable child of read-only directory");
+    std::fs::write(readonly.join("keep"), "original").expect("read-only file");
+    // The outer grant is logically deeper than the grant it covers on disk.
+    let aliases = workspace.join("nested/deep/aliases");
+    std::fs::create_dir_all(&aliases).expect("alias directory");
+    let outer = aliases.join("outer");
+    let inner = workspace.join("inner");
+    let mut policy = FileSystemSandboxPolicy::read_only();
+    let mut rule = |path: AbsolutePathBuf, access| {
+        policy
+            .entries
+            .push(FileSystemSandboxEntry::new(path.into(), access));
+    };
+    rule(outer.clone(), Write);
+    rule(inner.clone(), Write);
+    rule(denied, Deny);
+    rule(reopened.clone(), Write);
+    rule(reopened.join("hidden"), Deny);
+    rule(readonly_reopened.clone(), Write);
+    let (probe, readonly_rule) = match layout {
+        WritableAliasLayout::RootAndProject => {
+            std::os::unix::fs::symlink("/", &outer).expect("root alias");
+            std::os::unix::fs::symlink(&data, &inner).expect("project alias");
+            // A non-root launcher cannot create missing metadata mountpoints under `/`.
+            for root in [AbsolutePathBuf::try_from("/").unwrap(), outer] {
+                for name in codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES {
+                    rule(root.join(name), Write);
+                }
+            }
+            ("private/secret", inner.join("nested/readonly"))
+        }
+        WritableAliasLayout::NestedProjects => {
+            let nested = data.join("nested");
+            std::os::unix::fs::symlink(&data, &outer).expect("outer alias");
+            std::os::unix::fs::symlink(&nested, &inner).expect("inner alias");
+            std::fs::write(nested.join("secret"), "secret").expect("nested secret");
+            rule(outer.join("nested/secret"), Deny);
+            ("nested/secret", outer.join("nested/readonly"))
+        }
+    };
+    rule(readonly_rule, Read);
+    let profile =
+        PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted);
+    let output = run_cmd_result_with_permission_profile_for_cwd(
+        &[
+            "/bin/sh",
+            "-c",
+            r#"set -eu
+for hidden in "$1" private/secret private/reopened/hidden; do
+    if (: < "$hidden") 2>/dev/null; then exit 10; fi
+done
+test "$(/bin/cat nested/readonly/keep)" = original
+if (printf changed >> nested/readonly/keep) 2>/dev/null; then exit 11; fi
+printf reopened > nested/readonly/reopened/allowed
+printf allowed > private/reopened/written
+/bin/cat sibling private/reopened/written"#,
+            "sh",
+            probe,
+        ],
+        data,
+        profile,
+        create_env_from_core_vars(),
+        LONG_TIMEOUT_MS,
+        /*use_legacy_landlock*/ false,
+    )
+    .await
+    .expect("root alias sandbox");
+    assert_eq!(
+        (
+            output.exit_code,
+            output.stdout.text.as_str(),
+            output.stderr.text.as_str()
+        ),
+        (0, "publicallowed", "")
+    );
+    for (path, expected) in [
+        (readonly.join("keep"), "original"),
+        (readonly_reopened.join("allowed"), "reopened"),
+        (reopened.join("written"), "allowed"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            expected,
+            "{}",
+            path.display()
+        );
+    }
+}
+
 #[tokio::test]
 async fn sandbox_reenables_writable_subpaths_under_unreadable_parents() {
     if should_skip_bwrap_tests().await {
@@ -1412,6 +1776,11 @@ async fn sandbox_reenables_writable_subpaths_under_unreadable_parents() {
     let allowed = blocked.join("allowed");
     std::fs::create_dir_all(&allowed).expect("create blocked/allowed dir");
     let allowed_target = allowed.join("note.txt");
+    let sources = tempfile::tempdir_in("/tmp").expect("source directory");
+    let approved = sources.path().join("approved.txt");
+    std::fs::write(&approved, "approved").expect("write source file");
+    let logical = allowed.join("logical");
+    std::os::unix::fs::symlink(&approved, &logical).expect("link to source");
     // These tests bypass the usual legacy-policy bridge, so explicitly keep
     // the sandbox helper binary and minimal runtime paths readable.
     let sandbox_helper_dir = codex_linux_sandbox_exe()
@@ -1420,6 +1789,12 @@ async fn sandbox_reenables_writable_subpaths_under_unreadable_parents() {
         .to_path_buf();
 
     let file_system_sandbox_policy = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry::new(
+            AbsolutePathBuf::try_from(approved.as_path())
+                .unwrap()
+                .into(),
+            FileSystemAccessMode::Read,
+        ),
         FileSystemSandboxEntry {
             path: FileSystemPath::Special {
                 value: FileSystemSpecialPath::Minimal,
@@ -1472,11 +1847,19 @@ async fn sandbox_reenables_writable_subpaths_under_unreadable_parents() {
         &[
             "bash",
             "-lc",
-            &format!(
-                "printf allowed > {} && cat {}",
-                allowed_target.to_string_lossy(),
-                allowed_target.to_string_lossy()
-            ),
+            r#"
+set -eu
+[ "$(cat "$2")" = approved ]
+if mv "$3" "$3.moved"; then exit 1; fi
+if mkdir /dev/ungranted; then exit 1; fi
+printf x > /dev/null
+printf allowed > "$1"
+cat "$1"
+"#,
+            "bash",
+            allowed_target.to_str().unwrap(),
+            logical.to_str().unwrap(),
+            sources.path().to_str().unwrap(),
         ],
         permission_profile,
         LONG_TIMEOUT_MS,
@@ -1572,3 +1955,93 @@ async fn sandbox_blocks_dev_tcp_redirection() {
 
 #[path = "daemon_sockets_tests.rs"]
 mod daemon_sockets_tests;
+
+#[tokio::test]
+async fn pinned_inner_helper_uses_saved_path_only_when_proc_is_hidden() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    if should_skip_bwrap_tests().await {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let saved = temp.path().join("codex-linux-sandbox");
+    codex_utils_cargo_bin::write_executable(&saved, "#!/bin/sh\nexit 73\n").unwrap();
+    let helper = codex_linux_sandbox_exe();
+    // This test starts the standalone helper directly, so supply the enabled launch's sealing result.
+    let mut seal_bwrap = codex_linux_sandbox::prepare_bundled_bwrap(&helper);
+    let (bundle, allow_unsealed) = match seal_bwrap() {
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => (None, true),
+        result => (result.expect("capture bundled bwrap"), false),
+    };
+    let proc_control = |proc_flag: Option<&str>, script: &str| {
+        let output = std::process::Command::new(&helper)
+            .args(proc_flag)
+            .args(["--sandbox-policy-cwd", "/", "--permission-profile"])
+            .arg(serde_json::to_string(&PermissionProfile::read_only()).unwrap())
+            .args(["--", "/bin/sh", "-ec", script])
+            .output()
+            .unwrap();
+        match output.status.code() {
+            Some(code @ (0 | 73)) => code,
+            _ => panic!("procfs control failed: {output:?}"),
+        }
+    };
+    // WSL can intentionally hide even the inherited procfs in the read-only control.
+    let no_proc = Some("--no-proc");
+    let inherited = proc_control(no_proc, "test -d /proc/self/fd || exit 73");
+    // Preflight can silently fall back to inherited procfs. A fresh mount
+    // reports the shell's PID in the sandbox's PID namespace.
+    let fresh = proc_control(
+        None,
+        r#"test -r /proc/self/stat || exit 73
+read -r pid rest < /proc/self/stat
+test "$pid" = "$$" || exit 73"#,
+    ) == 0;
+    let read_only = FileSystemSandboxPolicy::read_only();
+    let mut hidden = read_only.clone();
+    hidden.entries.push(FileSystemSandboxEntry::new(
+        AbsolutePathBuf::from_absolute_path("/proc").unwrap().into(),
+        FileSystemAccessMode::Deny,
+    ));
+    for (proc_flag, policy, expected) in [
+        (no_proc, &read_only, inherited),
+        (no_proc, &hidden, 73),
+        (None, &read_only, 0),
+    ] {
+        if proc_flag.is_none() && !fresh {
+            eprintln!("skipping fresh procfs case: sandbox cannot mount a fresh /proc");
+            continue;
+        }
+        let profile =
+            PermissionProfile::from_runtime_permissions(policy, NetworkSandboxPolicy::Restricted);
+        let mut command = std::process::Command::new(&helper);
+        if let Some(bundle) = &bundle {
+            let fd = bundle.as_raw_fd();
+            codex_utils_pty::attach_fds(&mut command, &[fd]);
+            command.arg(format!("--bundled-bwrap-fd={fd}"));
+        } else if allow_unsealed {
+            command.arg("--allow-unsealed-bwrap");
+        }
+        let output = command
+            .arg0(&saved)
+            .arg("--pin-inner-helper-with-fallback")
+            .arg(&saved)
+            .args(proc_flag)
+            .args(["--sandbox-policy-cwd", "/", "--permission-profile"])
+            .arg(serde_json::to_string(&profile).unwrap())
+            .args([
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"for f in /proc/self/fd/*; do ! [ "$f" -ef "$1" ] || exit 1; done
+read -r pid comm state parent rest < /proc/self/stat
+test ! -r "/proc/$parent/exe""#,
+                "sh",
+            ])
+            .arg(&helper)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+    }
+}

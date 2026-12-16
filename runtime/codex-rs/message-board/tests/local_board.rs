@@ -950,7 +950,7 @@ async fn check_tools_cover_channel_discussions_subscriptions_and_escaped_preview
     let created = tool("create_channel")
         .handle(board_tool_call(
             "create_channel",
-            json!({"channel_name":"Workflow", "description":"é".repeat(256)}),
+            json!({"channel_name":"Workflow", "description":"é".repeat(800)}),
         ))
         .await
         .unwrap();
@@ -959,7 +959,7 @@ async fn check_tools_cover_channel_discussions_subscriptions_and_escaped_preview
         created,
         ChannelSummary {
             channel_name: "Workflow".into(),
-            description: Some("é".repeat(256)),
+            description: Some("é".repeat(800)),
             permissions: None,
             created_at: "2026-09-18T12:00:00Z".parse().unwrap(),
             created_by: AgentPath::root(),
@@ -1085,7 +1085,7 @@ async fn check_tools_cover_channel_discussions_subscriptions_and_escaped_preview
             .handle(board_tool_call(name, args))
             .await
             .unwrap();
-        assert!(output.log_output().len() <= 8000);
+        assert!(output.log_output().len() <= MAX_TOOL_RESPONSE_BYTES);
         let value: serde_json::Value = serde_json::from_str(&output.log_output()).unwrap();
         if name == "list_threads" {
             assert_eq!(value["results"][0]["thread_id"], json!(last.thread_id));
@@ -1120,7 +1120,7 @@ async fn check_tools_cover_channel_discussions_subscriptions_and_escaped_preview
                     ))
                     .await
                     .unwrap();
-                assert!(output.log_output().len() <= 8000);
+                assert!(output.log_output().len() <= MAX_TOOL_RESPONSE_BYTES);
                 page = serde_json::from_str(&output.log_output()).unwrap();
             }
             assert_eq!(
@@ -1206,15 +1206,17 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
         limited.truncation_policy = TruncationPolicy::Bytes(1);
         assert!(tool(name).handle(limited).await.is_err());
     }
-    assert!(
-        tool("create_channel")
-            .handle(call(
-                "create_channel",
-                json!({"channel_name":"too-long", "description":"é".repeat(257)}),
-            ))
-            .await
-            .is_err()
-    );
+    for args in [
+        json!({"channel_name":format!("{}x", "é".repeat(256))}),
+        json!({"channel_name":"too-long", "description":format!("{}x", "é".repeat(800))}),
+    ] {
+        assert!(
+            tool("create_channel")
+                .handle(call("create_channel", args))
+                .await
+                .is_err()
+        );
+    }
     // Escaped descriptions must fit before creation, rather than failing after commit.
     let mut small_budget = call(
         "create_channel",
@@ -1242,7 +1244,7 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
     for args in [
         json!({"channel_name":"policy"}),
         json!({"description":"missing channel"}),
-        json!({"channel_name":"policy","description":"é".repeat(257)}),
+        json!({"channel_name":"policy","description":"é".repeat(801)}),
         json!({"channel_name":"policy","description":"invalid option","subscribe":true}),
         json!({"channel_name":"policy","description":"invalid option","permissions":{}}),
     ] {
@@ -1350,7 +1352,7 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
     let read_call = call("read_post", json!({"message_id":metadata.message_id}));
     let result = tool("read_post").handle(read_call.clone()).await.unwrap();
     assert!(result.contains_external_context());
-    assert!(result.log_output().len() <= 8000);
+    assert!(result.log_output().len() <= MAX_TOOL_RESPONSE_BYTES);
     let first: PostContent = serde_json::from_str(&result.log_output()).unwrap();
     assert_eq!(first.text, "🦀".repeat(first.next_offset_chars));
     assert_eq!(first.n_chars, 8000);
@@ -1403,7 +1405,7 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
             .unwrap()
             .log_output()
             .len()
-            <= 8000
+            <= MAX_TOOL_RESPONSE_BYTES
     );
 
     // Explicitly selected Append stores readable evidence, without delivery side effects.
@@ -1542,14 +1544,15 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
         /*tool_messages*/ None,
     );
     host.fail_clock.store(true, Ordering::SeqCst);
+    let updated = "\u{1}".repeat(1600);
     child_tools[0]
         .handle(call(
             "upsert_channel",
-            json!({"channel_name":"policy","description":"Updated policy"}),
+            json!({"channel_name":"policy","description":updated}),
         ))
         .await
         .unwrap();
-    expected.results[0].description = Some("Updated policy".into());
+    expected.results[0].description = Some(updated);
     let after = tool("get_channels").handle(channels).await.unwrap();
     assert_eq!(
         serde_json::from_str::<Page<ChannelSummary>>(&after.log_output()).unwrap(),
@@ -1589,7 +1592,7 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
 fn channel_descriptions_validate_construction_and_serialization() {
     use serde_json::json;
 
-    let description = "é".repeat(256);
+    let description = "é".repeat(800);
     let request_json = json!({
         "channel_name": "design",
         "description": description,
@@ -1602,7 +1605,7 @@ fn channel_descriptions_validate_construction_and_serialization() {
     );
     assert_eq!(serde_json::to_value(request).unwrap(), request_json);
 
-    let too_long = "é".repeat(257);
+    let too_long = "é".repeat(801);
     assert!(ChannelDescription::try_from(too_long.clone()).is_err());
     assert!(
         serde_json::from_value::<CreateChannelRequest>(json!({
@@ -1658,7 +1661,7 @@ async fn channel_descriptions_migrate_legacy_storage_and_survive_reopen() {
         .create_channel(
             root,
             CreateChannelRequest {
-                channel_name: "design".into(),
+                channel_name: "é".repeat(256),
                 description: Some(
                     "Design decisions and tradeoffs."
                         .to_string()
@@ -1692,6 +1695,74 @@ async fn channel_descriptions_migrate_legacy_storage_and_survive_reopen() {
             next_cursor: None
         }
     );
+}
+
+#[tokio::test]
+async fn export_groups_complete_posts_across_pages_with_tied_timestamps() -> Result<()> {
+    let root = ThreadId::new();
+    let host = Arc::new(Host {
+        clock: AtomicI64::default(),
+        fail_clock: AtomicBool::new(false),
+        agent_path_calls: AtomicUsize::default(),
+        members: [(root, AgentPath::root())].into(),
+        fail_notifications: AtomicBool::new(false),
+        active: AtomicBool::new(true),
+        notifications: Mutex::default(),
+    });
+    let board = LocalAgentMessageBoard::open_in_memory(
+        &LocalBoardOptions::default(),
+        root.into(),
+        host.clone(),
+    )
+    .await?;
+    let mut expected = Vec::new();
+    for i in 0..21 {
+        let name = format!("release-{i:02}");
+        let description = format!("Policy for {name}");
+        board
+            .upsert_channel(
+                root,
+                UpsertChannelRequest {
+                    channel_name: name.clone(),
+                    description: description.clone().try_into().unwrap(),
+                },
+            )
+            .await?;
+        expected.push(ExportedChannel {
+            name,
+            description: Some(description),
+            posts: Vec::new(),
+        });
+    }
+
+    // Each timestamp spans pages. Write newer posts first to test timestamp ordering,
+    // but tie both posts in the first channel to test insertion ordering too.
+    for (timestamp, phase) in [(1, "update"), (0, "initial")] {
+        for (i, channel) in expected.iter_mut().enumerate() {
+            let post_timestamp = if i == 0 { 1 } else { timestamp };
+            host.clock.store(post_timestamp, Ordering::SeqCst);
+            let request_id = format!("{phase} for {}", channel.name);
+            let text = if timestamp == 0 && i == 0 {
+                "x".repeat(20_001) // Exceeds the entire preview budget.
+            } else {
+                request_id.clone()
+            };
+            let metadata = board
+                .append(
+                    root,
+                    AppendRequest {
+                        request_id,
+                        destination: PostDestination::Channel(channel.name.clone()),
+                        text: text.clone(),
+                    },
+                )
+                .await?;
+            channel.posts.push(StoredPost { metadata, text });
+        }
+    }
+    expected[0].posts.swap(0, 1);
+    assert_eq!(board.read_only_handle().export(root).await?, expected);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1829,28 +1900,16 @@ async fn silent_appends_preserve_evidence_and_explicit_subscriptions()
             .await
             .is_err()
     );
-    writer
-        .create_channel(
-            root,
-            CreateChannelRequest {
-                channel_name: "release".into(),
-                description: Some("Release evidence".to_owned().try_into()?),
-                subscription: SubscriptionChange::Unsubscribe,
+    reader
+        .set_subscription(
+            child,
+            SubscriptionRequest {
+                target: SubscriptionTarget::Channel(channel.into()),
+                change: SubscriptionChange::Subscribe,
+                target_agent: None,
             },
         )
         .await?;
-    for name in [channel, "release"] {
-        reader
-            .set_subscription(
-                child,
-                SubscriptionRequest {
-                    target: SubscriptionTarget::Channel(name.into()),
-                    change: SubscriptionChange::Subscribe,
-                    target_agent: None,
-                },
-            )
-            .await?;
-    }
     let later_request = AppendRequest {
         request_id: "later".into(),
         destination: PostDestination::Channel(channel.into()),
@@ -1872,34 +1931,6 @@ async fn silent_appends_preserve_evidence_and_explicit_subscriptions()
             .fetch_one(&pool)
             .await?,
         0
-    );
-    let first = reader
-        .subscribed_channels(
-            child,
-            PageRequest {
-                cursor: None,
-                limit: NonZeroU32::MIN,
-            },
-        )
-        .await?;
-    let last = reader
-        .subscribed_channels(
-            child,
-            PageRequest {
-                cursor: first.next_cursor,
-                limit: NonZeroU32::MIN,
-            },
-        )
-        .await?;
-    assert_eq!(
-        (first.results, last),
-        (
-            vec![channel.into()],
-            Page {
-                results: vec!["release".into()],
-                next_cursor: None,
-            }
-        )
     );
     // Normal posts on this same board still subscribe their author and notify once.
     let discussion = PostRequest {

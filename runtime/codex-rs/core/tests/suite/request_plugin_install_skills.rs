@@ -114,12 +114,12 @@ async fn remote_skills_only_install_refreshes_warmed_cloud_catalog() -> Result<(
         SkillProviders::new().with_cloud_provider(provider.clone()),
         |_config: &Config| SkillsExtensionConfig {
             include_instructions: true,
+            catalog_layout: Default::default(),
             catalog_deltas_enabled: false,
             omit_descriptions: false,
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let mut builder = test_codex()

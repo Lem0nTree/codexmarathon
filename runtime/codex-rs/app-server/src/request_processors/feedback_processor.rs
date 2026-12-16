@@ -10,6 +10,7 @@ use codex_feedback::CODEX_APP_DIRECTORY_CACHE_ATTACHMENT_FILENAME;
 use codex_feedback::CODEX_APPS_TOOLS_CACHE_ATTACHMENT_FILENAME;
 use codex_feedback::FeedbackAttachment;
 use codex_feedback::FeedbackSnapshot;
+use codex_feedback::GUARDIAN_MESSAGE_BOARD_ATTACHMENT_FILENAME;
 #[cfg(target_os = "windows")]
 use codex_feedback::WINDOWS_SANDBOX_LOG_ATTACHMENT_FILENAME;
 use codex_feedback::guardian_review_failures;
@@ -128,6 +129,13 @@ impl FeedbackRequestProcessor {
 
         let http_client_factory = self.config.http_client_factory();
         let auth = self.auth_manager.auth_cached();
+        upload_tags.remove("cot_removed");
+        if let Some(id) = conversation_id
+            && let Ok(thread) = self.thread_manager.get_thread(id).await
+            && let Some(removed) = thread.last_sampling_cot_removed().await
+        {
+            upload_tags.insert("cot_removed".to_string(), removed.to_string());
+        }
         let turn_metadata = if let Some(conversation_id) = conversation_id
             && let Some(rollout_path) = self
                 .resolve_rollout_path(conversation_id, self.state_db.as_ref(), save_path.as_ref())
@@ -198,6 +206,16 @@ impl FeedbackRequestProcessor {
                 feedback_index = Some(index);
             }
             extra_attachments.extend(failures.attachment);
+            if let Some(id) = conversation_id
+                && let Some(buffer) =
+                    codex_guardian_v3::feedback_board(&self.thread_manager, id).await
+            {
+                extra_attachments.push(FeedbackAttachment {
+                    filename: GUARDIAN_MESSAGE_BOARD_ATTACHMENT_FILENAME.to_string(),
+                    content_type: Some("application/json".to_string()),
+                    buffer,
+                });
+            }
             let (snapshot, sqlite_feedback_logs, legacy_logs) = collect_feedback_logs(
                 &self.feedback,
                 self.log_db.as_ref(),

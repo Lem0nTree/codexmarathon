@@ -19,6 +19,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 
+use super::LabelVerification;
 use super::SessionCollection;
 use super::lookup;
 use crate::app_server_session::AppServerSession;
@@ -70,6 +71,7 @@ async fn lookup_name(
         collections,
         &[resume_source_kinds(/*include_non_interactive*/ false)],
         model_provider,
+        LabelVerification::ReadThread,
     )
     .await?;
     app_server.shutdown().await?;
@@ -275,6 +277,63 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
 }
 
 #[tokio::test]
+async fn paginated_exec_names_require_agreement_with_the_index() -> color_eyre::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let config = build_config(&temp_dir).await?;
+    let runtime = state_runtime(&config).await?;
+    let id = ThreadId::new();
+    let path = write_rollout(
+        &config,
+        id,
+        "2025-02-01T10:00:00Z",
+        "[Image]",
+        SessionSource::Exec,
+        ThreadHistoryMode::Paginated,
+    )?;
+    let mut metadata = thread_metadata(&config, id, path, "later-prompt");
+    metadata.source = "exec".to_string();
+    metadata.history_mode = ThreadHistoryMode::Paginated;
+    metadata.name = Some("later-prompt".to_string());
+    upsert_thread(&runtime, metadata).await?;
+    let mut server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        codex_app_server_client::AppServerClient::InProcess(
+            start_test_embedded_app_server(config.clone()).await?,
+        ),
+        ThreadParamsMode::Embedded,
+    );
+    let mut resolve = async |name: &str| {
+        lookup(
+            &mut server,
+            config.codex_home.as_path(),
+            name,
+            &[SessionCollection::Active],
+            &[resume_source_kinds(/*include_non_interactive*/ true)],
+            /*model_providers*/ None,
+            LabelVerification::ReadThreadWithNamedExec,
+        )
+        .await
+    };
+    // A missing entry can mean a migrated prompt or an incomplete rename.
+    let expected = format!("Cannot verify the name of exec session {id}. Use a session UUID.");
+    assert_eq!(
+        resolve("later-prompt").await.unwrap_err().to_string(),
+        expected
+    );
+    codex_rollout::append_thread_name(config.codex_home.as_path(), id, "indexed").await?;
+    for name in ["indexed", "later-prompt"] {
+        assert_eq!(resolve(name).await.unwrap_err().to_string(), expected);
+    }
+    codex_rollout::append_thread_name(config.codex_home.as_path(), id, "later-prompt").await?;
+    assert_eq!(
+        resolve("later-prompt").await?.map(|thread| thread.id),
+        Some(id.to_string())
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_duplicate_labels_across_server_pages() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
     let config = build_config(&temp_dir).await?;
@@ -318,6 +377,7 @@ async fn rejects_duplicate_labels_across_server_pages() -> color_eyre::Result<()
         &[SessionCollection::Active],
         &[resume_source_kinds(/*include_non_interactive*/ false)],
         Some(vec![config.model_provider_id.clone()]),
+        LabelVerification::ReadThread,
     )
     .await
     .expect_err("duplicate labels should require an ID");
@@ -328,6 +388,7 @@ async fn rejects_duplicate_labels_across_server_pages() -> color_eyre::Result<()
         &[SessionCollection::Active],
         &[resume_source_kinds(/*include_non_interactive*/ false)],
         Some(vec![config.model_provider_id.clone()]),
+        LabelVerification::ReadThread,
     )
     .await?;
     app_server.shutdown().await?;
@@ -449,6 +510,8 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
     for (mode, next_cursor) in [
         (ThreadParamsMode::Remote, None),
         (ThreadParamsMode::Embedded, None),
+        (ThreadParamsMode::Cloud, Some("unique".into())),
+        (ThreadParamsMode::Cloud, Some("duplicate".into())),
         (
             ThreadParamsMode::Remote,
             Some("2025-02-01T10:00:00Z".to_string()),
@@ -468,6 +531,7 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
         let unreadable_id = ThreadId::new();
         unreadable.id = unreadable_id.to_string();
         let paginated = next_cursor.is_some();
+        let duplicate = next_cursor.as_deref() == Some("duplicate");
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -493,7 +557,11 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
                             request.params.as_ref().unwrap()["useStateDbOnly"],
                             json!(true)
                         );
-                        let data = if last_page {
+                        let data = if mode == ThreadParamsMode::Cloud && !last_page {
+                            vec![listed_for_server.clone()]
+                        } else if last_page && duplicate {
+                            vec![unreadable.clone()]
+                        } else if last_page {
                             Vec::new()
                         } else {
                             vec![unreadable.clone(), listed_for_server.clone()]
@@ -501,6 +569,7 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
                         let cursor = if last_page { None } else { next_cursor.clone() };
                         json!({"id": request.id, "result": {"data": data, "nextCursor": cursor}})
                     }
+                    "thread/read" if mode == ThreadParamsMode::Cloud => panic!("unattached read"),
                     "thread/read"
                         if request.params.as_ref().unwrap()["threadId"] == unreadable.id =>
                     {
@@ -546,6 +615,22 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
             codex_app_server_client::AppServerClient::Remote(client),
             mode,
         );
+        if mode == ThreadParamsMode::Cloud {
+            let target =
+                crate::lookup_startup_resume_target(&mut remote, &config, "saved-session").await;
+            if duplicate {
+                assert!(matches!(
+                    target
+                        .unwrap_err()
+                        .downcast_ref::<super::AmbiguousSessionName>(),
+                    Some(super::AmbiguousSessionName::Multiple { .. })
+                ));
+            } else {
+                assert_eq!(target?.unwrap().thread_id, thread_id);
+            }
+            server.await?;
+            continue;
+        }
         let found = lookup(
             &mut remote,
             config.codex_home.as_path(),
@@ -553,6 +638,7 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
             &[SessionCollection::Active],
             &[resume_source_kinds(/*include_non_interactive*/ false)],
             /*model_providers*/ None,
+            LabelVerification::ReadThread,
         )
         .await;
         if unverified_pagination {

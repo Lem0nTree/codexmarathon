@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use codex_exec_server_protocol::RequestId;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_utils_path_uri::PathUri;
@@ -14,12 +15,16 @@ use crate::ExecServerRuntimeOptions;
 use crate::ProcessId;
 use crate::discover_v2::capability_manager::CapabilityManager;
 use crate::protocol::ExecParams;
+use crate::protocol::FS_CLOSE_METHOD;
+use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::InitializeParams;
+use crate::protocol::JSONRPCRequest;
 use crate::protocol::ReadParams;
 use crate::protocol::ReadResponse;
 use crate::protocol::TerminateParams;
 use crate::protocol::TerminateResponse;
 use crate::rpc::RpcNotificationSender;
+use crate::rpc::RpcServerOutboundMessage;
 use crate::server::session_registry::SessionRegistry;
 
 fn exec_params(process_id: &str) -> ExecParams {
@@ -112,6 +117,59 @@ async fn initialized_handler() -> Arc<ExecServerHandler> {
     handler
 }
 
+/// Closing an open before admission must skip the filesystem operation, including truncation.
+#[tokio::test]
+async fn close_cancels_open_before_dispatch_admission() {
+    let handler = initialized_handler().await;
+    let router = crate::server::registry::build_router();
+    let file = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(file.path(), b"original").expect("write original contents");
+    let path = PathUri::from_host_native_path(file.path()).expect("file URI");
+    let (_, open_route) = router.request_route(FS_OPEN_METHOD).expect("open route");
+    let open = open_route(
+        Arc::clone(&handler),
+        JSONRPCRequest {
+            id: RequestId::Integer(1),
+            method: FS_OPEN_METHOD.to_string(),
+            params: Some(serde_json::json!({
+                "handleId": "queued",
+                "mode": "replace",
+                "path": path,
+                "sandbox": null
+            })),
+            trace: None,
+        },
+    );
+    let (_, close_route) = router.request_route(FS_CLOSE_METHOD).expect("close route");
+    let close = close_route(
+        Arc::clone(&handler),
+        JSONRPCRequest {
+            id: RequestId::Integer(2),
+            method: FS_CLOSE_METHOD.to_string(),
+            params: Some(serde_json::json!({ "handleId": "queued" })),
+            trace: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        close,
+        Some(RpcServerOutboundMessage::Response {
+            request_id: RequestId::Integer(2),
+            result: serde_json::json!({}),
+        })
+    );
+    assert_eq!(
+        open.await,
+        Some(RpcServerOutboundMessage::Error {
+            request_id: RequestId::Integer(1),
+            error: crate::rpc::invalid_request(
+                "file handle `queued` was closed while opening".to_string()
+            ),
+        })
+    );
+    assert_eq!(std::fs::read(file.path()).expect("read file"), b"original");
+}
+
 #[tokio::test]
 async fn duplicate_process_ids_allow_only_one_successful_start() {
     let handler = initialized_handler().await;
@@ -151,11 +209,16 @@ async fn terminate_reports_false_after_process_exit() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
         let response = handler
-            .terminate(TerminateParams {
-                process_id: ProcessId::from("proc-1"),
-            })
+            .terminate(
+                RequestId::Integer(1),
+                TerminateParams {
+                    process_id: ProcessId::from("proc-1"),
+                    graceful: false,
+                },
+            )
             .await
-            .expect("terminate response");
+            .expect("terminate response")
+            .expect("immediate response");
         if response == (TerminateResponse { running: false }) {
             break;
         }
@@ -250,7 +313,7 @@ async fn long_poll_read_fails_after_session_resume() {
 }
 
 #[tokio::test]
-async fn active_session_resume_is_rejected() {
+async fn active_session_resume_is_rejected_until_previous_owner_detaches() {
     let (first_tx, _first_rx) = mpsc::channel(16);
     let registry = SessionRegistry::new(crate::ExecServerTelemetry::default());
     let first_handler = Arc::new(ExecServerHandler::new(
@@ -294,6 +357,15 @@ async fn active_session_resume_is_rejected() {
     );
 
     first_handler.shutdown().await;
+    let resumed = second_handler
+        .initialize(InitializeParams {
+            client_name: "exec-server-test".to_string(),
+            resume_session_id: Some(initialize_response.session_id.clone()),
+        })
+        .await
+        .expect("the rejected connection can resume after detachment");
+    assert_eq!(resumed.session_id, initialize_response.session_id);
+    second_handler.shutdown().await;
 }
 
 #[tokio::test]

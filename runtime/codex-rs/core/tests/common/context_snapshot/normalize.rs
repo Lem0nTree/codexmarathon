@@ -2,6 +2,7 @@
 //! Request grouping stays independent of these display rules.
 
 use super::ContextSnapshotOptions;
+use codex_utils_cached_str::CodexCachedStr;
 use regex_lite::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -60,7 +61,15 @@ impl Normalizer {
             Some("ENVIRONMENT_CONTEXT") => self.environment(&text),
             _ => text,
         };
-        let text = self.normalize_values(&text);
+        let mut text = self.normalize_values(&text);
+        if let Some(id) = &options.environment_id {
+            text = text
+                .replace(&format!("\"{id}\""), "\"<ENVIRONMENT>\"")
+                .replace(
+                    &format!("*** Environment ID: {id}\n"),
+                    "*** Environment ID: <ENVIRONMENT>\n",
+                );
+        }
         if options.rewrite_known_segments
             && let Some(segment) = segment
             && !(options.preserve_environment_context && segment == "ENVIRONMENT_CONTEXT")
@@ -543,7 +552,7 @@ pub(super) fn portable_tool_schema(tool: &Value) -> Value {
 }
 
 pub(super) fn is_bundled_model_instructions(text: &str) -> bool {
-    static PROMPTS: OnceLock<Vec<String>> = OnceLock::new();
+    static PROMPTS: OnceLock<Vec<CodexCachedStr>> = OnceLock::new();
     text == codex_models_manager::model_info::BASE_INSTRUCTIONS
         || PROMPTS
             .get_or_init(|| {
@@ -555,7 +564,7 @@ pub(super) fn is_bundled_model_instructions(text: &str) -> bool {
                     .collect()
             })
             .iter()
-            .any(|prompt| prompt == text)
+            .any(|prompt| prompt.as_str() == text)
 }
 
 // Only complete, balanced wrappers identify guidance. Adjacent or malformed wrappers remain text.

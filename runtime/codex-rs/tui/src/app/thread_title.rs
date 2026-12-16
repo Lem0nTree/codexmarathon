@@ -1,7 +1,7 @@
 //! Structured-output schema and normalization for generated TUI thread titles.
 //!
-//! Automatic titles use the first message until generation completes and as a fallback;
-//! a saved side chat may also replace the name it inherited at fork. Manual
+//! Automatic titles use the first prompt as a fallback. Cloud reads it from saved history.
+//! A saved side chat may also replace the name it inherited at fork. Manual
 //! renames cancel pending requests; canceled events cannot affect newer requests.
 
 use super::App;
@@ -15,8 +15,11 @@ use crate::temporary_structured_request::run_temporary_structured_turn;
 use crate::temporary_structured_request::start_temporary_thread;
 use crate::temporary_structured_request::unsubscribe_temporary_thread;
 use codex_app_server_client::AppServerRequestHandle;
+use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadItemsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::UserInput;
 use codex_protocol::ThreadId;
@@ -28,6 +31,7 @@ use pulldown_cmark::TagEnd;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -48,19 +52,23 @@ impl App {
         thread_id: ThreadId,
         destination: ThreadTitleDestination,
     ) {
-        self.pending_thread_titles.remove(&(thread_id, destination));
+        self.threads
+            .pending_thread_titles
+            .remove(&(thread_id, destination));
     }
 
     /// A saved manual name supersedes any pending title generation for that thread.
     pub(super) fn cancel_thread_title_generation(&mut self, thread_id: ThreadId) {
-        self.pending_thread_titles.retain(|(id, _), cancellation| {
-            if *id == thread_id {
-                cancellation.cancel();
-                false
-            } else {
-                true
-            }
-        });
+        self.threads
+            .pending_thread_titles
+            .retain(|(id, _), cancellation| {
+                if *id == thread_id {
+                    cancellation.cancel();
+                    false
+                } else {
+                    true
+                }
+            });
     }
 
     /// Generate a title without blocking the UI loop.
@@ -80,27 +88,14 @@ impl App {
                 .apply_thread_name_suggestion(thread_id, request_id, /*suggestion*/ None);
             return;
         }
-        let std::collections::hash_map::Entry::Vacant(entry) =
-            self.pending_thread_titles.entry((thread_id, destination))
+        let std::collections::hash_map::Entry::Vacant(entry) = self
+            .threads
+            .pending_thread_titles
+            .entry((thread_id, destination))
         else {
             return;
         };
         let cancellation = entry.insert(CancellationToken::new()).clone();
-        let (prompt, fallback_title) = match destination {
-            ThreadTitleDestination::Automatic => {
-                let fallback = fallback_thread_title(source_text);
-                if !self.side_threads.contains_key(&thread_id)
-                    && let Some(title) = &fallback
-                {
-                    self.chat_widget
-                        .display_thread_name(thread_id, title.clone());
-                }
-                (thread_title_prompt(source_text), fallback)
-            }
-            ThreadTitleDestination::RenameSuggestion { .. } => {
-                (recent_conversation_thread_title_prompt(source_text), None)
-            }
-        };
         let model = if (matches!(&request_handle, AppServerRequestHandle::Cloud(_))
             || self.chat_widget.config_ref().model_provider_id == "openai")
             && self.chat_widget.has_chatgpt_account()
@@ -115,16 +110,37 @@ impl App {
             self.chat_widget.current_model().to_string()
         };
         let effort = (model == THREAD_TITLE_MODEL).then_some(ReasoningEffort::Low);
-        let event_sender = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let event_sender = self.backend_completion_sender(backend_id);
         if let AppServerRequestHandle::Cloud(handle) = request_handle {
+            let side_prompt = (self.threads.side_threads.contains_key(&thread_id)
+                || expected_name.is_some())
+            .then(|| source_text.to_owned());
+            let history = app_server.request_view();
             let writer = app_server.automatic_thread_name_writer(thread_id, expected_name);
             let mut shutdown = self.cloud_title_shutdown.subscribe();
             tokio::spawn(async move {
+                let mut fallback_title = None;
+                let generate = async {
+                    let text = match side_prompt {
+                        Some(text) => text,
+                        None => first_cloud_prompt(history, thread_id).await?,
+                    };
+                    fallback_title = fallback_thread_title(&text);
+                    handle
+                        .generate_thread_title(
+                            &model,
+                            effort,
+                            thread_title_prompt(&text),
+                            thread_title_output_schema(),
+                        )
+                        .await
+                };
                 let result = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return,
                     _ = shutdown.changed() => Err(color_eyre::eyre::eyre!("shutting down")),
-                    result = handle.generate_thread_title(&model, effort, prompt, thread_title_output_schema()) => result,
+                    result = generate => result,
                 };
                 if let Some(title) = result
                     .as_deref()
@@ -135,6 +151,7 @@ impl App {
                     writer.save(title, &cancellation).await;
                 }
                 event_sender.send(AppEvent::GeneratedThreadTitle {
+                    backend_id,
                     cancellation,
                     thread_id,
                     temporary_thread_id: None,
@@ -144,6 +161,21 @@ impl App {
             });
             return;
         }
+        let (prompt, fallback_title) = match destination {
+            ThreadTitleDestination::Automatic => {
+                let fallback = fallback_thread_title(source_text);
+                if !self.threads.side_threads.contains_key(&thread_id)
+                    && let Some(title) = &fallback
+                {
+                    self.chat_widget
+                        .display_thread_name(thread_id, title.clone());
+                }
+                (thread_title_prompt(source_text), fallback)
+            }
+            ThreadTitleDestination::RenameSuggestion { .. } => {
+                (recent_conversation_thread_title_prompt(source_text), None)
+            }
+        };
         let config = self.chat_widget.config_ref();
         let options = TemporaryStructuredThreadOptions {
             kind: TemporaryThreadKind::Title,
@@ -163,6 +195,8 @@ impl App {
                 .map_err(|error| error.to_string());
 
             event_sender.send(AppEvent::ThreadTitleStarted {
+                backend_id,
+                origin: crate::app_event::OriginRequestHandle(request_handle),
                 cancellation,
                 thread_id,
                 destination,
@@ -180,6 +214,7 @@ impl App {
     pub(super) fn on_thread_title_started(
         &mut self,
         app_server: &mut AppServerSession,
+        request_handle: codex_app_server_client::AppServerRequestHandle,
         thread_id: ThreadId,
         destination: ThreadTitleDestination,
         prompt: String,
@@ -191,7 +226,6 @@ impl App {
     ) {
         if cancellation.is_cancelled() {
             if let Ok(temporary_thread_id) = result {
-                let request_handle = app_server.request_handle();
                 tokio::spawn(async move {
                     unsubscribe_temporary_thread(&request_handle, temporary_thread_id).await;
                 });
@@ -219,12 +253,24 @@ impl App {
             }
         };
 
+        if !self
+            .backend_registry
+            .observe(app_server.backend_id(), temporary_thread_id)
+        {
+            self.finish_thread_title_generation(thread_id, destination);
+            tokio::spawn(async move {
+                unsubscribe_temporary_thread(&request_handle, temporary_thread_id.to_string())
+                    .await;
+            });
+            return;
+        }
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.temporary_structured_requests
+        self.threads
+            .temporary_structured_requests
             .insert(temporary_thread_id, (TemporaryThreadKind::Title, sender));
 
-        let request_handle = app_server.request_handle();
-        let event_sender = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let event_sender = self.backend_completion_sender(backend_id);
         tokio::spawn(async move {
             let result = run_temporary_structured_turn(
                 request_handle,
@@ -250,6 +296,7 @@ impl App {
                 save_name.save(title, &cancellation).await;
             }
             event_sender.send(AppEvent::GeneratedThreadTitle {
+                backend_id,
                 cancellation,
                 thread_id,
                 temporary_thread_id: Some(temporary_thread_id),
@@ -270,7 +317,7 @@ impl App {
             return;
         }
 
-        let Some(channel) = self.thread_event_channels.get(&thread_id) else {
+        let Some(channel) = self.threads.thread_event_channels.get(&thread_id) else {
             self.chat_widget
                 .apply_thread_name_suggestion(thread_id, request_id, /*suggestion*/ None);
             return;
@@ -315,6 +362,51 @@ impl App {
             /*expected_name*/ None,
         );
     }
+}
+
+/// Admission can precede both the stream and persistence. Only name from saved
+/// items, independently of which page happens to be in the transcript.
+async fn first_cloud_prompt(
+    mut history: AppServerSession,
+    thread_id: ThreadId,
+) -> color_eyre::Result<String> {
+    let mut cursor = None;
+    // Keep this optional read bounded. Retry the last page briefly if the
+    // submitted prompt hasn't been persisted yet.
+    for delay_ms in [100, 500, 2_000, 8_000, 0] {
+        let mut params = crate::app_server_session::thread_items_page_params(
+            thread_id,
+            /*turn_id*/ None,
+            cursor.clone(),
+            if cursor.is_none() { 1 } else { 16 },
+        );
+        params.sort_direction = Some(SortDirection::Asc);
+        let request_id = history.next_request_id();
+        // A slow read shares the Cloud command queue with navigation.
+        let page: ThreadItemsListResponse = tokio::time::timeout(
+            Duration::from_secs(5),
+            history
+                .request_handle()
+                .request_typed(ClientRequest::ThreadItemsList { request_id, params }),
+        )
+        .await??;
+        for item in page.data {
+            if let ThreadItemPayload::UserMessage { content, .. } = item.item.payload
+                && let Some(text) = user_message_text(&content)
+            {
+                return Ok(text);
+            }
+        }
+        if let Some(next) = page.next_cursor {
+            if cursor.as_ref() == Some(&next) {
+                break;
+            }
+            cursor = Some(next);
+        } else if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+    Err(color_eyre::eyre::eyre!("First Cloud prompt unavailable"))
 }
 
 /// Constrain generated metadata to one nonempty title within the display limit.

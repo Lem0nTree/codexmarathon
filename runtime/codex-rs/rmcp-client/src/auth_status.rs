@@ -18,6 +18,7 @@ use crate::oauth::oauth_token_status;
 use crate::oauth_callback::McpOAuthCallbackMode;
 use crate::oauth_callback::callback_mode;
 use crate::oauth_http_client::OAuthHttpClientAdapter;
+use crate::perform_oauth_login::login_discovery_error;
 use crate::utils::build_default_headers;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::OAuthCredentialsStoreMode;
@@ -163,6 +164,10 @@ fn auth_status_before_discovery(
         return Ok(AuthStatusCheck::Complete(McpAuthState::BearerToken));
     }
 
+    if store_mode == OAuthCredentialsStoreMode::Disabled {
+        return Ok(AuthStatusCheck::Complete(McpAuthState::Unsupported));
+    }
+
     match oauth_token_status(server_name, url, store_mode, keyring_backend_kind)? {
         StoredOAuthTokenStatus::Usable => {
             return Ok(AuthStatusCheck::Complete(McpAuthState::OAuth));
@@ -280,7 +285,7 @@ async fn discover_streamable_http_oauth_with_manager(
             }))
         }
         Err(AuthError::NoAuthorizationSupport) => Ok(None),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(login_discovery_error(err)),
     }
 }
 
@@ -408,14 +413,11 @@ mod tests {
 
     fn assert_recorded_discovery_failure(discovery: Result<Option<StreamableHttpOAuthDiscovery>>) {
         let error = discovery.expect_err("the recording HTTP client rejects OAuth discovery");
-        assert!(
-            matches!(
-                error.downcast_ref::<AuthError>(),
-                Some(AuthError::MetadataError(reason))
-                    if reason.contains("expected discovery request failure")
-            ),
-            "OAuth discovery must preserve the executor transport failure: {error:#}"
+        assert_eq!(
+            format!("{error:#}"),
+            "OAuth metadata discovery failed: HTTP transport error"
         );
+        assert!(!format!("{error:?}").contains("expected discovery request failure"));
     }
 
     async fn spawn_oauth_discovery_server(metadata: serde_json::Value) -> TestServer {
@@ -479,6 +481,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn disabled_oauth_store_reports_host_credentials_without_discovery() -> Result<()> {
+        let headers = HashMap::from([("Authorization".to_string(), "Bearer host".to_string())]);
+        for (env_var, headers, expected) in [
+            (None, None, McpAuthState::Unsupported),
+            (Some("HOST_TOKEN"), None, McpAuthState::BearerToken),
+            (None, Some(headers), McpAuthState::BearerToken),
+        ] {
+            let status = determine_streamable_http_auth_status_from_credentials(
+                "server",
+                "https://example.invalid/mcp",
+                env_var,
+                headers,
+                /*env_http_headers*/ None,
+                OAuthCredentialsStoreMode::Disabled,
+                AuthKeyringBackendKind::default(),
+            )?;
+            assert_eq!(status, Some(expected));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -624,15 +648,11 @@ mod tests {
         .await
         .expect_err("cross-origin OAuth discovery redirects must be rejected");
 
-        assert!(
-            matches!(
-                error.downcast_ref::<AuthError>(),
-                Some(AuthError::MetadataError(reason))
-                    if reason.contains("OAuth discovery redirect to non-same-origin URL rejected")
-                        && reason.contains(&redirect_url)
-            ),
-            "OAuth discovery must preserve the cross-origin redirect rejection: {error:#}"
+        assert_eq!(
+            format!("{error:#}"),
+            "OAuth metadata discovery failed: cross-origin redirect rejected"
         );
+        assert!(!format!("{error:?}").contains(&redirect_url));
         redirect_target.verify().await;
         resource_server.verify().await;
     }
@@ -644,6 +664,7 @@ mod tests {
             StatusCode::REQUEST_TIMEOUT,
             StatusCode::TOO_EARLY,
             StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
         ] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
@@ -668,13 +689,11 @@ mod tests {
             .await
             .expect_err("transient OAuth discovery failures must not become unsupported access");
 
-            assert!(
-                matches!(
-                    error.downcast_ref::<AuthError>(),
-                    Some(AuthError::MetadataError(reason)) if reason.contains(status.as_str())
-                ),
-                "auth-status discovery must preserve HTTP {status}: {error:#}"
+            assert_eq!(
+                error.to_string(),
+                format!("OAuth metadata discovery failed: HTTP {status}")
             );
+            assert!(!format!("{error:?}").contains(&server.uri()));
             server.verify().await;
         }
     }
@@ -849,20 +868,24 @@ mod tests {
                 .await
                 .expect("listener should bind");
             let address = listener.local_addr().expect("listener should have address");
-            let resource_metadata_url = format!("http://{address}/oauth-resource");
+            // Resolve the relative pointer against the redirected path.
             let challenge =
-                format!("Bearer resource_metadata=\"{resource_metadata_url}\"{challenge_scope}");
+                format!(r#"Bearer resource_metadata="oauth-resource"{challenge_scope}"#);
             let authorization_server_url = authorization_server.url.clone();
             let app = Router::new()
                 .route(
                     "/mcp",
+                    get(|| async { axum::response::Redirect::temporary("/tenant/mcp") }),
+                )
+                .route(
+                    "/tenant/mcp",
                     get(move || {
                         let challenge = challenge.clone();
                         async move { (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, challenge)]) }
                     }),
                 )
                 .route(
-                    "/oauth-resource",
+                    "/tenant/oauth-resource",
                     get(move || {
                         let authorization_server_url = authorization_server_url.clone();
                         async move {

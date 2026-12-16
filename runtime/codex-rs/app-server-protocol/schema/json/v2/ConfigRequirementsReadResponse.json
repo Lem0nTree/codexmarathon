@@ -79,7 +79,7 @@
       "type": "object"
     },
     "ApprovalsReviewer": {
-      "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Defaults to `user`. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
+      "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Eligible OpenAI sessions default to `auto_review`. `user` requests manual review. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
       "enum": [
         "user",
         "auto_review",
@@ -447,6 +447,11 @@
             "null"
           ]
         },
+        "allowLocal": {
+          "default": true,
+          "description": "Whether managed requirements allow local Codex sessions. Defaults to true, including when an older server omits this field.",
+          "type": "boolean"
+        },
         "allowLoginShell": {
           "type": [
             "boolean",
@@ -478,6 +483,16 @@
           "description": "Effective login methods after managed, forced-login, and workspace restrictions. An empty list permits no login method. Older servers may omit this field.",
           "items": {
             "$ref": "#/definitions/ForcedLoginMethod"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "allowedModelProviders": {
+          "description": "Permitted inference provider IDs. An empty list permits no inference.",
+          "items": {
+            "type": "string"
           },
           "type": [
             "array",
@@ -673,6 +688,13 @@
       },
       "type": "object"
     },
+    "ConfiguredHookFailurePolicy": {
+      "enum": [
+        "continue",
+        "block"
+      ],
+      "type": "string"
+    },
     "ConfiguredHookHandler": {
       "oneOf": [
         {
@@ -696,6 +718,20 @@
               "type": [
                 "string",
                 "null"
+              ]
+            },
+            "includeWorkspaceRoots": {
+              "description": "Request authoritative workspace roots in supported hook events.",
+              "type": "boolean"
+            },
+            "onFailure": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ConfiguredHookFailurePolicy"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "statusMessage": {
@@ -730,9 +766,32 @@
         },
         {
           "properties": {
+            "additionalContextLimit": {
+              "description": "Approximate token threshold for spilling plaintext `additionalContext` to disk. Defaults to 2,500. For MCP hooks, `0` and values above 10,000 trigger a warning and use 10,000. Command hooks can disable spilling with `0` or set a higher threshold. The MCP ceiling mirrors the current default tool-output budget and may change in the future. Encrypted hook output has a separate byte limit.",
+              "format": "uint",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "includeWorkspaceRoots": {
+              "description": "Request authoritative workspace roots in supported hook events.",
+              "type": "boolean"
+            },
             "input": {
               "additionalProperties": true,
               "type": "object"
+            },
+            "onFailure": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ConfiguredHookFailurePolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "server": {
               "type": "string"
@@ -1154,6 +1213,13 @@
           "enum": [
             "none",
             "statsig"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Binary OTLP/HTTP to the managed inference gateway using its saved OAuth login.",
+          "enum": [
+            "gateway"
           ],
           "type": "string"
         },

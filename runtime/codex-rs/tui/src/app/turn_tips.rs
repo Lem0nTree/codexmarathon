@@ -167,19 +167,21 @@ impl App {
         {
             return None;
         }
-        let current = self.turn_tips.current.as_mut()?;
+        let current = self.threads.turn_tips.current.as_mut()?;
         // Once painted, keep the working row stable while interacting with the transcript.
         // Initial exposure and completion tips still wait for an idle, following viewport.
-        if (!self.transcript_view.is_following() || self.transcript_view.has_active_interaction())
+        let thread_view = self.thread_views.current();
+        if (!thread_view.transcript_view.is_following()
+            || thread_view.transcript_view.has_active_interaction())
             && !(current.shown && matches!(current.phase, Phase::Working))
         {
             return None;
         }
-        if self.chat_widget.thread_id() != Some(current.thread_id) {
+        if thread_view.chat_widget.thread_id() != Some(current.thread_id) {
             return None;
         }
         let surface = match &current.phase {
-            Phase::Working if self.chat_widget.is_agent_turn_running() => {
+            Phase::Working if thread_view.chat_widget.is_agent_turn_running() => {
                 let remaining =
                     WORKING_DELAY.saturating_sub(now.saturating_duration_since(current.started_at));
                 if !remaining.is_zero() {
@@ -188,8 +190,8 @@ impl App {
                 }
                 TipSurface::Working
             }
-            Phase::Complete(tail) if !self.chat_widget.is_user_turn_pending_or_running() => {
-                if !self
+            Phase::Complete(tail) if !thread_view.chat_widget.is_user_turn_pending_or_running() => {
+                if !thread_view
                     .transcript_cells
                     .last()
                     .is_some_and(|last| tail.ptr_eq(&Arc::downgrade(last)))
@@ -220,7 +222,7 @@ impl App {
             current.template = templates
                 .iter()
                 .copied()
-                .filter(|template| Some(*template) != self.turn_tips.previous)
+                .filter(|template| Some(*template) != self.threads.turn_tips.previous)
                 .find(|template| render(template).is_some())
                 .or_else(|| {
                     templates

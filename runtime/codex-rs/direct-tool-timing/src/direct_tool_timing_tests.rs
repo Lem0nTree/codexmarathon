@@ -4,6 +4,32 @@ use pretty_assertions::assert_eq;
 use std::time::Duration;
 
 #[test]
+fn live_invocation_projects_its_branch_before_join() {
+    let start = Instant::now() - Duration::from_secs(1);
+    let fork = start + Duration::from_millis(20);
+    let cutoff = start + Duration::from_millis(30);
+    let batch = ToolBatchTiming::default();
+    let timing = DirectToolTimings::default();
+    let prefix = CriticalPath::default().work(start, fork, WorkKind::Sampling);
+    let tool = timing.start_turn_direct_call("call", "turn", batch.clone(), fork, Some(prefix));
+
+    let snapshot = tool.snapshot_at(cutoff).unwrap();
+    assert!(batch.completed().is_none());
+    assert_eq!(
+        snapshot.durations(start, cutoff),
+        PathDurations {
+            sampling: Duration::from_millis(20),
+            sampling_engine: None,
+            tools: Duration::from_millis(10),
+            ..PathDurations::default()
+        }
+    );
+    assert!(tool.finish().unwrap().ended_at > cutoff);
+    assert!(tool.snapshot_at(cutoff).is_none());
+    assert!(batch.completed().is_some());
+}
+
+#[test]
 fn parallel_winner_retains_its_review_and_shared_initial_path() {
     let now = Instant::now();
     let start = now - Duration::from_secs(10);
@@ -39,6 +65,7 @@ fn parallel_winner_retains_its_review_and_shared_initial_path() {
         completed.path.unwrap().durations(start, completed.ended_at),
         PathDurations {
             sampling: Duration::from_secs(1),
+            sampling_engine: None,
             auto_review: Duration::from_secs(3),
             auto_review_overhead: None,
             tools: completed.ended_at.duration_since(start) - Duration::from_secs(4),

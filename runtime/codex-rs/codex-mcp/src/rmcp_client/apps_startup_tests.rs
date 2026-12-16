@@ -32,7 +32,8 @@ async fn start_overlapping_apps_clients(
     home: &Path,
     startup_timeout: Duration,
 ) -> anyhow::Result<(AppsStartup, AppsStartup)> {
-    let cache = ConnectorRuntimeManager::new_without_cache().context(
+    let cache = crate::connection_manager::tests::shared_apps_context(
+        &ConnectorRuntimeManager::new_without_cache(),
         home.to_path_buf(),
         ConnectorRuntimeContextKey::personal(Some("account".into()), Some("user".into())),
     );
@@ -120,6 +121,7 @@ async fn overlapping_apps_startups_share_tools_and_keep_their_own_connections() 
             /*arguments*/ None,
             |_| Ok(None),
             Some(DEFAULT_TOOL_TIMEOUT),
+            || Ok(()),
         )
         .await?;
     assert!(!reply.is_error.unwrap_or(false));

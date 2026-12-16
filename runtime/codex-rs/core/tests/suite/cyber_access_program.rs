@@ -594,7 +594,7 @@ async fn cyber_access_program_changes_on_one_websocket_with_response_reuse(
                 .enable(Feature::ApiKeyCyberAccessPrograms)
                 .expect("enable API-key Cyber access programs");
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     for program in [
         Some(CyberAccessProgram::Standard),
@@ -682,6 +682,7 @@ async fn saved_daybreak_rejection_records_child_input(
                     },
                     |program| vec![program],
                 ),
+                daybreak_availability: Default::default(),
             });
             model.use_responses_lite = false;
         })
@@ -849,6 +850,7 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
         ],
     ])
     .await;
+    server.allow_skipping_warmup(/*connection_index*/ 1);
     let release_child = server.gate_response_event(&responses::ev_completed("child-first"));
     let test = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
@@ -858,6 +860,7 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
                     CyberAccessProgram::DaybreakBlue,
                     CyberAccessProgram::Standard,
                 ],
+                daybreak_availability: Default::default(),
             });
             model.use_responses_lite = false;
         })
@@ -874,7 +877,7 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
                     .expect("enable saved choice test");
             }
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     test.codex.ensure_rollout_materialized().await;
     test.codex
@@ -898,8 +901,8 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
         unreachable!("waited for turn start");
     };
     server
-        .wait_for_request(/*connection_index*/ 1, /*request_index*/ 1)
-        .await;
+        .wait_for_generation(/*connection_index*/ 1, /*generation_index*/ 0)
+        .await?;
     let (reply, outcome) = oneshot::channel();
     child
         .submit(Op::TurnSettings {
@@ -937,6 +940,16 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
 
     let requests = server.connections();
     assert_eq!(requests.len(), 2);
+    let mut expected = Vec::new();
+    let warmed = requests[1][0].body_json()["generate"] == false;
+    if warmed {
+        expected.push(json!([null, null]));
+    }
+    expected.extend([
+        json!([{"cyber": "daybreak_blue"}, warmed.then_some("child-warm")]),
+        json!([{"cyber": "daybreak_blue"}, "child-first"]),
+        json!([{"cyber": "standard"}, "child-on"]),
+    ]);
     assert_eq!(
         requests[1]
             .iter()
@@ -945,12 +958,7 @@ async fn saved_daybreak_uses_existing_websocket_requests() -> Result<()> {
                 json!([body["access_programs"], body["previous_response_id"]])
             })
             .collect::<Vec<_>>(),
-        vec![
-            json!([null, null]),
-            json!([{"cyber": "daybreak_blue"}, "child-warm"]),
-            json!([{"cyber": "daybreak_blue"}, "child-first"]),
-            json!([{"cyber": "standard"}, "child-on"]),
-        ]
+        expected
     );
     child.shutdown_and_wait().await?;
     test.codex.shutdown_and_wait().await?;
@@ -1048,6 +1056,7 @@ async fn saved_daybreak_follows_the_child_model_and_automatic_compaction(
         .with_model_info_override(parent_model, move |model| {
             model.available_access_programs = Some(ModelAccessPrograms {
                 cyber: vec![parent_daybreak, CyberAccessProgram::Standard],
+                daybreak_availability: Default::default(),
             });
             model.comp_hash = Some("parent-window".to_owned());
             model.multi_agent_version = Some(version);
@@ -1063,6 +1072,7 @@ async fn saved_daybreak_follows_the_child_model_and_automatic_compaction(
                 } else {
                     vec![child_program]
                 },
+                daybreak_availability: Default::default(),
             });
             model.comp_hash = Some("child-window".to_owned());
             model.multi_agent_version = Some(version);

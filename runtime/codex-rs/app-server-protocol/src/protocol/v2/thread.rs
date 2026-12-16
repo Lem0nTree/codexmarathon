@@ -11,6 +11,7 @@ use super::ThreadRealtimeItem;
 use super::ThreadSection;
 use super::ThreadSectionAppearance;
 use super::ThreadSource;
+use super::ThreadTurnMetadataPage;
 use super::Turn;
 use super::TurnEnvironmentParams;
 use super::TurnError;
@@ -37,7 +38,6 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::ThreadGoalStatus as CoreThreadGoalStatus;
 use codex_protocol::protocol::TokenUsage as CoreTokenUsage;
 use codex_protocol::protocol::TokenUsageInfo as CoreTokenUsageInfo;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
@@ -63,6 +63,13 @@ pub enum ThreadStartSource {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadStartParams {
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
+    #[experimental("thread/start.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     #[ts(optional = nullable)]
     pub model: Option<String>,
     #[ts(optional = nullable)]
@@ -85,7 +92,9 @@ pub struct ThreadStartParams {
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
     #[experimental("thread/start.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
-    pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    #[schemars(with = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    #[ts(as = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    pub runtime_workspace_roots: Option<Vec<LegacyAppPathString>>,
     #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
@@ -136,12 +145,16 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.daybreakEnabled")]
     #[ts(optional = nullable)]
     pub daybreak_enabled: Option<bool>,
+    /// False opts this new root out of Daybreak propagation unless managed policy
+    /// requires it. Omitted, null, or true uses the configured enrollment rule.
+    #[experimental("thread/start.daybreakProgramPropagationEnrolled")]
+    #[ts(optional = nullable)]
+    pub daybreak_program_propagation_enrolled: Option<bool>,
     /// Optional sticky environments for this thread.
     ///
     /// Omitted selects the default environment when environment access is
     /// enabled. Empty disables environment access for turns that do not
-    /// provide a turn override. Non-empty selects the first environment as the
-    /// current turn environment.
+    /// provide a turn override. Only a sole selection is the default.
     #[experimental("thread/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
@@ -196,12 +209,16 @@ pub struct ThreadStartResponse {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/start.runtimeWorkspaceRoots")]
     #[serde(default)]
-    pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
+    #[schemars(with = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    #[ts(as = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    pub runtime_workspace_roots: Vec<LegacyAppPathString>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
     pub instruction_sources: Vec<LegacyAppPathString>,
@@ -307,6 +324,22 @@ pub struct ThreadSettingsUpdateParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadSettingsUpdateResponse {}
 
+/// Add a prepared environment to a thread during the specified active turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadEnvironmentAttachParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub environment_id: String,
+    pub cwd: LegacyAppPathString,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadEnvironmentAttachResponse {}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -314,8 +347,10 @@ pub struct ThreadSettings {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
-    /// Environments configured for future turns, in priority order, primary first.
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
+    /// Environments configured for future turns. Only a sole selection is the default.
     /// `null` means the server does not expose the selection; [] means none are selected.
     #[experimental("thread/settings.environments")]
     #[serde(default)]
@@ -366,6 +401,13 @@ pub struct ThreadSettingsUpdatedNotification {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadResumeParams {
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
+    #[experimental("thread/resume.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     pub thread_id: String,
 
     /// [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
@@ -405,7 +447,9 @@ pub struct ThreadResumeParams {
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
     #[experimental("thread/resume.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
-    pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    #[schemars(with = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    #[ts(as = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    pub runtime_workspace_roots: Option<Vec<LegacyAppPathString>>,
     #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
@@ -455,12 +499,16 @@ pub struct ThreadResumeResponse {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/resume.runtimeWorkspaceRoots")]
     #[serde(default)]
-    pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
+    #[schemars(with = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    #[ts(as = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    pub runtime_workspace_roots: Vec<LegacyAppPathString>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
     pub instruction_sources: Vec<LegacyAppPathString>,
@@ -499,6 +547,12 @@ pub struct ThreadResumeResponse {
     /// `sortDirection: "desc"`. The first page includes the item identified by the cursor.
     #[serde(default)]
     pub items_backwards_cursor: Option<String>,
+    /// Opaque revision of the thread's persisted items.
+    ///
+    /// See `thread/turns/list` for when you can reuse item pages across resume.
+    #[serde(default)]
+    #[ts(type = "string | null", optional)]
+    pub items_revision: Option<String>,
 }
 
 impl ThreadResumeResponse {
@@ -535,7 +589,7 @@ pub struct TurnsPage {
 impl From<ThreadTurnsListResponse> for TurnsPage {
     fn from(response: ThreadTurnsListResponse) -> Self {
         Self {
-            data: response.data,
+            data: response.data.into_iter().map(|entry| entry.turn).collect(),
             next_cursor: response.next_cursor,
             backwards_cursor: response.backwards_cursor,
         }
@@ -556,6 +610,13 @@ impl From<ThreadTurnsListResponse> for TurnsPage {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadForkParams {
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
+    #[experimental("thread/fork.useSearchMcp")]
+    #[ts(optional = nullable)]
+    pub use_search_mcp: Option<bool>,
     pub thread_id: String,
 
     /// Start from the loaded parent's effective config, tools, environments, and
@@ -614,7 +675,9 @@ pub struct ThreadForkParams {
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
     #[experimental("thread/fork.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
-    pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    #[schemars(with = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    #[ts(as = "Option<Vec<codex_utils_absolute_path::AbsolutePathBuf>>")]
+    pub runtime_workspace_roots: Option<Vec<LegacyAppPathString>>,
     #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
@@ -672,12 +735,16 @@ pub struct ThreadForkResponse {
     /// Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.
     #[serde(default)]
     pub disabled_plugin_ids: Vec<String>,
-    pub cwd: AbsolutePathBuf,
+    #[schemars(with = "codex_utils_absolute_path::AbsolutePathBuf")]
+    #[ts(as = "codex_utils_absolute_path::AbsolutePathBuf")]
+    pub cwd: LegacyAppPathString,
     /// Thread-scoped runtime workspace roots used to materialize
     /// `:workspace_roots`.
     #[experimental("thread/fork.runtimeWorkspaceRoots")]
     #[serde(default)]
-    pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
+    #[schemars(with = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    #[ts(as = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    pub runtime_workspace_roots: Vec<LegacyAppPathString>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
     pub instruction_sources: Vec<LegacyAppPathString>,
@@ -736,11 +803,15 @@ pub struct ThreadArchiveParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadArchiveResponse {}
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadDeleteParams {
     pub thread_id: String,
+    /// Verified saved TUI side chats to include in the same deletion.
+    #[experimental("thread/delete.savedSideChatIds")]
+    #[ts(optional = nullable)]
+    pub saved_side_chat_ids: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1831,21 +1902,60 @@ pub struct ThreadReadResponse {
 /// Sequential calls on the same loaded thread can reuse Guardian history across
 /// direct reviews and live approvals. The reviewer keeps a separate conversation
 /// from the actor and follows the parent thread's normal persistence settings.
-/// A retry evaluates the final call again under the current policy.
+/// A retry evaluates the supplied call again under the current policy.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadGuardianReviewParams {
     pub thread_id: String,
+    /// A plaintext Responses API function_call or custom_tool_call to assess against
+    /// the idle thread's history. The call is neither appended nor executed.
+    pub tool_call: Box<ResponseItem>,
+    /// Supply parent evidence for the injected worker history on an ephemeral thread.
+    #[ts(optional = nullable)]
+    pub root_evidence: Option<GuardianRootEvidence>,
+}
+
+/// Parent evidence is scoped to this review. Inject the worker history with thread/inject_items.
+#[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct GuardianRootEvidence {
+    /// Bounded parent messages in recorded order.
+    pub messages: Vec<GuardianRootEvidenceMessage>,
+    pub missing_user_instructions: bool,
+    pub missing_assistant_context: bool,
+}
+
+impl std::fmt::Debug for GuardianRootEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardianRootEvidence")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, JsonSchema, TS)]
+#[serde(
+    tag = "role",
+    content = "text",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+#[ts(export_to = "v2/")]
+pub enum GuardianRootEvidenceMessage {
+    User(String),
+    Assistant(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadGuardianReviewResponse {
+    /// True if Codex used the supplied root evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_root_evidence: bool,
     pub call_id: String,
-    /// Null when current policy or a remembered approval skips review.
-    pub assessment: Option<ThreadGuardianAssessment>,
+    pub assessment: ThreadGuardianAssessment,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1900,11 +2010,15 @@ pub struct ThreadPrepareApprovedPlanResponse {
     pub prompt: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadTurnsListParams {
     pub thread_id: String,
+    /// Replace inline images in paginated turn summaries with references. Defaults to false.
+    #[experimental("thread/turns/list.deferImages")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_images: bool,
     /// Opaque cursor to pass to the next call to continue after the last turn.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
@@ -1915,15 +2029,56 @@ pub struct ThreadTurnsListParams {
     #[ts(optional = nullable)]
     pub sort_direction: Option<SortDirection>,
     /// How much item detail to include for each returned turn; defaults to summary.
+    /// With experimental API enabled, summary turns can also carry saved metadata.
     #[ts(optional = nullable)]
     pub items_view: Option<TurnItemsView>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct ThreadTurnsListResponse {
-    pub data: Vec<Turn>,
+pub struct ThreadTurnsListTurn {
+    #[serde(flatten)]
+    pub turn: Turn,
+    /// First page of metadata for this turn. Null means metadata is unavailable.
+    /// An empty page with no continuation means extraction found no records.
+    /// Continue via `thread/metadata/list` with this turn ID and the page's cursor.
+    #[experimental("thread/turns/list.metadata")]
+    pub metadata: Option<ThreadTurnMetadataPage>,
+}
+
+impl From<Turn> for ThreadTurnsListTurn {
+    fn from(turn: Turn) -> Self {
+        Self {
+            turn,
+            metadata: None,
+        }
+    }
+}
+
+pub type ThreadTurnsListResponse = ThreadTurnsListPage<Vec<ThreadTurnsListTurn>>;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "ThreadTurnsListResponse")]
+#[ts(rename = "ThreadTurnsListResponse", export_to = "v2/", concrete(Rows = Rows))]
+pub struct ThreadTurnsListPage<Rows> {
+    pub data: Rows,
+    /// Opaque revision of the thread's persisted items. Available on
+    /// `notLoaded` pages and eligible local experimental `summary` pages.
+    ///
+    /// To reuse item pages across `thread/resume`, read this revision before
+    /// fetching the items and again after both the item reads and resume finish.
+    /// All three revisions, including the one returned by `thread/resume`,
+    /// must be non-null and equal.
+    ///
+    /// The same check permits reusing completed turns' summary items and
+    /// saved records. Finish metadata continuations before the last read.
+    /// Use fresh turn headers and cursors, and reuse records only for turns
+    /// that remain completed. Require the same ordered turn IDs and output options.
+    #[serde(default)]
+    #[ts(type = "string | null", optional)]
+    pub items_revision: Option<String>,
     /// Opaque cursor to pass to the next call to continue after the last turn.
     /// if None, there are no more turns to return.
     pub next_cursor: Option<String>,
@@ -1939,6 +2094,10 @@ pub struct ThreadTurnsListResponse {
 #[ts(export_to = "v2/")]
 pub struct ThreadItemsListParams {
     pub thread_id: String,
+    /// Replace eligible inline images on this page with references. Defaults to false.
+    #[experimental("thread/items/list.deferImages")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_images: bool,
     /// Optional turn id to filter by. When omitted, returns items across the thread.
     #[ts(optional = nullable)]
     pub turn_id: Option<String>,
@@ -1997,11 +2156,12 @@ pub enum ThreadItemsListAnchor {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ThreadItemEntry {
+#[schemars(rename = "ThreadItemEntry")]
+#[ts(export_to = "v2/", concrete(Item = ThreadItem))]
+pub struct ThreadItemEntry<Item = ThreadItem> {
     /// Turn containing this item.
     pub turn_id: String,
-    pub item: ThreadItem,
+    pub item: Item,
     /// The saved output was omitted. Fetch the complete item with `thread/items/read`.
     #[experimental("thread/items/list.outputDeferred")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2041,11 +2201,14 @@ impl TryFrom<ThreadItemEntry> for ThreadItem {
     }
 }
 
+pub type ThreadItemsListResponse = ThreadItemsListPage<Vec<ThreadItemEntry>>;
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ThreadItemsListResponse {
-    pub data: Vec<ThreadItemEntry>,
+#[schemars(rename = "ThreadItemsListResponse")]
+#[ts(rename = "ThreadItemsListResponse", export_to = "v2/", concrete(Rows = Rows))]
+pub struct ThreadItemsListPage<Rows> {
+    pub data: Rows,
     /// Opaque cursor to pass to the next call to continue after the last item.
     /// if None, there are no more items to return.
     pub next_cursor: Option<String>,
@@ -2063,14 +2226,47 @@ pub struct ThreadItemsReadParams {
     pub turn_id: String,
     /// Item IDs to retrieve. Supply 1 to 100 IDs.
     pub item_ids: Vec<String>,
+    /// Replace eligible inline images with references. Defaults to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_images: bool,
+    /// Choose which saved outputs to omit. Leave unset to retrieve the full saved output.
+    #[ts(optional = nullable)]
+    pub defer_output: Option<ThreadItemOutputDeferral>,
 }
 
 /// EXPERIMENTAL - persisted items returned in canonical stored order.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
+#[schemars(rename = "ThreadItemsReadResponse")]
+#[ts(export_to = "v2/", concrete(Rows = Rows))]
+pub struct ThreadItemsReadResponse<Rows = Vec<ThreadItemEntry>> {
+    pub data: Rows,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct ThreadItemsReadResponse {
-    pub data: Vec<ThreadItemEntry>,
+pub struct ThreadImageReadParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    /// Image position within user content. Generated images use zero.
+    pub index: u32,
+    /// Identifies the expected image in this saved item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_key: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(untagged)]
+#[ts(export_to = "v2/")]
+pub enum ThreadImageReadResponse {
+    /// The inline data URL from a user image.
+    Input { url: String },
+    /// The inline result from an image generation.
+    Generated { result: String },
 }
 
 /// EXPERIMENTAL - list ordinary and realtime thread history in rollout order.

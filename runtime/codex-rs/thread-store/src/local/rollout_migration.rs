@@ -1001,7 +1001,10 @@ impl LocalThreadStore {
             if plan.is_none()
                 && matches!(
                     &line.item,
-                    RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ThreadRolledBack(_))
+                    RolloutItem::EventMsg {
+                        event: codex_protocol::protocol::EventMsg::ThreadRolledBack(_),
+                        ..
+                    }
                 )
             {
                 return Ok(CanonicalizationAttempt::NeedsRollbackPlan);
@@ -1214,17 +1217,17 @@ impl LocalThreadStore {
                     ordinal,
                     start_byte_offset: offset,
                     end_byte_offset: next_offset,
+                    verifiable: false,
                     fallback_created_at_ms: Some(fallback_created_at_ms),
                     changes: if is_inherited_subagent_history {
                         Default::default()
                     } else {
                         project_rollout_line(&line)
                     },
-                    realtime_item: match line.item {
-                        RolloutItem::RealtimeItem(item) if !is_inherited_subagent_history => {
-                            Some(item)
-                        }
-                        _ => None,
+                    realtime_item: if is_inherited_subagent_history {
+                        None
+                    } else {
+                        line.item.realtime_item().map(std::borrow::Cow::into_owned)
                     },
                 },
             )));
@@ -1234,6 +1237,7 @@ impl LocalThreadStore {
                 thread_history::apply_projection(
                     self,
                     thread_id,
+                    /*rollout_path*/ None,
                     batch_start,
                     offset,
                     /*initial_ordinal*/ 0,
@@ -1248,6 +1252,7 @@ impl LocalThreadStore {
             thread_history::apply_projection(
                 self,
                 thread_id,
+                /*rollout_path*/ None,
                 batch_start,
                 offset,
                 /*initial_ordinal*/ 0,

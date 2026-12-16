@@ -8,7 +8,6 @@ use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolCall;
-use codex_tools::ToolEnvironment;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
 use codex_tools::ToolPayload;
@@ -27,9 +26,9 @@ pub(crate) struct CopyFileTool;
 #[serde(deny_unknown_fields)]
 struct CopyFileArgs {
     source_environment_id: String,
-    source_path: String,
+    source_path: LegacyAppPathString,
     target_environment_id: String,
-    target_path: String,
+    target_path: LegacyAppPathString,
 }
 
 impl CopyFileArgs {
@@ -39,7 +38,7 @@ impl CopyFileArgs {
     }
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for CopyFileTool {
+impl ToolExecutor for CopyFileTool {
     fn tool_name(&self) -> ToolName {
         ToolName::plain(TOOL_NAME)
     }
@@ -89,7 +88,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for CopyFileTool {
     fn environment_arguments(
         &self,
         payload: &ToolPayload,
-    ) -> Result<Vec<(&'static str, String)>, FunctionCallError> {
+    ) -> Result<Vec<(&'static str, Option<String>)>, FunctionCallError> {
         let ToolPayload::Function { arguments } = payload else {
             return Err(FunctionCallError::Fatal(
                 "expected copy arguments".to_string(),
@@ -102,15 +101,12 @@ impl<'call> ToolExecutor<ToolCall<'call>> for CopyFileTool {
             ));
         }
         Ok(vec![
-            ("source_environment_id", args.source_environment_id),
-            ("target_environment_id", args.target_environment_id),
+            ("source_environment_id", Some(args.source_environment_id)),
+            ("target_environment_id", Some(args.target_environment_id)),
         ])
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> codex_tools::ToolExecutorFuture<'a> {
         Box::pin(async move {
             let args = CopyFileArgs::parse(call.function_arguments()?)?;
             let [source, target] = call.environments.as_slice() else {
@@ -118,23 +114,8 @@ impl<'call> ToolExecutor<ToolCall<'call>> for CopyFileTool {
                     "copy requires a source and a target environment".to_string(),
                 ));
             };
-            let resolve_path = |environment: &ToolEnvironment<'_>, path: &str| {
-                let id = &environment.environment_id;
-                let convention = environment.cwd.infer_path_convention().ok_or_else(|| {
-                    FunctionCallError::RespondToModel(format!(
-                        "invalid working directory path for environment {id}"
-                    ))
-                })?;
-                LegacyAppPathString::from_string(path)
-                    .to_path_uri(convention)
-                    .map_err(|_| {
-                        FunctionCallError::RespondToModel(format!(
-                            "provide an absolute {convention} file path for environment {id}"
-                        ))
-                    })
-            };
-            let source_path = resolve_path(source, &args.source_path)?;
-            let target_path = resolve_path(target, &args.target_path)?;
+            let source_path = source.resolve_absolute_path(&args.source_path)?;
+            let target_path = target.resolve_absolute_path(&args.target_path)?;
             // The target writer pulls one block at a time when it supports streaming writes.
             // For an older executor it buffers this stream and sends a single write instead.
             // Report only the I/O error kind to the model. Executor connection errors can

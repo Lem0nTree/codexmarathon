@@ -211,28 +211,33 @@ pub struct TurnStartParams {
     /// Optional metadata to enrich Codex's ResponsesAPI turn metadata.
     /// Replaces unprotected client-provided entries when supplied; an empty map clears them.
     ///
-    /// Entries are flattened into the JSON string sent as
-    /// `client_metadata["x-codex-turn-metadata"]` on ResponsesAPI HTTP and websocket requests.
+    /// Ordinary entries are flattened into the JSON string sent as
+    /// `client_metadata["x-codex-turn-metadata"]` on Responses API HTTP and WebSocket requests.
+    /// Reserved keys such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
     ///
-    /// They are not sent as top-level ResponsesAPI `client_metadata` keys, and reserved keys
-    /// such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
+    /// `ws_request_header_oai_client_session` supplies client-session attribution when this request
+    /// starts a turn. Core forwards it as a top-level `client_metadata` entry on eligible Responses
+    /// API WebSocket requests. If both metadata maps supply the key, the patch value wins.
     #[experimental("turn/start.responsesapiClientMetadata")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata: Option<HashMap<String, String>>,
     /// Merge entries into the ResponsesAPI turn metadata without removing existing entries.
-    /// Applied after `responsesapiClientMetadata` if both are provided; reserved keys remain protected.
+    /// Applied after `responsesapiClientMetadata` if both are provided.
+    /// The same reserved-key rules and turn-start session attribution exception apply.
     #[experimental("turn/start.responsesapiClientMetadataPatch")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata_patch: Option<HashMap<String, String>>,
-    /// Optional client-provided context fragments keyed by an opaque source identifier.
+    /// Client-provided context fragments keyed by an opaque source identifier.
+    /// Omit this field or pass `null` to keep the current set. Pass a map to
+    /// replace the set when the input is delivered, or `{}` to clear it.
+    /// Clearing the set leaves previously recorded messages in the conversation history.
     #[experimental("turn/start.additionalContext")]
     #[ts(optional = nullable)]
     pub additional_context: Option<HashMap<String, AdditionalContextEntry>>,
     /// Optional environments for this turn and subsequent turns.
     ///
     /// Omitted uses the thread sticky environments. Empty disables
-    /// environment access for this turn. Non-empty selects the first
-    /// environment as the current turn environment for this turn.
+    /// environment access for this turn. Only a sole selection is the default.
     #[experimental("turn/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
@@ -346,7 +351,10 @@ pub struct TurnSteerParams {
     #[experimental("turn/steer.responsesapiClientMetadataPatch")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata_patch: Option<HashMap<String, String>>,
-    /// Optional client-provided context fragments keyed by an opaque source identifier.
+    /// Client-provided context fragments keyed by an opaque source identifier.
+    /// Omit this field or pass `null` to keep the current set. Pass a map to
+    /// replace the set when the input is delivered, or `{}` to clear it.
+    /// Clearing the set leaves previously recorded messages in the conversation history.
     #[experimental("turn/steer.additionalContext")]
     #[ts(optional = nullable)]
     pub additional_context: Option<HashMap<String, AdditionalContextEntry>>,

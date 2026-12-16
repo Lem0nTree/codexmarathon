@@ -19,10 +19,12 @@ use crate::legacy_core::config::ConfigOverrides;
 use crate::legacy_core::config::load_config_toml_with_layer_stack;
 use crate::legacy_core::config::resolve_oss_provider;
 use crate::legacy_core::config::resolve_profile_v2_config_path;
+use crate::named_session_lookup::LabelVerification;
 use crate::named_session_lookup::SessionCollection;
 use crate::named_session_lookup::display_label;
 use crate::named_session_lookup::lookup;
 use codex_app_server_protocol::Thread as AppServerThread;
+use codex_app_server_protocol::ThreadSourceKind;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLoadOptions;
@@ -165,15 +167,20 @@ async fn resolve_session_target(
         ),
         SessionArchiveAction::Unarchive => ("archived", &[SessionCollection::Archived]),
     };
+    let mut source_kinds = super::resume_source_kinds(/*include_non_interactive*/ false);
+    // Remote servers don't expose whether an exec name was explicitly assigned.
+    // Keep their interactive lookup and pagination unchanged.
+    if !app_server.uses_remote_workspace() {
+        source_kinds.push(ThreadSourceKind::Exec);
+    }
     if let Some(thread) = lookup(
         app_server,
         codex_home,
         target,
         collections,
-        &[super::resume_source_kinds(
-            /*include_non_interactive*/ false,
-        )],
+        &[source_kinds],
         /*model_providers*/ None,
+        LabelVerification::ReadThreadWithNamedExec,
     )
     .await?
     {
@@ -286,6 +293,7 @@ pub(super) async fn start_app_server_for_session_command(
         None
     };
     let mut app_server_target = super::app_server_target_for_launch(
+        /*cloud*/ false,
         explicit_remote_endpoint,
         default_daemon,
         reuse_implicit_local_daemon,
@@ -342,6 +350,7 @@ pub(super) async fn start_app_server_for_session_command(
         &bootstrap_config,
         codex_home.as_path(),
         &embedded_network_policy,
+        /*resolution*/ None,
     )
     .await?;
 

@@ -3336,6 +3336,24 @@
       "title": "CommandExecutionRequestApprovalResponse",
       "type": "object"
     },
+    "DynamicToolCallContentItems": {
+      "properties": {
+        "contentItems": {
+          "items": {
+            "$ref": "#/definitions/v2/DynamicToolCallOutputContentItem"
+          },
+          "type": "array"
+        },
+        "success": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "contentItems",
+        "success"
+      ],
+      "type": "object"
+    },
     "DynamicToolCallParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -3348,6 +3366,17 @@
             "string",
             "null"
           ]
+        },
+        "supportedResultFormat": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DynamicToolResultFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional response format supported by the runtime serving this call."
         },
         "threadId": {
           "type": "string"
@@ -3371,23 +3400,68 @@
     },
     "DynamicToolCallResponse": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "contentItems": {
-          "items": {
-            "$ref": "#/definitions/v2/DynamicToolCallOutputContentItem"
-          },
-          "type": "array"
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DynamicToolCallContentItems"
         },
-        "success": {
-          "type": "boolean"
+        {
+          "properties": {
+            "structuredContent": true,
+            "success": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "structuredContent",
+            "success"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "errorMessage": {
+              "type": "string"
+            },
+            "success": {
+              "const": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "errorMessage",
+            "success"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "contentItems",
-        "success"
       ],
-      "title": "DynamicToolCallResponse",
-      "type": "object"
+      "description": "A dynamic tool reply carrying content items, structured JSON, or an error message.",
+      "oneOf": [
+        {
+          "required": [
+            "contentItems"
+          ],
+          "title": "ContentItemsDynamicToolCallResponse"
+        },
+        {
+          "required": [
+            "structuredContent"
+          ],
+          "title": "StructuredContentDynamicToolCallResponse"
+        },
+        {
+          "required": [
+            "errorMessage"
+          ],
+          "title": "ErrorMessageDynamicToolCallResponse"
+        }
+      ],
+      "title": "DynamicToolCallResult"
+    },
+    "DynamicToolResultFormat": {
+      "enum": [
+        "structuredContent"
+      ],
+      "type": "string"
     },
     "ExecCommandApprovalParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -4108,7 +4182,6 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "format": "double",
           "type": [
             "number",
             "null"
@@ -4121,14 +4194,12 @@
           ]
         },
         "maximum": {
-          "format": "double",
           "type": [
             "number",
             "null"
           ]
         },
         "minimum": {
-          "format": "double",
           "type": [
             "number",
             "null"
@@ -5476,6 +5547,26 @@
             "params"
           ],
           "title": "Thread/tokenUsage/updatedNotification",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "thread/sample/textDelta"
+              ],
+              "title": "Thread/sample/textDeltaNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/ThreadSampleTextDeltaNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Thread/sample/textDeltaNotification",
           "type": "object"
         },
         {
@@ -7475,11 +7566,25 @@
           "accountId": {
             "type": "string"
           },
+          "canAccessWithSession": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "imageUrl": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "isDeactivated": {
+            "default": false,
+            "type": "boolean"
+          },
+          "isFedrampCompliantWorkspace": {
+            "default": false,
+            "type": "boolean"
           },
           "kind": {
             "anyOf": [
@@ -7609,6 +7714,50 @@
           }
         },
         "title": "AccountUpdatedNotification",
+        "type": "object"
+      },
+      "AccountVoiceOption": {
+        "properties": {
+          "accent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "previewUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "voice": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "voice"
+        ],
+        "type": "object"
+      },
+      "AccountVoiceSettingsReadParams": {
+        "properties": {
+          "spokenLanguage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ActivePermissionProfile": {
@@ -7912,6 +8061,15 @@
           },
           "moderated": {
             "type": "boolean"
+          },
+          "promptWellbeingResults": {
+            "items": {
+              "$ref": "#/definitions/v2/PromptWellbeingResult"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -8500,6 +8658,16 @@
               }
             ]
           },
+          "approvals_reviewer": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ApprovalsReviewer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "enabled": {
             "type": [
               "boolean",
@@ -8619,7 +8787,7 @@
         "type": "object"
       },
       "ApprovalsReviewer": {
-        "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Defaults to `user`. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
+        "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Eligible OpenAI sessions default to `auto_review`. `user` requests manual review. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
         "enum": [
           "user",
           "auto_review",
@@ -9033,6 +9201,39 @@
         },
         "type": "object"
       },
+      "AutomationDeleteStatus": {
+        "enum": [
+          "deleted",
+          "not_found"
+        ],
+        "type": "string"
+      },
+      "AutomationKind": {
+        "enum": [
+          "cron",
+          "heartbeat"
+        ],
+        "type": "string"
+      },
+      "AutomationSnapshot": {
+        "properties": {
+          "kind": {
+            "$ref": "#/definitions/v2/AutomationKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rrule": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "rrule"
+        ],
+        "type": "object"
+      },
       "BedrockProviderId": {
         "enum": [
           "amazon-bedrock",
@@ -9083,6 +9284,52 @@
             "type": "object"
           }
         ]
+      },
+      "BrowserHistory": {
+        "properties": {
+          "browser_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "browser_id",
+          "provider"
+        ],
+        "type": "object"
+      },
+      "BrowserTab": {
+        "properties": {
+          "faviconUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
       },
       "BrowserUseAccessApprovalLifetime": {
         "enum": [
@@ -9408,6 +9655,10 @@
               "contextWindowExceeded",
               "sessionBudgetExceeded",
               "usageLimitExceeded",
+              "apiKeySpendLimitExceeded",
+              "projectSpendLimitExceeded",
+              "organizationSpendLimitExceeded",
+              "gatewaySpendLimitExceeded",
               "rateLimitExceeded",
               "flexUnavailable",
               "serverOverloaded",
@@ -10289,6 +10540,46 @@
         ],
         "type": "object"
       },
+      "ComputerUseApp": {
+        "oneOf": [
+          {
+            "properties": {
+              "appId": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "appId"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "appId",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "displayName"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ComputerUseConfig": {
         "properties": {
           "default_app_access": {
@@ -10538,17 +10829,6 @@
                 "type": "null"
               }
             ]
-          },
-          "client_search_provider": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/WebSearchProvider"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Effective tools.client_search_provider hint. Model-selected providers take precedence."
           },
           "compact_prompt": {
             "type": [
@@ -11096,6 +11376,11 @@
               "null"
             ]
           },
+          "allowLocal": {
+            "default": true,
+            "description": "Whether managed requirements allow local Codex sessions. Defaults to true, including when an older server omits this field.",
+            "type": "boolean"
+          },
           "allowLoginShell": {
             "type": [
               "boolean",
@@ -11127,6 +11412,16 @@
             "description": "Effective login methods after managed, forced-login, and workspace restrictions. An empty list permits no login method. Older servers may omit this field.",
             "items": {
               "$ref": "#/definitions/v2/ForcedLoginMethod"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowedModelProviders": {
+            "description": "Permitted inference provider IDs. An empty list permits no inference.",
+            "items": {
+              "type": "string"
             },
             "type": [
               "array",
@@ -11467,6 +11762,13 @@
         ],
         "type": "object"
       },
+      "ConfiguredHookFailurePolicy": {
+        "enum": [
+          "continue",
+          "block"
+        ],
+        "type": "string"
+      },
       "ConfiguredHookHandler": {
         "oneOf": [
           {
@@ -11490,6 +11792,20 @@
                 "type": [
                   "string",
                   "null"
+                ]
+              },
+              "includeWorkspaceRoots": {
+                "description": "Request authoritative workspace roots in supported hook events.",
+                "type": "boolean"
+              },
+              "onFailure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ConfiguredHookFailurePolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "statusMessage": {
@@ -11524,9 +11840,32 @@
           },
           {
             "properties": {
+              "additionalContextLimit": {
+                "description": "Approximate token threshold for spilling plaintext `additionalContext` to disk. Defaults to 2,500. For MCP hooks, `0` and values above 10,000 trigger a warning and use 10,000. Command hooks can disable spilling with `0` or set a higher threshold. The MCP ceiling mirrors the current default tool-output budget and may change in the future. Encrypted hook output has a separate byte limit.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "includeWorkspaceRoots": {
+                "description": "Request authoritative workspace roots in supported hook events.",
+                "type": "boolean"
+              },
               "input": {
                 "additionalProperties": true,
                 "type": "object"
+              },
+              "onFailure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ConfiguredHookFailurePolicy"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "server": {
                 "type": "string"
@@ -11956,6 +12295,16 @@
         ],
         "type": "string"
       },
+      "DaybreakAvailability": {
+        "description": "Server-resolved Daybreak availability for this caller and model.",
+        "enum": [
+          "available",
+          "enrollmentRequired",
+          "unavailableForModel",
+          "default"
+        ],
+        "type": "string"
+      },
       "DeprecationNoticeNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -12069,6 +12418,9 @@
               "name": {
                 "type": "string"
               },
+              "outputSchema": {
+                "description": "JSON Schema for the `structuredContent` payload. Supply this for tools that return `structuredContent` on success and `errorMessage` on failure in Code Mode."
+              },
               "type": {
                 "enum": [
                   "function"
@@ -12101,6 +12453,9 @@
               "inputSchema": true,
               "name": {
                 "type": "string"
+              },
+              "outputSchema": {
+                "description": "JSON Schema for the `structuredContent` payload. Supply this for tools that return `structuredContent` on success and `errorMessage` on failure in Code Mode."
               },
               "type": {
                 "enum": [
@@ -13508,6 +13863,15 @@
             "description": "File modification time in Unix milliseconds when available, otherwise `0`.",
             "format": "int64",
             "type": "integer"
+          },
+          "sizeBytes": {
+            "description": "Size in bytes if the path resolves to a regular file, otherwise null. Older servers omit this field.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -14004,7 +14368,7 @@
         "type": "object"
       },
       "GatewayOAuthLoginParams": {
-        "description": "Authorize a configured provider without changing the default or any thread's provider.",
+        "description": "Authorize a configured service without changing the selected model provider.",
         "properties": {
           "deviceAuth": {
             "description": "Select device authorization when the server advertises support for it.",
@@ -14016,6 +14380,17 @@
               "string",
               "null"
             ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/GatewayOAuthTarget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Available only on `--startup-oauth`. Mutually exclusive with `modelProvider`."
           }
         },
         "type": "object"
@@ -14123,6 +14498,26 @@
         ],
         "type": "string"
       },
+      "GatewayOAuthTarget": {
+        "description": "An explicit service to authorize instead of the selected model provider.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "configServer"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "title": "ConfigServerGatewayOAuthTarget",
+            "type": "object"
+          }
+        ]
+      },
       "GcpProviderId": {
         "enum": [
           "gcp"
@@ -14145,7 +14540,7 @@
         "type": "object"
       },
       "GetAccountRateLimitsParams": {
-        "description": "Usage-read capabilities of the requesting client, never inferred from its experiment arm.",
+        "description": "Provider selection and client capabilities for an account rate-limit read.",
         "properties": {
           "excludeResetCreditDetails": {
             "description": "Skip the separate reset-credit detail lookup for background usage polls. The usage response still includes the available count; omitted/false preserves detailed reads.",
@@ -14154,6 +14549,13 @@
           "supportsLunaReserve": {
             "description": "The client supports automatic Luna Reserve fallback. For eligible ChatGPT CLI users, allow the backend to record experiment exposure after ordinary usage is blocked.",
             "type": "boolean"
+          },
+          "threadId": {
+            "description": "Use the loaded thread's provider for this account-wide read. Omit for the default provider.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -14841,7 +15243,7 @@
         ],
         "properties": {
           "additionalContextLimit": {
-            "description": "Configured `additionalContext` spill threshold. `null` uses 2,500 tokens; `0` disables spilling.",
+            "description": "Configured `additionalContext` spill threshold. `null` uses 2,500 approximate tokens. Only command hooks support `0` (no spill) or values above 10,000.",
             "format": "uint",
             "minimum": 0.0,
             "type": [
@@ -15228,10 +15630,10 @@
         ]
       },
       "ImageGenerationInputImage": {
-        "description": "A local image file successfully read for this exact image-generation request.",
+        "description": "An image file read for this request, with the path as it appears on the source computer.",
         "properties": {
           "path": {
-            "$ref": "#/definitions/v2/AbsolutePathBuf"
+            "$ref": "#/definitions/v2/LegacyAppPathString"
           },
           "sha256": {
             "description": "Lowercase SHA-256 of the file bytes read before image normalization.",
@@ -15490,6 +15892,13 @@
       "ListMcpServerStatusParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
+          "connectorId": {
+            "description": "Return only tools whose `_meta.connector_id` or `_meta.connectorId` equals this ID. Selected servers with no matching tools still appear on the page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "cursor": {
             "description": "Opaque pagination cursor returned by a previous call.",
             "type": [
@@ -15740,6 +16149,17 @@
               "apiKey": {
                 "type": "string"
               },
+              "providerId": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/BedrockProviderId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Defaults to Amazon Bedrock Mantle when omitted."
+              },
               "region": {
                 "type": "string"
               },
@@ -15764,6 +16184,17 @@
             "properties": {
               "accessKeyId": {
                 "type": "string"
+              },
+              "providerId": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/BedrockProviderId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Defaults to Amazon Bedrock Mantle when omitted."
               },
               "region": {
                 "type": "string"
@@ -17039,6 +17470,13 @@
               "null"
             ]
           },
+          "httpUrl": {
+            "description": "Full configured HTTP endpoint URL, including any path and query. Null for stdio. Older servers omit this field.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -17120,6 +17558,15 @@
       "McpServerStatusUpdatedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
+          "durationMs": {
+            "description": "Elapsed startup time for a measured attempt. Older servers omit this field.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "environmentId": {
             "description": "Registration scope, not necessarily the server's execution environment.",
             "type": [
@@ -17642,7 +18089,7 @@
         "type": "object"
       },
       "ModelAccessPrograms": {
-        "description": "Caller-specific explicit access programs advertised by model discovery.",
+        "description": "Caller-specific access programs and Daybreak availability from model discovery.",
         "properties": {
           "cyber": {
             "description": "Accepted explicit selections.",
@@ -17650,6 +18097,15 @@
               "$ref": "#/definitions/v2/CyberAccessProgram"
             },
             "type": "array"
+          },
+          "daybreakAvailability": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/DaybreakAvailability"
+              }
+            ],
+            "default": "default",
+            "description": "Server-resolved Daybreak availability for this caller and model."
           }
         },
         "required": [
@@ -18381,6 +18837,13 @@
             "type": "string"
           },
           {
+            "description": "Binary OTLP/HTTP to the managed inference gateway using its saved OAuth login.",
+            "enum": [
+              "gateway"
+            ],
+            "type": "string"
+          },
+          {
             "additionalProperties": false,
             "properties": {
               "otlp-http": {
@@ -18829,6 +19292,9 @@
           "self_serve_business_usage_based",
           "business",
           "ent26",
+          "hc_consumption",
+          "law",
+          "finserv",
           "enterprise_cbp_automation",
           "enterprise_cbp_usage_based",
           "enterprise",
@@ -20415,6 +20881,33 @@
           "recencyAt"
         ],
         "type": "string"
+      },
+      "PromptWellbeingResult": {
+        "description": "Wellbeing results for a single scored input item.",
+        "properties": {
+          "inputItemId": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scores": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "inputItemId",
+          "labels",
+          "scores"
+        ],
+        "type": "object"
       },
       "ProviderSettings": {
         "oneOf": [
@@ -23032,6 +23525,330 @@
         ],
         "type": "object"
       },
+      "SiteAutomation": {
+        "description": "Display fields from a successfully created Sites schedule, in the original tool schema.",
+        "properties": {
+          "display_schedule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_enabled": {
+            "type": "boolean"
+          },
+          "next_run_times": {
+            "description": "Only the first upcoming run is displayed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "schedule": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "is_enabled",
+          "schedule",
+          "title"
+        ],
+        "type": "object"
+      },
+      "SiteMcpConnection": {
+        "description": "Presence alone matters. Connection details stay on the source item.",
+        "type": "object"
+      },
+      "SitePublication": {
+        "properties": {
+          "current_live_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_preview_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deployment_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "has_mcp": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_async_publication": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "is_current": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mcp_connection": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/SiteMcpConnection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SiteReceipt": {
+        "description": "Sparse project and deployment fields retain the originating tool's snake_case names.",
+        "properties": {
+          "current_live_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_preview_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deployment": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/SitePublication"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "deployment_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "has_mcp": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_async_publication": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "is_current": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mcp_connection": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/SiteMcpConnection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_suggestion": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/SiteScheduleSuggestion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omission keeps the previous suggestion. Null clears it."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SiteScheduleSuggestion": {
+        "properties": {
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
       "SkillDependencies": {
         "properties": {
           "tools": {
@@ -23429,15 +24246,26 @@
       "SpendControlLimitSnapshot": {
         "properties": {
           "limit": {
+            "description": "Decimal amount, or \"unlimited\" when the provider has no spend cap.",
             "type": "string"
           },
           "remainingPercent": {
+            "description": "For an unlimited cap this is 100 for compatibility. Ignore it for display and warnings.",
             "format": "int32",
             "type": "integer"
           },
           "resetsAt": {
             "format": "int64",
             "type": "integer"
+          },
+          "unit": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/SpendControlUnit"
+              }
+            ],
+            "default": "credit",
+            "description": "Unit of `used` and any numeric `limit`. Older servers omit this for credits."
           },
           "used": {
             "type": "string"
@@ -23449,6 +24277,35 @@
           "resetsAt",
           "used"
         ],
+        "type": "object"
+      },
+      "SpendControlUnit": {
+        "enum": [
+          "credit",
+          "usd"
+        ],
+        "type": "string"
+      },
+      "StartupGatewayOAuthChangedNotification": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Browser handoff on the dedicated `--startup-oauth` connection.",
+        "properties": {
+          "authUrl": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/definitions/v2/GatewayOAuthStatus"
+          },
+          "target": {
+            "$ref": "#/definitions/v2/GatewayOAuthTarget"
+          }
+        },
+        "required": [
+          "authUrl",
+          "status",
+          "target"
+        ],
+        "title": "StartupGatewayOAuthChangedNotification",
         "type": "object"
       },
       "StrictReviewRequiredNotification": {
@@ -25567,8 +26424,13 @@
               "id": {
                 "type": "string"
               },
+              "imageMetadata": {
+                "additionalProperties": true,
+                "description": "Per-image metadata selected by the backend for the receiving surface.",
+                "type": "object"
+              },
               "inputImages": {
-                "description": "Observed local inputs for a completed generation, absent on older items.",
+                "description": "Observed file inputs for a completed generation, absent on older items.",
                 "items": {
                   "$ref": "#/definitions/v2/ImageGenerationInputImage"
                 },
@@ -26103,6 +26965,34 @@
         ],
         "type": "string"
       },
+      "ThreadMetadataEntry": {
+        "properties": {
+          "firstSeenOrdinal": {
+            "description": "Rollout ordinal of the originating item or completion event.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "record": {
+            "$ref": "#/definitions/v2/ThreadTurnMetadataRecord"
+          },
+          "sourceItemId": {
+            "description": "Original history item for disclosure. Null for facts captured at turn completion.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turnId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "firstSeenOrdinal",
+          "record",
+          "turnId"
+        ],
+        "type": "object"
+      },
       "ThreadMetadataGitInfoUpdateParams": {
         "properties": {
           "branch": {
@@ -26547,7 +27437,7 @@
         "type": "object"
       },
       "ThreadRealtimeFrameChannels": {
-        "description": "A frame holds one or more payloads, at most one per channel. They share one ID, observation time, and seal. V1 requires its only channel, `voice_transcript`.",
+        "description": "A frame holds one or more payloads, at most one per channel. They share one ID, observation time, and seal. Currently, `voice_transcript` is required.",
         "properties": {
           "voice_transcript": {
             "$ref": "#/definitions/v2/ThreadRealtimeVoiceTranscript"
@@ -26743,6 +27633,9 @@
               "input_item_id": {
                 "type": "string"
               },
+              "reason": {
+                "$ref": "#/definitions/v2/ThreadRealtimeSessionInputReason"
+              },
               "source_event_ids": {
                 "items": {
                   "type": "string"
@@ -26751,19 +27644,20 @@
               },
               "type": {
                 "enum": [
-                  "sessionEndInputSaved"
+                  "sessionInputSaved"
                 ],
-                "title": "SessionEndInputSavedThreadRealtimeItemType",
+                "title": "SessionInputSavedThreadRealtimeItemType",
                 "type": "string"
               }
             },
             "required": [
               "input",
               "input_item_id",
+              "reason",
               "source_event_ids",
               "type"
             ],
-            "title": "SessionEndInputSavedThreadRealtimeItem",
+            "title": "SessionInputSavedThreadRealtimeItem",
             "type": "object"
           }
         ],
@@ -26916,6 +27810,13 @@
         ],
         "title": "ThreadRealtimeSdpNotification",
         "type": "object"
+      },
+      "ThreadRealtimeSessionInputReason": {
+        "enum": [
+          "chunk",
+          "sessionEnd"
+        ],
+        "type": "string"
       },
       "ThreadRealtimeSessionOutcome": {
         "enum": [
@@ -27271,6 +28172,14 @@
               "null"
             ]
           },
+          "itemsRevision": {
+            "default": null,
+            "description": "Opaque revision of the thread's persisted items.\n\nSee `thread/turns/list` for when you can reuse item pages across resume.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "model": {
             "type": "string"
           },
@@ -27387,6 +28296,29 @@
           "threadId"
         ],
         "title": "ThreadRevertedNotification",
+        "type": "object"
+      },
+      "ThreadSampleTextDeltaNotification": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "delta": {
+            "description": "Provisional text. The final RPC response determines whether the sample is usable.",
+            "type": "string"
+          },
+          "requestId": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/RequestId"
+              }
+            ],
+            "description": "The ID of the `thread/sample` request on this connection."
+          }
+        },
+        "required": [
+          "delta",
+          "requestId"
+        ],
+        "title": "ThreadSampleTextDeltaNotification",
         "type": "object"
       },
       "ThreadSearchPartialNotification": {
@@ -28393,6 +29325,1033 @@
         "title": "ThreadTokenUsageUpdatedNotification",
         "type": "object"
       },
+      "ThreadTurnAgentActivity": {
+        "oneOf": [
+          {
+            "properties": {
+              "agentPath": {
+                "type": "string"
+              },
+              "agentThreadId": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/definitions/v2/SubAgentActivityKind"
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "lifecycle"
+                ],
+                "title": "LifecycleThreadTurnAgentActivityType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "agentPath",
+              "agentThreadId",
+              "kind",
+              "type"
+            ],
+            "title": "LifecycleThreadTurnAgentActivity",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "assignmentPreview": {
+                "description": "Bounded title input for each recipient. Null preserves the prior assignment unless deferred.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "assignmentPreviewDeferred": {
+                "description": "The assignment changed. Read the source item to display its title.",
+                "type": "boolean"
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "senderThreadId": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/definitions/v2/CollabAgentToolCallStatus"
+              },
+              "tool": {
+                "$ref": "#/definitions/v2/CollabAgentTool"
+              },
+              "type": {
+                "enum": [
+                  "collaboration"
+                ],
+                "title": "CollaborationThreadTurnAgentActivityType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "senderThreadId",
+              "status",
+              "tool",
+              "type"
+            ],
+            "title": "CollaborationThreadTurnAgentActivity",
+            "type": "object"
+          },
+          {
+            "description": "A recipient or reported state of the same collaboration item.",
+            "properties": {
+              "receiverIndex": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/CollabAgentStatus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "participant"
+                ],
+                "title": "ParticipantThreadTurnAgentActivityType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "threadId",
+              "type"
+            ],
+            "title": "ParticipantThreadTurnAgentActivity",
+            "type": "object"
+          }
+        ]
+      },
+      "ThreadTurnMetadataExternalResource": {
+        "properties": {
+          "activities": {
+            "items": {
+              "$ref": "#/definitions/v2/ThreadTurnMetadataResourceActivity"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Scoped to the call's provider.",
+            "type": "string"
+          },
+          "mimeType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "activities",
+          "id",
+          "url"
+        ],
+        "type": "object"
+      },
+      "ThreadTurnMetadataFileEdit": {
+        "description": "One file in an original patch. Only the final occurrence carries net counts. Both counts are null for earlier occurrences and fully reverted edits.",
+        "properties": {
+          "added": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "$ref": "#/definitions/v2/LegacyAppPathString"
+          },
+          "removed": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "renamedTo": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacyAppPathString"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ThreadTurnMetadataPage": {
+        "description": "A page of facts. Multiple entries can refer to the same original item.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/definitions/v2/ThreadMetadataEntry"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Continue with `thread/metadata/list` in the same scope. Null marks the end.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      },
+      "ThreadTurnMetadataRecord": {
+        "oneOf": [
+          {
+            "description": "Ordered changes from one patch, with the last preceding command's working directory.",
+            "properties": {
+              "cwd": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/LegacyAppPathString"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "files": {
+                "items": {
+                  "$ref": "#/definitions/v2/ThreadTurnMetadataFileEdit"
+                },
+                "type": "array"
+              },
+              "type": {
+                "enum": [
+                  "fileEdits"
+                ],
+                "title": "FileEditsThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "files",
+              "type"
+            ],
+            "title": "FileEditsThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "card": {
+                "$ref": "#/definitions/v2/ThreadTurnToolCard"
+              },
+              "type": {
+                "enum": [
+                  "toolCard"
+                ],
+                "title": "ToolCardThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "card",
+              "type"
+            ],
+            "title": "ToolCardThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "appContext": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/McpToolCallAppContext"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "card": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ThreadTurnToolCard"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "hasExplicitResourceActivities": {
+                "description": "Use only declared resources when true, even if the declaration is empty.",
+                "type": "boolean"
+              },
+              "pluginId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "providers": {
+                "description": "Null uses the tool's default attribution. An empty list explicitly suppresses it.",
+                "items": {
+                  "$ref": "#/definitions/v2/ThreadTurnProviderCredit"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "requiresFullItem": {
+                "description": "Widgets and errors need the original item for display. Sources remain available.",
+                "type": "boolean"
+              },
+              "resourceUri": {
+                "description": "When absent, use the URI from appContext.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resources": {
+                "description": "Occurrences in source order, including repeated references to the same resource.",
+                "items": {
+                  "$ref": "#/definitions/v2/ThreadTurnMetadataExternalResource"
+                },
+                "type": "array"
+              },
+              "server": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "mcpToolCall"
+                ],
+                "title": "McpToolCallThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "hasExplicitResourceActivities",
+              "resources",
+              "server",
+              "tool",
+              "type"
+            ],
+            "title": "McpToolCallThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "activity": {
+                "$ref": "#/definitions/v2/ThreadTurnAgentActivity"
+              },
+              "type": {
+                "enum": [
+                  "agent"
+                ],
+                "title": "AgentThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "type"
+            ],
+            "title": "AgentThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "command"
+                ],
+                "title": "CommandThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "CommandThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "reasoning"
+                ],
+                "title": "ReasoningThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "ReasoningThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "commentary"
+                ],
+                "title": "CommentaryThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "CommentaryThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "clientId": {
+                "description": "Original message ID supplied by the client, only at content index zero.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "contentIndex": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "input": {
+                "$ref": "#/definitions/v2/UserInput"
+              },
+              "type": {
+                "enum": [
+                  "steer"
+                ],
+                "title": "SteerThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "contentIndex",
+              "input",
+              "type"
+            ],
+            "title": "SteerThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "description": "Read the original steering input at this index for preview bytes.",
+            "properties": {
+              "clientId": {
+                "description": "Original message ID supplied by the client, only at content index zero.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "contentIndex": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "steerInlineImage"
+                ],
+                "title": "SteerInlineImageThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "contentIndex",
+              "type"
+            ],
+            "title": "SteerInlineImageThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "path": {
+                "$ref": "#/definitions/v2/LegacyAppPathString"
+              },
+              "type": {
+                "enum": [
+                  "attachment"
+                ],
+                "title": "AttachmentThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "type"
+            ],
+            "title": "AttachmentThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ImageGenerationFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fileId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "hasPanoramaPrompt": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "savedPath": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/LegacyAppPathString"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "type": "string"
+              },
+              "transparentBackground": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "generatedImage"
+                ],
+                "title": "GeneratedImageThreadTurnMetadataRecordType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "type"
+            ],
+            "title": "GeneratedImageThreadTurnMetadataRecord",
+            "type": "object"
+          },
+          {
+            "description": "Search occurrences and result links can span multiple entries for the same item.",
+            "properties": {
+              "links": {
+                "items": {
+                  "$ref": "#/definitions/v2/ThreadTurnSearchLink"
+                },
+                "type": "array"
+              },
+              "queries": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "query": {
+                "description": "The search action's singular query, carried only on the item's first record.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "webSearch"
+                ],
+                "title": "WebSearchThreadTurnMetadataRecordType",
+                "type": "string"
+              },
+              "viewedUrl": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "links",
+              "queries",
+              "type"
+            ],
+            "title": "WebSearchThreadTurnMetadataRecord",
+            "type": "object"
+          }
+        ]
+      },
+      "ThreadTurnMetadataResourceActivity": {
+        "enum": [
+          "read",
+          "created",
+          "updated"
+        ],
+        "type": "string"
+      },
+      "ThreadTurnProviderCredit": {
+        "properties": {
+          "accessMode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delayMinutes": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "icons": {
+            "items": {
+              "$ref": "#/definitions/v2/ThreadTurnProviderIcon"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "type": "object"
+      },
+      "ThreadTurnProviderIcon": {
+        "properties": {
+          "src": {
+            "type": "string"
+          },
+          "theme": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "src"
+        ],
+        "type": "object"
+      },
+      "ThreadTurnSearchLink": {
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "ThreadTurnToolCard": {
+        "oneOf": [
+          {
+            "properties": {
+              "activity": {
+                "$ref": "#/definitions/v2/ThreadTurnMetadataResourceActivity"
+              },
+              "pageId": {
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "page"
+                ],
+                "title": "PageThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "activity",
+              "pageId",
+              "type"
+            ],
+            "title": "PageThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "mimeType": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "drive"
+                ],
+                "title": "DriveThreadTurnToolCardType",
+                "type": "string"
+              },
+              "urls": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "type",
+              "urls"
+            ],
+            "title": "DriveThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "automation": {
+                "$ref": "#/definitions/v2/SiteAutomation"
+              },
+              "type": {
+                "enum": [
+                  "siteSchedule"
+                ],
+                "title": "SiteScheduleThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "automation",
+              "type"
+            ],
+            "title": "SiteScheduleThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "projectId": {
+                "description": "Argument fallback only. A result project ID belongs to the receipt.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "receipt": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/SiteReceipt"
+                  }
+                ],
+                "description": "Project and deployment fields in the originating tool's schema."
+              },
+              "type": {
+                "enum": [
+                  "site"
+                ],
+                "title": "SiteThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "receipt",
+              "type"
+            ],
+            "title": "SiteThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "computerUseChrome": {
+                "type": "boolean"
+              },
+              "pageUrl": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "surface": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ToolSurface"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Display fields from codex/toolSurface, with ordered WebMCP calls for this item."
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "browserTool"
+                ],
+                "title": "BrowserToolThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "computerUseChrome",
+              "type"
+            ],
+            "title": "BrowserToolThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "description": "Successful review before environment setup. Details remain on the source item.",
+            "properties": {
+              "type": {
+                "enum": [
+                  "environmentReview"
+                ],
+                "title": "EnvironmentReviewThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "EnvironmentReviewThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "clientThreadId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "hostId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "threadId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "createdTask"
+                ],
+                "title": "CreatedTaskThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "type"
+            ],
+            "title": "CreatedTaskThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "automationId": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "automationView"
+                ],
+                "title": "AutomationViewThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "automationId",
+              "type"
+            ],
+            "title": "AutomationViewThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "automationId": {
+                "type": "string"
+              },
+              "snapshot": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/AutomationSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "$ref": "#/definitions/v2/AutomationDeleteStatus"
+              },
+              "type": {
+                "enum": [
+                  "automationDelete"
+                ],
+                "title": "AutomationDeleteThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "automationId",
+              "status",
+              "type"
+            ],
+            "title": "AutomationDeleteThreadTurnToolCard",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "access": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "networkDomains": {
+                "description": "A missing domain list is distinct from an explicitly empty list.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "networkEnabled": {
+                "type": "boolean"
+              },
+              "repositories": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "secretNames": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "success": {
+                "type": "boolean"
+              },
+              "type": {
+                "enum": [
+                  "environmentSetup"
+                ],
+                "title": "EnvironmentSetupThreadTurnToolCardType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "access",
+              "name",
+              "networkEnabled",
+              "repositories",
+              "secretNames",
+              "success",
+              "type"
+            ],
+            "title": "EnvironmentSetupThreadTurnToolCard",
+            "type": "object"
+          }
+        ]
+      },
       "ThreadTurnsListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -28412,7 +30371,7 @@
                 "type": "null"
               }
             ],
-            "description": "How much item detail to include for each returned turn; defaults to summary."
+            "description": "How much item detail to include for each returned turn; defaults to summary. With experimental API enabled, summary turns can also carry saved metadata."
           },
           "limit": {
             "description": "Optional turn page size.",
@@ -28456,9 +30415,17 @@
           },
           "data": {
             "items": {
-              "$ref": "#/definitions/v2/Turn"
+              "$ref": "#/definitions/v2/ThreadTurnsListTurn"
             },
             "type": "array"
+          },
+          "itemsRevision": {
+            "default": null,
+            "description": "Opaque revision of the thread's persisted items. Available on `notLoaded` pages and eligible local experimental `summary` pages.\n\nTo reuse item pages across `thread/resume`, read this revision before fetching the items and again after both the item reads and resume finish. All three revisions, including the one returned by `thread/resume`, must be non-null and equal.\n\nThe same check permits reusing completed turns' summary items and saved records. Finish metadata continuations before the last read. Use fresh turn headers and cursors, and reuse records only for turns that remain completed. Require the same ordered turn IDs and output options.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "nextCursor": {
             "description": "Opaque cursor to pass to the next call to continue after the last turn. if None, there are no more turns to return.",
@@ -28472,6 +30439,88 @@
           "data"
         ],
         "title": "ThreadTurnsListResponse",
+        "type": "object"
+      },
+      "ThreadTurnsListTurn": {
+        "properties": {
+          "clientTurnId": {
+            "description": "Opaque identifier supplied by the caller when starting this turn, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "completedAt": {
+            "description": "Unix timestamp (in seconds) when the turn completed.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "durationMs": {
+            "description": "Duration between turn start and completion in milliseconds, if known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Error associated with a failed or interrupted turn."
+          },
+          "id": {
+            "description": "Identifier for this turn. Codex-generated turn IDs are UUIDv7.",
+            "type": "string"
+          },
+          "items": {
+            "description": "Thread items currently included in this turn payload.",
+            "items": {
+              "$ref": "#/definitions/v2/ThreadItem"
+            },
+            "type": "array"
+          },
+          "itemsView": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/TurnItemsView"
+              }
+            ],
+            "default": "full",
+            "description": "Describes how much of `items` has been loaded for this turn."
+          },
+          "rootTurnId": {
+            "description": "ID of the first turn in the chain of work that led to this turn. Pass this as `rootTurnId` when starting work on behalf of this turn. May be null in older history or a `review/start` response.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startedAt": {
+            "description": "Unix timestamp (in seconds) when the turn started.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/definitions/v2/TurnStatus"
+          }
+        },
+        "required": [
+          "id",
+          "items",
+          "status"
+        ],
         "type": "object"
       },
       "ThreadUnarchiveParams": {
@@ -28791,6 +30840,108 @@
           }
         ]
       },
+      "ToolSurface": {
+        "oneOf": [
+          {
+            "properties": {
+              "backend": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "browserFamily": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "browserId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "extensionInstanceId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "history": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/BrowserHistory"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "browserUse"
+                ],
+                "type": "string"
+              },
+              "openTabs": {
+                "items": {
+                  "$ref": "#/definitions/v2/BrowserTab"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "sessionEnded": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "webMcpCalls": {
+                "items": {
+                  "$ref": "#/definitions/v2/WebMcpCall"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "title": "BrowserUseToolSurface",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "app": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ComputerUseApp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "computerUse"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "title": "ComputerUseToolSurface",
+            "type": "object"
+          }
+        ]
+      },
       "ToolsV2": {
         "properties": {
           "web_search": {
@@ -28815,6 +30966,13 @@
       },
       "Turn": {
         "properties": {
+          "clientTurnId": {
+            "description": "Opaque identifier supplied by the caller when starting this turn, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "completedAt": {
             "description": "Unix timestamp (in seconds) when the turn completed.",
             "format": "int64",
@@ -29665,6 +31823,43 @@
         "title": "WarningNotification",
         "type": "object"
       },
+      "WebMcpCall": {
+        "properties": {
+          "hasDetails": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/definitions/v2/WebMcpCallKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sourceHostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "WebMcpCallKind": {
+        "enum": [
+          "listTools",
+          "invokeTool"
+        ],
+        "type": "string"
+      },
       "WebSearchAction": {
         "oneOf": [
           {
@@ -29810,14 +32005,6 @@
           "cached",
           "indexed",
           "live"
-        ],
-        "type": "string"
-      },
-      "WebSearchProvider": {
-        "description": "Provider preference selected by the resolved model catalog entry.",
-        "enum": [
-          "standalone",
-          "search_mcp"
         ],
         "type": "string"
       },

@@ -20,6 +20,7 @@ use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 
 use crate::TerminalRestoreGuard;
+use crate::app::DraftCommandCenter;
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::BottomPane;
@@ -49,6 +50,9 @@ const STARTUP_PASTE_NEWLINE_TIMEOUT: Duration = Duration::from_millis(120);
 #[path = "startup_draft_layout.rs"]
 mod layout;
 
+#[path = "startup_draft_handoff.rs"]
+mod handoff;
+
 #[path = "startup_draft_input.rs"]
 mod input;
 #[cfg(test)]
@@ -62,6 +66,7 @@ pub(crate) struct StartupScreen {
     pub(crate) welcome_motion: crate::motion::MotionMode,
     pub(crate) keymap: RuntimeKeymap,
     pub(crate) disable_paste_burst: bool,
+    pub(crate) max_conversation_width: Option<u16>,
 }
 
 /// Identifies the first interactive surface expected for the current invocation.
@@ -104,9 +109,11 @@ pub(crate) struct StartupDraft {
 
 /// Keeps terminal input responsive and carries one submission intent into the live session.
 pub(crate) struct StartupDraftPump {
+    pub(crate) command_center: Option<DraftCommandCenter>,
     header: Box<dyn HistoryCell>,
     pub(crate) blossom: std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
     motion: crate::motion::MotionMode,
+    max_conversation_width: Option<u16>,
     bottom_pane: BottomPane,
     events: Pin<Box<dyn Stream<Item = TuiEvent> + Send>>,
     app_event_rx: UnboundedReceiver<AppEvent>,
@@ -137,17 +144,18 @@ impl StartupDraft {
             initialized_terminal.stderr_guard,
         );
         terminal_restore_guard.events = Some(tui.event_broker.clone());
-        tui.terminal_app_over_ssh = initialized_terminal.terminal_app_over_ssh;
-        tui.herdr_kitty_graphics = initialized_terminal.herdr_kitty_graphics;
+        tui.prefer_inline_screen = initialized_terminal.prefer_inline_screen;
+        tui.probed_kitty_graphics = initialized_terminal.probed_kitty_graphics;
         tui.set_alt_screen_enabled(screen.use_alt_screen);
         let mut pump = StartupDraftPump::new(&tui, initial_screen, session_action);
         pump.motion = screen.welcome_motion;
+        pump.max_conversation_width = screen.max_conversation_width;
         pump.bottom_pane
             .set_status_line_enabled(screen.status_line_enabled);
         pump.bottom_pane.set_keymap_bindings(&screen.keymap);
         pump.bottom_pane
             .set_disable_paste_burst(screen.disable_paste_burst);
-        pump.key_chords = screen.keymap.chords;
+        pump.key_chords = screen.keymap.chords.clone();
         let mut draft = Self {
             tui,
             terminal_restore_guard,
@@ -209,9 +217,11 @@ impl StartupDraftPump {
         }
         let header = startup_session_header(/*cwd*/ None);
         Self {
+            command_center: None,
             header,
             blossom: std::cell::RefCell::new(blossom),
             motion: crate::system_motion::mode(),
+            max_conversation_width: None,
             bottom_pane: startup_draft_bottom_pane(
                 AppEventSender::new(app_event_tx),
                 tui.frame_requester(),
@@ -226,16 +236,22 @@ impl StartupDraftPump {
             configured_cwd: None,
             submission_pending: false,
             key_chord_matcher: Default::default(),
-            key_chords: RuntimeKeymap::defaults().chords,
+            key_chords: RuntimeKeymap::defaults().chords.clone(),
         }
     }
 
-    pub(crate) fn for_new_session(tui: &Tui, settings: &LocalSettings, cwd: &Path) -> Self {
+    pub(crate) fn for_new_session(
+        tui: &Tui,
+        settings: &LocalSettings,
+        cwd: &Path,
+        command_center: Option<DraftCommandCenter>,
+    ) -> Self {
         let mut draft = Self::new(
             tui,
             StartupDraftInitialScreen::Composer,
             StartupDraftSessionAction::NewWhileRunning,
         );
+        draft.command_center = command_center;
         draft.apply_settings(settings, cwd);
         draft
     }
@@ -271,6 +287,9 @@ impl StartupDraftPump {
         opened_new_session: bool,
     ) {
         if !opened_new_session {
+            if let Some(center) = &mut self.command_center {
+                center.cancel_start();
+            }
             self.bottom_pane.set_footer_hint_override(Some(vec![(
                 "New conversation did not open".into(),
                 "draft kept".into(),
@@ -323,6 +342,10 @@ impl StartupDraftPump {
             self.cancel_submission();
         }
         self.configured_cwd = Some(cwd.to_path_buf());
+        if let Some(center) = &mut self.command_center {
+            center.set_starting_directory(cwd);
+        }
+        self.max_conversation_width = local_settings.tui.max_conversation_width;
         self.motion = crate::motion::MotionMode::from_animations_enabled(
             local_settings.tui.animations && local_settings.tui.effects.welcome,
         );
@@ -345,7 +368,7 @@ impl StartupDraftPump {
             }
             self.bottom_pane.set_keymap_bindings(&keymap);
             self.key_chord_matcher.cancel();
-            self.key_chords = keymap.chords;
+            self.key_chords = keymap.chords.clone();
         }
     }
 
@@ -539,12 +562,17 @@ impl StartupDraftPump {
         } else {
             startup_draft_renderable(&self.header, &self.bottom_pane, self.session_action)
         };
+        // Paint the startup conversation at the same width as the live one,
+        // without shrinking the terminal viewport.
+        let width = screen_size
+            .width
+            .min(self.max_conversation_width.unwrap_or(screen_size.width));
         let desired_height = if owned {
             screen_size.height
         } else {
-            renderable.desired_height(screen_size.width)
+            renderable.desired_height(width)
         };
-        let hud = self
+        let mut hud = self
             .key_chord_matcher
             .visible_pending(&tui.frame_requester())
             .and_then(|pending| {
@@ -558,8 +586,16 @@ impl StartupDraftPump {
                             && self.bottom_pane.is_safe_startup_editor_key(key)
                 })
             });
+        let dock = self.command_center.as_ref().filter(|_| owned);
+        if let (Some(center), Some(hud)) = (dock, &mut hud) {
+            hud.viewport = center.areas(screen_size.into()).map(|(_, chat)| chat);
+        }
         tui.draw_with_resize_reflow(desired_height, screen_size, hud, |frame| {
-            let area = frame.area();
+            let mut area = frame.area();
+            if let Some(center) = dock {
+                area = center.paint(frame);
+            }
+            area.width = area.width.min(width);
             renderable.render(area, frame.buffer);
             if let Some((x, y)) = renderable.cursor_pos(area) {
                 frame.set_cursor_style(renderable.cursor_style(area));

@@ -4,10 +4,11 @@
 //! their reserved rows belong to layout. The terminal retains visible placements and any local
 //! transport files until those placements change.
 
+pub(crate) mod background;
 pub(crate) mod composer;
+pub(crate) mod local;
 
 use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -19,6 +20,7 @@ use image::ImageFormat;
 use image::RgbaImage;
 use ratatui::layout::Rect;
 
+use crate::image_decode::Preview;
 use crate::pets::ImageProtocol;
 use crate::pets::KittyPlacement;
 
@@ -56,6 +58,8 @@ impl PartialEq for ImagePlacement {
 
 pub(crate) struct TranscriptImage {
     pub(crate) protocol: ImageProtocol,
+    /// The terminal determines placement stability even when we override the upload protocol.
+    pub(crate) survives_history_insertion: bool,
     pub(crate) columns: u16,
     pub(crate) rows: u16,
     pub(crate) pixels: RgbaImage,
@@ -63,79 +67,86 @@ pub(crate) struct TranscriptImage {
     pub(crate) cell_height: u32,
 }
 
-pub(crate) fn terminal_cell_size() -> Option<(u32, u32)> {
-    crossterm::terminal::window_size()
-        .ok()
-        .filter(|size| size.columns > 0 && size.rows > 0 && size.width > 0 && size.height > 0)
-        .map(|size| {
-            (
-                u32::from(size.width / size.columns).max(1),
-                u32::from(size.height / size.rows).max(1),
-            )
-        })
-}
-
 /// Generated output is larger than an image shown as a tool detail.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewKind {
     Inspected,
     Generated,
+    Inline,
 }
 
 impl TranscriptImage {
-    fn load_pixels(path: &Path, max_width: u32, max_height: u32) -> Option<RgbaImage> {
-        if max_width == 0 || max_height == 0 {
-            return None;
-        }
-        let image = Self::decode(path)?;
-        Some(
-            image
-                .thumbnail(max_width.min(image.width()), max_height.min(image.height()))
-                .to_rgba8(),
-        )
+    pub(crate) fn fits(&self, available_columns: u16, cell_size: Option<(u32, u32)>) -> bool {
+        self.columns <= available_columns
+            && (self.protocol != ImageProtocol::Sixel
+                || cell_size == Some((self.cell_width, self.cell_height)))
     }
+}
 
-    fn decode(path: &Path) -> Option<DynamicImage> {
-        let metadata = path.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
-            return None;
-        }
-        let reader = image::ImageReader::open(path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?;
-        // The reader checks the decoded size before allocating the raster. Keep normal
-        // screenshots usable, but never allocate hundreds of MB for an optional thumbnail.
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(32 * 1024 * 1024);
-        crate::image_decode::decode_oriented(reader, limits).ok()
-    }
+/// Cache the largest useful terminal rendition of a tool result. On a narrow
+/// resize, refit its content without the terminal padding or another file read.
+pub(crate) struct PreparedImage {
+    pub(crate) image: Arc<TranscriptImage>,
+    source_size: (u32, u32),
+    content_size: (u32, u32),
+}
 
-    pub(crate) fn load(
-        path: &Path,
-        width: u16,
+impl PreparedImage {
+    pub(crate) fn load_for_cells(
+        file: &local::ImageFile,
+        columns: u16,
         protocol: ImageProtocol,
         kind: PreviewKind,
+        cell_size: Option<(u32, u32)>,
     ) -> Option<Self> {
-        let columns = width.saturating_sub(2);
+        if columns == 0 || (protocol == ImageProtocol::Sixel && cell_size.is_none()) {
+            return None;
+        }
+        let source = file.read()?;
+        Self::fit_for_cells(&source, columns, protocol, kind, cell_size)
+    }
+
+    pub(crate) fn fit_for_cells(
+        preview: &Preview,
+        columns: u16,
+        protocol: ImageProtocol,
+        kind: PreviewKind,
+        cell_size: Option<(u32, u32)>,
+    ) -> Option<Self> {
         if columns == 0 {
             return None;
         }
         // Sixel paints physical pixels. Guessing could paint outside the reserved rows.
         let (cell_width, cell_height) = match protocol {
-            ImageProtocol::Sixel => terminal_cell_size()?,
+            ImageProtocol::Sixel => cell_size?,
             ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => match kind {
                 PreviewKind::Inspected => (8, 16),
-                PreviewKind::Generated => terminal_cell_size().unwrap_or((8, 16)),
+                PreviewKind::Generated | PreviewKind::Inline => cell_size.unwrap_or((8, 16)),
             },
         };
-        let image = Self::decode(path)?;
-        // Keep the current Sixel encoding and tmux placeholder budgets.
+        let (width, height) = preview.size;
         let (columns, max_width, max_height) = match (protocol, kind) {
-            (ImageProtocol::Sixel, _) => (columns.min(48), 160, 80.min(6 * cell_height)),
+            (ImageProtocol::Sixel, PreviewKind::Generated | PreviewKind::Inline) => {
+                // Fit the original 160 x 80 pixel budget to the source aspect ratio.
+                // The encoder scans each six-row band once per active color, so
+                // also bound width times band count (including a partial last band).
+                const PIXELS: u32 = 160 * 80;
+                const BAND_COLUMNS: u32 = 160 * 80_u32.div_ceil(6);
+                let height_at_budget =
+                    (u64::from(PIXELS) * u64::from(height) / u64::from(width)).isqrt() as u32;
+                let height = height_at_budget
+                    .clamp(1, 80)
+                    .min(height)
+                    .min(6 * cell_height);
+                let width = (PIXELS / height).min(BAND_COLUMNS / height.div_ceil(6));
+                (columns.min(48), width, height)
+            }
+            (ImageProtocol::Sixel, PreviewKind::Inspected) => {
+                (columns.min(48), 160, 80.min(6 * cell_height))
+            }
             (_, PreviewKind::Inspected) => (columns.min(48), 384, 6 * cell_height),
-            (_, PreviewKind::Generated) => {
-                let ratio = f64::from(image.width()) / f64::from(image.height());
+            (_, PreviewKind::Generated | PreviewKind::Inline) => {
+                let ratio = f64::from(width) / f64::from(height);
                 let max_width = if ratio >= 2.0 {
                     768
                 } else if ratio >= 1.01 {
@@ -143,7 +154,7 @@ impl TranscriptImage {
                 } else {
                     400
                 };
-                let max_height = if crate::tui::tmux_fullscreen_image_base().is_some() {
+                let max_height = if crate::tui::fullscreen_virtual_image_base().is_some() {
                     6 * cell_height
                 } else {
                     400
@@ -151,20 +162,50 @@ impl TranscriptImage {
                 (columns, max_width, max_height)
             }
         };
-        let max_width = (u32::from(columns) * cell_width).min(max_width);
-        let pixels = image
-            .thumbnail(max_width.min(image.width()), max_height.min(image.height()))
-            .to_rgba8();
-        Some(Self {
+        let max_width = u32::from(columns).saturating_mul(cell_width).min(max_width);
+        let max_height = max_height.min(crate::image_decode::MAX_PREVIEW_EDGE);
+        let mut pixels = preview.thumbnail(max_width, max_height).into_rgba8();
+        let content_size = pixels.dimensions();
+        if kind != PreviewKind::Inspected && protocol != ImageProtocol::Sixel {
+            pixels = pad_to_cells(pixels, cell_width, cell_height);
+        }
+        let image = Arc::new(TranscriptImage {
             protocol,
+            survives_history_insertion: protocol.survives_history_insertion(),
             columns: pixels.width().div_ceil(cell_width) as u16,
             rows: pixels.height().div_ceil(cell_height) as u16,
             pixels,
             cell_width,
             cell_height,
+        });
+        Some(Self {
+            image,
+            content_size,
+            source_size: preview.size,
         })
     }
 
+    pub(crate) fn for_columns(
+        &self,
+        columns: u16,
+        kind: PreviewKind,
+    ) -> Option<Arc<TranscriptImage>> {
+        let image = &self.image;
+        if columns >= image.columns {
+            return Some(Arc::clone(image));
+        }
+        let (width, height) = self.content_size;
+        let pixels = image::imageops::crop_imm(&image.pixels, 0, 0, width, height).to_image();
+        let preview = Preview {
+            image: DynamicImage::ImageRgba8(pixels),
+            size: self.source_size,
+        };
+        let cells = Some((image.cell_width, image.cell_height));
+        Self::fit_for_cells(&preview, columns, image.protocol, kind, cells).map(|p| p.image)
+    }
+}
+
+impl TranscriptImage {
     /// Draw only the visible vertical slice, never covering the prompt header or composer.
     pub(crate) fn draw(
         &self,
@@ -197,17 +238,28 @@ impl TranscriptImage {
         // terminal below are fatal; the existing text entry remains usable without its preview.
         let payload = (|| -> Result<_> {
             Ok(match self.protocol {
-                ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => {
+                ImageProtocol::Kitty => {
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    DynamicImage::ImageRgba8(cropped).write_to(&mut png, ImageFormat::Png)?;
+                    crate::pets::kitty_transmit_png_bytes(
+                        png.get_ref(),
+                        self.columns,
+                        area.height,
+                        placement,
+                    )?
+                    .into_bytes()
+                }
+                ImageProtocol::KittyLocalFile => {
                     let mut png = tempfile::Builder::new().suffix(".png").tempfile()?;
                     DynamicImage::ImageRgba8(cropped).write_to(&mut png, ImageFormat::Png)?;
                     png.flush()?;
-                    let transmit = if self.protocol == ImageProtocol::KittyLocalFile {
-                        crate::pets::kitty_transmit_png_file_with_id
-                    } else {
-                        crate::pets::kitty_transmit_png_with_id
-                    };
-                    let command = transmit(png.path(), self.columns, area.height, placement)?;
-                    file = (self.protocol == ImageProtocol::KittyLocalFile).then_some(png);
+                    let command = crate::pets::kitty_transmit_png_file_with_id(
+                        png.path(),
+                        self.columns,
+                        area.height,
+                        placement,
+                    )?;
+                    file = Some(png);
                     command.into_bytes()
                 }
                 ImageProtocol::Sixel => {
@@ -224,3 +276,22 @@ impl TranscriptImage {
         Ok(file)
     }
 }
+
+/// Kitty stretches a placement to whole cells. Fill the last partial cells
+/// with transparency so the fitted pixels keep their scale even when clipped.
+fn pad_to_cells(pixels: RgbaImage, cell_width: u32, cell_height: u32) -> RgbaImage {
+    let width = pixels.width().next_multiple_of(cell_width);
+    let height = pixels.height().next_multiple_of(cell_height);
+    // Bound the allocation even for implausible terminal-reported cell sizes.
+    if pixels.dimensions() == (width, height) || u64::from(width) * u64::from(height) > 1024 * 1024
+    {
+        return pixels;
+    }
+    let mut canvas = RgbaImage::new(width, height);
+    image::imageops::replace(&mut canvas, &pixels, /*x*/ 0, /*y*/ 0);
+    canvas
+}
+
+#[cfg(test)]
+#[path = "transcript_image_tests.rs"]
+mod tests;

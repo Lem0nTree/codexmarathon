@@ -41,7 +41,7 @@ use std::time::Duration;
 use test_case::test_case;
 use wiremock::ResponseTemplate;
 
-fn override_builder() -> TestCodexBuilder {
+pub(super) fn override_builder() -> TestCodexBuilder {
     test_codex()
         .with_model_info_override("gpt-5.4", |model| {
             model.use_responses_lite = true;
@@ -60,7 +60,7 @@ fn effort_updates(request: &ResponsesRequest) -> Vec<Value> {
         .collect()
 }
 
-fn effort_update(effort: ReasoningEffort) -> Value {
+pub(super) fn effort_update(effort: ReasoningEffort) -> Value {
     serde_json::json!({
         "type": "configuration_update",
         "reasoning": {"effort": effort},

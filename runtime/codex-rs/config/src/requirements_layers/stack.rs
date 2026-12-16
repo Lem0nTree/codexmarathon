@@ -87,7 +87,13 @@ impl From<RequirementsCompositionError> for io::Error {
 pub fn compose_requirements(
     layers: impl IntoIterator<Item = RequirementsLayerEntry>,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
-    compose_requirements_with_hostname_resolver(layers, crate::host_name)
+    compose_requirements_with_hostname_resolver(
+        layers,
+        /*resolution*/ None,
+        /*bootstrap*/ false,
+        crate::host_name,
+        HookDirectoryField::current_platform(),
+    )
 }
 
 /// Composes requirements using an explicitly supplied execution-host hostname.
@@ -96,8 +102,10 @@ pub fn compose_requirements_for_hostname(
     hostname: Option<&str>,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
     let hostname = hostname.map(str::to_string);
-    compose_requirements_with_hostname_resolver_and_hook_directory(
+    compose_requirements_with_hostname_resolver(
         layers,
+        /*resolution*/ None,
+        /*bootstrap*/ false,
         move || hostname.clone(),
         HookDirectoryField::current_platform(),
     )
@@ -110,26 +118,32 @@ pub(super) fn compose_requirements_for_hostname_and_hook_directory(
     hook_directory_field: HookDirectoryField,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
     let hostname = hostname.map(str::to_string);
-    compose_requirements_with_hostname_resolver_and_hook_directory(
+    compose_requirements_with_hostname_resolver(
         layers,
+        /*resolution*/ None,
+        /*bootstrap*/ false,
         move || hostname.clone(),
         hook_directory_field,
     )
 }
 
-fn compose_requirements_with_hostname_resolver(
+pub(crate) fn compose_requirements_with_config_server(
     layers: impl IntoIterator<Item = RequirementsLayerEntry>,
-    hostname_resolver: impl Fn() -> Option<String>,
+    applied: Option<&crate::BundleConfigServer>,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
-    compose_requirements_with_hostname_resolver_and_hook_directory(
+    compose_requirements_with_hostname_resolver(
         layers,
-        hostname_resolver,
+        applied.and_then(crate::BundleConfigServer::resolution),
+        applied.is_none(),
+        crate::host_name,
         HookDirectoryField::current_platform(),
     )
 }
 
-fn compose_requirements_with_hostname_resolver_and_hook_directory(
+fn compose_requirements_with_hostname_resolver(
     layers: impl IntoIterator<Item = RequirementsLayerEntry>,
+    resolution: Option<&crate::ConfigServerResolution>,
+    bootstrap: bool,
     hostname_resolver: impl Fn() -> Option<String>,
     hook_directory_field: HookDirectoryField,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
@@ -141,7 +155,7 @@ fn compose_requirements_with_hostname_resolver_and_hook_directory(
     for layer in layers {
         stack.add_layer(layer, &cached_hostname_resolver)?;
     }
-    stack.compose()
+    stack.compose(resolution, bootstrap)
 }
 
 struct RequirementsLayerStack {
@@ -171,12 +185,15 @@ impl RequirementsLayerStack {
 
     fn compose(
         self,
+        resolution: Option<&crate::ConfigServerResolution>,
+        bootstrap: bool,
     ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
         let Self {
             mut layers,
             hook_directory_field,
         } = self;
 
+        let gateway = super::gateway::expand(&mut layers, resolution)?;
         let network = super::network::compose(&mut layers)?;
         let mut merged_toml = TomlValue::Table(toml::map::Map::new());
         for layer in &layers {
@@ -195,8 +212,25 @@ impl RequirementsLayerStack {
                     message: err.to_string(),
                 }
             })?;
+        let mdm_routes_chatgpt = matches!(
+            gateway,
+            Some(RequirementSource::MdmManagedPreferences { .. })
+        ) && requirements.manages_chatgpt_route();
         let mut output = ConfigRequirementsWithSources::default();
         populate_merged_regular_fields_with_sources(&mut output, requirements, &layers);
+        if let Some(source) = gateway {
+            // A lower local requirement cannot supply the endpoint for an approved ChatGPT route.
+            if mdm_routes_chatgpt
+                && output
+                    .chatgpt_base_url
+                    .as_ref()
+                    .is_some_and(|url| url.source != source)
+            {
+                output.chatgpt_base_url = None;
+            }
+            super::gateway::include_gateway(&mut output, source, bootstrap)?;
+            output.gateway_enrolled = true;
+        }
         output.permissions_network = network;
 
         // Merge OTEL requirements so higher-priority exact values replace
@@ -264,6 +298,7 @@ fn populate_merged_regular_fields_with_sources(
     // Destructure without `..` so every new requirements field must choose
     // whether it belongs in the regular TOML merge path or in a special merger.
     let ConfigRequirementsToml {
+        gateway: _,
         config_server,
         allowed_login_methods,
         allowed_chatgpt_workspaces,
@@ -274,6 +309,7 @@ fn populate_merged_regular_fields_with_sources(
         log_dir,
         model_catalog_json,
         model_provider,
+        allowed_model_providers,
         model_providers,
         check_for_update_on_startup,
         allow_login_shell,
@@ -288,6 +324,7 @@ fn populate_merged_regular_fields_with_sources(
         allow_managed_hooks_only,
         allow_browser_and_computer_use,
         allow_appshots,
+        allow_local,
         allow_remote_control,
         computer_use,
         browser_use,
@@ -325,6 +362,7 @@ fn populate_merged_regular_fields_with_sources(
     set_sourced!(log_dir, &["log_dir"]);
     set_sourced!(model_catalog_json, &["model_catalog_json"]);
     set_sourced!(model_provider, &["model_provider"]);
+    set_sourced!(allowed_model_providers, &["allowed_model_providers"]);
     set_sourced!(model_providers, &["model_providers"]);
     set_sourced!(
         check_for_update_on_startup,
@@ -350,6 +388,7 @@ fn populate_merged_regular_fields_with_sources(
         &["allow_browser_and_computer_use"]
     );
     set_sourced!(allow_appshots, &["allow_appshots"]);
+    set_sourced!(allow_local, &["allow_local"]);
     set_sourced!(allow_remote_control, &["allow_remote_control"]);
     set_sourced!(auto_review, &["auto_review"]);
     set_sourced!(computer_use, &["computer_use"]);

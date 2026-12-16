@@ -23,20 +23,26 @@ use retained_instructions::RetainedUserInstructionsSection;
 use sender_user_messages::SenderUserMessagesSection;
 use transcript::ConversationTranscriptSection;
 
+mod audio_transcripts;
 mod native_tool_call;
+mod subagent_reply;
+pub use subagent_reply::is_encrypted_subagent_reply;
+pub use subagent_reply::subagent_reply_output;
 
 pub use action::ActionPresentation;
 pub use action::EnclosingCall;
 pub use action::PlannedAction;
 pub use action::PlannedActionKind;
 pub use action::action_for_review;
+pub use audio_transcripts::AudioTranscript;
+pub use authorization::CachedApprovalContext;
+pub use authorization::GuardianAuthorizationVersion;
 pub use authorization::GuardianRootMessage;
 pub use authorization::RootConversationContent;
 pub use preparation::root::RootAssistantCandidate;
 pub use preparation::root::RootAssistantContent;
 pub use preparation::root::RootConversationCandidates;
 pub use preparation::root::RootConversationInput;
-pub use preparation::root::RootConversationSource;
 pub use preparation::root::RootDeliveredMessage;
 pub use preparation::root::RootMessageCandidate;
 pub use preparation::root::RootRetainedAssistant;
@@ -49,6 +55,7 @@ pub use entry::TranscriptContent;
 pub use history::TranscriptHistory;
 pub use transcript::ConversationTranscriptConfig;
 pub use transcript::ConversationTranscriptOptions;
+pub use transcript::MANUAL_APPROVAL_CONTENT_KIND;
 pub use transcript::MANUAL_APPROVAL_DEVELOPER_PREFIX;
 pub use transcript::TranscriptEntryLimits;
 pub use transcript::TranscriptRetentionConfig;
@@ -81,6 +88,7 @@ pub(crate) use enforcement::Retention;
 mod budget;
 mod composition;
 mod cursor;
+mod developer;
 pub use budget::DEFAULT_MAX_INPUT_TOKENS;
 pub use budget::ElasticBudgetConfig;
 pub use budget::ElasticSection;
@@ -93,6 +101,7 @@ pub use budget::SECTION_COST_BOUNDARIES;
 pub use budget::SECTION_COST_METRIC;
 pub use budget::SectionCost;
 pub use budget::effective_input_token_limit;
+pub use budget::elastic_sender_text_entry_bytes;
 pub use budget::estimate_input_tokens;
 pub use budget::estimate_input_tokens_from_serialized_len;
 pub use budget::request_token_bucket;
@@ -115,8 +124,9 @@ pub use preparation::prepare_context;
 pub use preparation::prepare_sync_context_with_facts;
 pub use preparation::prepare_sync_delivery;
 pub use preparation::prepare_sync_images;
+pub use preparation::root::PreparedRootCandidates;
 pub use preparation::root::PreparedRootContext;
-pub use preparation::root::prepare_root_context;
+pub use preparation::root::prepare_root_candidates;
 mod authorization;
 mod entry;
 mod history;
@@ -143,6 +153,7 @@ pub use reviews::PreviousReviews;
 pub use reviews::RenderedReviewEvidence;
 pub use reviews::ReviewEvidence;
 pub use reviews::render_review_evidence;
+pub use truncation::TruncatedBytes;
 pub use truncation::TruncationObservation;
 mod section;
 pub use permissions::PermissionContext;
@@ -195,7 +206,7 @@ pub struct SectionInput<'a> {
     pub history: &'a dyn SectionHistory,
     /// Evidence sources and request-time entry limits.
     pub transcript: &'a ConversationTranscriptConfig,
-    /// Supplied by the sync host when selected exec results have a configured budget.
+    /// Supplied by the host when selected exec results have a configured budget.
     pub is_selected_exec_output: Option<&'a SelectedExecOutputPredicate<'a>>,
     /// Bounded root evidence resolved by the host; empty when not applicable.
     pub root_conversation: &'a [GuardianRootMessage],
@@ -219,6 +230,13 @@ pub struct SectionInput<'a> {
     pub node_repl: Option<&'a NodeReplContext<'a>>,
 }
 
+/// One response item with its retained provenance and host-owned metadata.
+pub type SectionHistoryItem<'a> = (
+    &'a ResponseItem,
+    Option<&'a codex_history::RetainedSource>,
+    Option<&'a codex_history::CodexHarnessMetadata>,
+);
+
 /// Supplies repeatable, zero-copy access to a host-owned conversation snapshot.
 ///
 /// Implementations return a fresh iterator for every call so independently
@@ -230,11 +248,19 @@ pub trait SectionHistory: Send + Sync {
 
     /// Original source metadata stays attached to the exact unshortened history item.
     /// Legacy providers cannot establish completeness from a message ID alone.
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
-        Box::new(self.items().map(|item| (item, None)))
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
+        Box::new(self.items().map(|item| (item, None, None)))
+    }
+
+    /// Returns an item's completed audio transcripts in recording order. The host makes
+    /// them available with the item before its first review and keeps them stable for
+    /// subsequent reviews in the same history generation.
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        _item: &'a ResponseItem,
+        _metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        Box::new(std::iter::empty())
     }
 
     /// Bounded host-owned facts from the same snapshot as the current items.
@@ -301,8 +327,8 @@ pub trait SectionContributor: Send + Sync {
 pub enum SectionError {
     /// One native message or tool-call ID identifies different evidence.
     ConflictingNativeMessage,
-    /// Configured reservations must neither overcommit nor underfill the nominal budget.
-    SectionMinimumTotalMismatch { total: u128 },
+    /// Configured reservations exceed the nominal budget.
+    SectionMinimumTotalExceeded { total: u128 },
     /// Evidence required by this contributor for the current input is missing.
     MissingRequiredEvidence { section: &'static str },
     /// A section cannot be delivered by the requested consumer.
@@ -314,9 +340,9 @@ pub enum SectionError {
 impl std::fmt::Display for SectionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SectionMinimumTotalMismatch { total } => write!(
+            Self::SectionMinimumTotalExceeded { total } => write!(
                 formatter,
-                "elastic section minimums must sum to DEFAULT_MAX_INPUT_TOKENS ({DEFAULT_MAX_INPUT_TOKENS}), got {total}"
+                "elastic section minimums total {total} tokens, exceeding the limit of {DEFAULT_MAX_INPUT_TOKENS}"
             ),
             Self::ConflictingNativeMessage => {
                 formatter.write_str("conflicting native messages or tool calls share an ID")

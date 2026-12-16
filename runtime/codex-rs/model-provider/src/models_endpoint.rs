@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
@@ -27,6 +28,7 @@ use codex_login::default_client::create_client_for_route_async;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_models_manager::CatalogLookupPurpose;
 use codex_models_manager::ModelCatalogOriginator;
 use codex_models_manager::manager::ModelsEndpointClient;
 use codex_models_manager::manager::ModelsEndpointFuture;
@@ -50,23 +52,60 @@ const MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 const MODELS_ENDPOINT: &str = "/models";
 const FEDRAMP_CODEX_BASE_URL: &str = "https://gov.chatgpt.com/backend-api/codex";
 
-// Catalog requests use the model provider's credentials. Before enabling a fetch
-// with gateway OAuth alone, check that the catalog URL has the same origin as the gateway.
+fn catalog_dispatch_target(request_url: &str) -> &'static str {
+    CatalogLookupPurpose::dispatch_target(|expected| {
+        let (Ok(expected), Ok(request)) = (url::Url::parse(expected), url::Url::parse(request_url))
+        else {
+            return false;
+        };
+        if expected[..url::Position::AfterPath] != request[..url::Position::AfterPath] {
+            return false;
+        }
+        if expected.query().is_none() {
+            return true;
+        }
+        let mut values_by_key = HashMap::<_, (Vec<_>, Vec<_>)>::new();
+        for (key, value) in expected.query_pairs() {
+            let (configured, _) = values_by_key.entry(key).or_default();
+            configured.push(value);
+        }
+        for (key, value) in request.query_pairs() {
+            if let Some((_, sent)) = values_by_key.get_mut(&key) {
+                sent.push(value);
+            }
+        }
+        values_by_key
+            .values()
+            .all(|(configured, sent)| match configured.as_slice() {
+                // The builder can append the same provider parameter or client_version again.
+                [value] => !sent.is_empty() && sent.iter().all(|sent_value| sent_value == value),
+                _ => sent == configured,
+            })
+    })
+}
+
+// Only probe routes owned by the configured gateway. An explicit URL on another
+// origin keeps its existing auth rules; automatic discovery must not widen token delivery.
 fn supports_gateway_catalog(info: &ModelProviderInfo) -> bool {
-    if info.is_openai() || info.gateway_oauth.is_none() {
+    if info.is_openai() {
         return false;
     }
-    let (Some(base), Some(catalog)) = (info.base_url.as_deref(), info.model_catalog_url.as_deref())
+    let Some(base) = info
+        .base_url
+        .as_deref()
+        .and_then(|url| codex_http_client::validate_endpoint_url(url, "base_url").ok())
     else {
         return false;
     };
-    match (
-        codex_http_client::validate_endpoint_url(base, "base_url"),
-        codex_http_client::validate_endpoint_url(catalog, "model_catalog_url"),
-    ) {
-        (Ok(base), Ok(catalog)) => base.origin() == catalog.origin(),
-        _ => false,
+    match info.model_catalog_url.as_deref() {
+        Some(url) => codex_http_client::validate_endpoint_url(url, "model_catalog_url")
+            .is_ok_and(|url| url.origin() == base.origin()),
+        None => base.scheme() == "https" && base.query().is_none(),
     }
+}
+
+fn is_provider_catalog(info: &ModelProviderInfo) -> bool {
+    info.model_catalog_url.is_some() || supports_gateway_catalog(info)
 }
 
 /// Provider-owned OpenAI-compatible `/models` endpoint.
@@ -91,11 +130,13 @@ impl OpenAiModelsEndpoint {
         {
             *manager = manager.without_interactive_login();
         }
-        let redirect_policy = if provider_info.model_catalog_url.is_some()
+        let redirect_policy = if is_provider_catalog(&provider_info)
+            // Reject redirects for exported gateway tokens and explicitly forwarded OpenAI
+            // credentials so a custom auth header can't travel beyond the configured gateway.
             || provider_info
                 .gateway_oauth
                 .as_ref()
-                .is_some_and(GatewayOAuthConfig::uses_credential_export)
+                .is_some_and(GatewayOAuthConfig::rejects_redirects)
         {
             ClientRedirectPolicy::Reject
         } else {
@@ -227,8 +268,10 @@ impl OpenAiModelsEndpoint {
         } else {
             None
         };
+        let provider_catalog = is_provider_catalog(&self.provider_info);
         let request_telemetry: Arc<dyn RequestTelemetry> = Arc::new(ModelsRequestTelemetry {
-            include_response_debug: self.provider_info.model_catalog_url.is_none(),
+            target: catalog_dispatch_target(&request_url),
+            include_response_debug: !provider_catalog,
             auth_mode: auth_mode.map(|mode| TelemetryAuthMode::from(mode).to_string()),
             auth_header_attached: auth_telemetry.attached,
             auth_header_name: auth_telemetry.name,
@@ -246,11 +289,12 @@ impl OpenAiModelsEndpoint {
                 .list_models(
                     request_url,
                     HeaderMap::new(),
-                    /*response_body_limit_bytes*/ None,
+                    (provider_catalog && self.provider_info.model_catalog_url.is_none())
+                        .then_some(1024 * 1024),
                 )
                 .await
                 .map_err(|mut error| {
-                    if self.provider_info.model_catalog_url.is_some()
+                    if provider_catalog
                         && let codex_api::ApiError::Transport(TransportError::Http {
                             url,
                             headers,
@@ -266,7 +310,7 @@ impl OpenAiModelsEndpoint {
                     map_api_error(error)
                 })
         }?;
-        if self.provider_info.model_catalog_url.is_some() {
+        if provider_catalog {
             let mut slugs = HashSet::new();
             if models
                 .iter()
@@ -315,7 +359,7 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
     }
 
     fn supports_api_key_models(&self) -> bool {
-        self.provider_info.model_catalog_url.is_some()
+        is_provider_catalog(&self.provider_info)
             || (self.provider_info.is_openai() && self.provider_info.base_url.is_none())
     }
 
@@ -340,6 +384,14 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
             .as_ref()
             .and_then(|manager| manager.auth_cached());
         crate::models_identity::identity(&self.provider_info, auth.as_ref()).ok()
+    }
+
+    fn auth_requires_resolution(&self) -> bool {
+        self.has_command_auth()
+            || self
+                .auth_manager
+                .as_ref()
+                .is_some_and(|auth| auth.needs_proactive_refresh())
     }
 
     fn has_command_auth(&self) -> bool {
@@ -408,6 +460,7 @@ impl ModelsTransportBuilder for RouteAwareModelsTransportBuilder {
 
 #[derive(Clone)]
 struct ModelsRequestTelemetry {
+    target: &'static str,
     include_response_debug: bool,
     auth_mode: Option<String>,
     auth_header_attached: bool,
@@ -417,6 +470,19 @@ struct ModelsRequestTelemetry {
 }
 
 impl RequestTelemetry for ModelsRequestTelemetry {
+    fn on_dispatch(&self) {
+        if let Some(metrics) = codex_otel::global() {
+            let _ = metrics.counter(
+                "codex.remote_models.http_get_attempt",
+                /*inc*/ 1,
+                &[
+                    ("purpose", CatalogLookupPurpose::current().as_str()),
+                    ("catalog_target", self.target),
+                ],
+            );
+        }
+    }
+
     fn on_request(
         &self,
         attempt: u64,

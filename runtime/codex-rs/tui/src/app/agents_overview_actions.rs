@@ -8,6 +8,7 @@ use crate::app_event::AgentsOverviewAction;
 use crate::app_event::AppEvent;
 use crate::app_server_session::AppServerSession;
 use crate::backend_id::BackendId;
+use crate::bottom_pane::BottomPaneView;
 use crate::bottom_pane::SelectionItem;
 use crate::bottom_pane::SelectionViewParams;
 use crate::chatwidget::ChatWidget;
@@ -51,7 +52,7 @@ impl Renderable for LifecycleHeader {
 }
 
 /// Keep browsing responsive without queuing actions against a locked server.
-async fn run_lifecycle_modal<T>(
+pub(super) async fn run_lifecycle_modal<T>(
     tui: &mut tui::Tui,
     app: &mut App,
     operation: impl Future<Output = T>,
@@ -71,18 +72,37 @@ async fn run_lifecycle_modal<T>(
                 if matches!(&event, tui::TuiEvent::Paste(_) | tui::TuiEvent::FocusLost) {
                     app.cancel_pending_key_chord();
                 }
-                let dashboard_active = app.chat_widget
+                let dock_owns_input = app.workspace_center_owns_input();
+                let dashboard_active = dock_owns_input || app.chat_widget
                     .selected_index_for_active_view(AGENTS_OVERVIEW_VIEW_ID)
                     .is_some();
                 match event {
                     tui::TuiEvent::Key(key) if dashboard_active => {
+                        let key = app.resolve_key_layout(tui, key);
                         if let Some(key) = app.route_key_chord_event(tui, key) {
-                            app.chat_widget.handle_key_event_with_activation_key(key, app.routed_key_activation);
+                            if dock_owns_input {
+                                if let Some(view) = &mut app.agents_overview.workspace.view {
+                                    super::conversation_workspace::dispatch_docked_key(
+                                        view,
+                                        &mut app.thread_views.current_mut().chat_widget,
+                                        key,
+                                        app.routed_key_activation,
+                                    );
+                                }
+                            } else {
+                                app.thread_views.current_mut().chat_widget.handle_key_event_with_activation_key(key, app.routed_key_activation);
+                            }
                         }
                         tui.frame_requester().schedule_frame();
                     }
                     tui::TuiEvent::Paste(text) if dashboard_active => {
-                        app.chat_widget.handle_paste(text);
+                        if dock_owns_input {
+                            if let Some(view) = &mut app.agents_overview.workspace.view {
+                                view.handle_paste(text);
+                            }
+                        } else {
+                            app.chat_widget.handle_paste(text);
+                        }
                         tui.frame_requester().schedule_frame();
                     }
                     tui::TuiEvent::Key(_) | tui::TuiEvent::Paste(_) | tui::TuiEvent::FocusLost | tui::TuiEvent::Mouse(_) => {}
@@ -177,6 +197,9 @@ impl App {
         self.cancel_agents_overview_refresh(backend_id);
         if backend_id == app_server.backend_id() {
             self.refresh_agents_overview_threads(app_server);
+        } else if let Some(handle) = self.backend_registry.request_handle(backend_id) {
+            self.agents_overview.pin_refresh_requested = true;
+            self.start_agents_overview_refresh_for_backend(backend_id, handle);
         }
 
         self.repaint_agents_overview();
@@ -188,11 +211,12 @@ impl App {
         action: AgentsOverviewAction,
     ) {
         let Some(thread) = self
-            .agents_overview
+            .threads
+            .overview
             .threads
             .get(&thread_id)
             .and_then(Option::as_ref)
-            .or_else(|| self.agents_overview.search_matches.get(&thread_id))
+            .or_else(|| self.threads.overview.search_matches.get(&thread_id))
         else {
             return;
         };
@@ -220,8 +244,8 @@ impl App {
             ),
             AgentsOverviewAction::Delete => (
                 format!("Permanently delete “{name}”?"),
-                "Tasks with saved side chats stay intact. Otherwise, deleting this task stops its running work and permanently deletes its history and its child agents’ history.",
-                "Permanently delete task and child agents",
+                "This stops running work and permanently deletes this task, its child agents, and its saved side chats.",
+                "Permanently delete task and history",
             ),
         };
         self.chat_widget.show_selection_view(SelectionViewParams {
@@ -253,7 +277,7 @@ impl App {
         let mut removed = HashSet::from([thread_id]);
         loop {
             let previous_len = removed.len();
-            for (id, thread) in &self.agents_overview.threads {
+            for (id, thread) in &self.threads.overview.threads {
                 let Some(thread) = thread else { continue };
                 let parent = thread
                     .parent_thread_id
@@ -294,12 +318,12 @@ impl App {
             || app_server.thread_params_mode()
                 != crate::app_server_session::ThreadParamsMode::Cloud;
         // The overview may lack intermediate ancestors, or even the primary's metadata.
-        let mut removes_primary = self.primary_thread_id == Some(thread_id);
+        let mut removes_primary = self.root_thread_id() == Some(thread_id);
         let mut attempted = false;
-        let primary_thread_id = self.primary_thread_id;
+        let root_thread_id = self.root_thread_id();
         let events = tui.event_stream();
         self.prepare_agents_overview_removal(&HashSet::from([thread_id]));
-        let hidden = self.agents_overview.hidden_threads.insert(thread_id);
+        let hidden = self.threads.overview.hidden_threads.insert(thread_id);
         {
             let mut state = self
                 .agents_overview
@@ -321,7 +345,7 @@ impl App {
             let result = async {
                 voice_result?;
                 if removes_subtree
-                    && let Some(primary) = primary_thread_id
+                    && let Some(primary) = root_thread_id
                     && primary != thread_id
                 {
                     removes_primary = app_server
@@ -333,14 +357,18 @@ impl App {
                 attempted = true;
                 match action {
                     AgentsOverviewAction::Archive => app_server.thread_archive(thread_id).await,
-                    AgentsOverviewAction::Delete => app_server.thread_delete(thread_id).await,
+                    AgentsOverviewAction::Delete => {
+                        app_server
+                            .delete_thread_with_saved_side_chats(thread_id)
+                            .await
+                    }
                 }
             }
             .await;
             let mut detach_primary = removes_primary && attempted;
             if detach_primary
                 && result.is_err()
-                && let Some(primary) = primary_thread_id
+                && let Some(primary) = root_thread_id
             {
                 // A rejected operation may have left the attachment alive. Ask the server directly.
                 let mut cursor = None;
@@ -363,7 +391,7 @@ impl App {
         };
         let outcome = run_lifecycle_modal(tui, self, operation, events).await;
         if hidden {
-            self.agents_overview.hidden_threads.remove(&thread_id);
+            self.threads.overview.hidden_threads.remove(&thread_id);
         }
         self.agents_overview
             .view_state
@@ -378,20 +406,30 @@ impl App {
             } else {
                 HashSet::from([thread_id])
             };
-            if let Some(primary) = self.primary_thread_id
+            if let Some(primary) = self.root_thread_id()
                 && removes_primary
             {
                 removed.insert(primary);
             }
             self.prepare_agents_overview_removal(&removed);
             for removed_id in removed {
-                self.remove_agents_overview_thread(removed_id);
-                self.agents_overview.activity.remove(&removed_id);
-                self.agents_overview.last_messages.remove(&removed_id);
-                self.agents_overview.usage.remove(&removed_id);
-                self.agents_overview.refresh_thread_ids.remove(&removed_id);
-                self.agents_overview.input_states.remove(&removed_id);
-                self.agents_overview.dispatched_requests.remove(&removed_id);
+                self.threads.overview.clear_unused_startup(removed_id);
+                if action == AgentsOverviewAction::Archive {
+                    self.archive_agents_overview_thread(removed_id);
+                } else {
+                    self.remove_agents_overview_thread(removed_id);
+                }
+                self.threads.overview.activity.remove(&removed_id);
+                self.threads.overview.last_messages.remove(&removed_id);
+                self.threads.overview.usage.remove(&removed_id);
+                self.threads.overview.refresh_thread_ids.remove(&removed_id);
+                self.threads
+                    .input_states
+                    .remove(&app_server.backend_id().thread(removed_id));
+                self.threads
+                    .overview
+                    .dispatched_requests
+                    .remove(&removed_id);
             }
         }
         if attempted {
@@ -399,14 +437,10 @@ impl App {
             self.cancel_agents_overview_refresh(app_server.backend_id());
         }
         if detach_primary {
-            self.agents_overview.selection_after_removal =
-                self.agents_overview.selection_after_removal.or_else(|| {
-                    self.chat_widget
-                        .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
-                        .and_then(|index| {
-                            self.agents_overview.visible_thread_ids.get(index).copied()
-                        })
-                });
+            self.agents_overview.selection_after_removal = self
+                .agents_overview
+                .selection_after_removal
+                .or_else(|| self.overview_selected_thread_id());
             self.reset_for_thread_switch(tui)?;
             self.pending_thread_switch_resets += 1;
             self.app_event_tx

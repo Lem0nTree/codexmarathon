@@ -6,6 +6,8 @@ use app_test_support::create_command_execution_sse_response;
 use app_test_support::create_final_assistant_message_sse_response;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
 use codex_app_server_protocol::CommandExecutionStatus;
+use codex_app_server_protocol::ExperimentalFeatureEnablementSetParams;
+use codex_app_server_protocol::ExperimentalFeatureEnablementSetResponse;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::JSONRPCError;
@@ -55,7 +57,6 @@ use codex_app_server_protocol::ThreadTimelineEntry;
 use codex_app_server_protocol::ThreadTimelineListParams;
 use codex_app_server_protocol::ThreadTimelineListResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
@@ -64,6 +65,7 @@ use codex_app_server_protocol::TurnStartedNotification;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::TurnSteerParams;
 use codex_app_server_protocol::TurnSteerResponse;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_login::default_client::RESIDENCY_HEADER_NAME;
 use codex_protocol::protocol::CodexResponseHandoffMode;
@@ -418,7 +420,6 @@ impl RealtimeE2eHarness {
                     sdp: offer_sdp.to_string(),
                 }),
                 version: Some(version),
-                voice: None,
             })
             .await?;
         let _: ThreadRealtimeStartResponse =
@@ -479,7 +480,6 @@ impl RealtimeE2eHarness {
                 voice_session_id: None,
                 transport: None,
                 version: None,
-                voice: None,
             })
             .await?;
         let _: ThreadRealtimeStartResponse =
@@ -518,7 +518,6 @@ impl RealtimeE2eHarness {
                 voice_session_id: None,
                 transport: None,
                 version: Some(RealtimeConversationVersion::V3),
-                voice: None,
             })
             .await?;
         let _: ThreadRealtimeStartResponse =
@@ -706,6 +705,7 @@ async fn realtime_conversation_streams_timeline_items() -> Result<()> {
         .await?;
     mcp.initialize().await?;
     login_with_api_key(&mut mcp, "sk-test-key").await?;
+    enable_local_realtime_frames(&mut mcp).await?;
 
     let thread_request = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
@@ -737,7 +737,6 @@ async fn realtime_conversation_streams_timeline_items() -> Result<()> {
             voice_session_id: None,
             transport: None,
             version: None,
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -939,7 +938,6 @@ async fn realtime_conversation_streams_v2_notifications() -> Result<()> {
             voice_session_id: None,
             transport: None,
             version: None,
-            voice: Some(RealtimeVoice::Cedar),
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -961,7 +959,7 @@ async fn realtime_conversation_streams_v2_notifications() -> Result<()> {
     );
     assert_eq!(
         startup_context_request.body_json()["session"]["audio"]["output"]["voice"],
-        "cedar"
+        "marin"
     );
     assert_eq!(
         realtime_server.single_handshake().uri(),
@@ -1250,6 +1248,7 @@ async fn realtime_timeline_splits_accepted_steering_and_persists_promoted_artifa
         ])]),
     )
     .await?;
+    enable_local_realtime_frames(&mut harness.mcp).await?;
     let thread_request = harness
         .mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
@@ -1532,7 +1531,6 @@ async fn realtime_start_can_skip_startup_context() -> Result<()> {
             voice_session_id: None,
             transport: None,
             version: None,
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -1631,7 +1629,6 @@ async fn realtime_text_output_modality_requests_text_output_and_final_transcript
             voice_session_id: None,
             transport: None,
             version: None,
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -1683,15 +1680,12 @@ async fn realtime_text_output_modality_requests_text_output_and_final_transcript
             text: "hello world".to_string(),
         }
     );
-    assert!(
-        timeout(
-            Duration::from_millis(200),
-            mcp.read_stream_until_notification_message("thread/realtime/transcript/done"),
-        )
-        .await
-        .is_err(),
-        "should not emit duplicate transcript done from audio transcript done"
-    );
+    // The audio transcript must not emit a second completion.
+    mcp.assert_no_notification(
+        "thread/realtime/transcript/done",
+        Duration::from_millis(200),
+    )
+    .await?;
 
     realtime_server.shutdown().await;
     Ok(())
@@ -1798,6 +1792,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
         .await?;
     login_with_api_key(&mut mcp, "sk-test-key").await?;
+    enable_local_realtime_frames(&mut mcp).await?;
 
     let thread_start_request_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
@@ -1845,11 +1840,10 @@ async fn realtime_conversation_stop_emits_closed_notification(
             realtime_start_instructions: None,
             realtime_end_instructions: None,
             prompt: Some(Some("backend prompt".to_string())),
-            realtime_session_id: None,
+            realtime_session_id: Some("call:Voice/one".into()),
             voice_session_id: None,
             transport: None,
             version: Some(RealtimeConversationVersion::V1),
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -1888,6 +1882,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
         let request = mcp
             .send_thread_items_list_request(ThreadItemsListParams {
                 thread_id: started.thread_id.clone(),
+                defer_images: false,
                 turn_id: None,
                 cursor: None,
                 limit: None,
@@ -1897,27 +1892,71 @@ async fn realtime_conversation_stop_emits_closed_notification(
             .await?;
         let items: ThreadItemsListResponse =
             timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
-        let tails = items.data.iter().filter(|entry| matches!(
+        let has_tail = items.data.iter().any(|entry| matches!(
             &entry.item.payload, ThreadItemPayload::UserMessage { content, .. }
             if content.iter().any(|part| matches!(part, V2UserInput::Text { text, .. }
                 if text.contains("<source>transcript_tail_flush</source>") && text.contains("user: final words")))
-        )).collect::<Vec<_>>();
-        assert_eq!(tails.len(), 1);
-        if let Some(id) = &running_turn_id {
-            assert_eq!(&tails[0].turn_id, id);
-        }
+        ));
+        assert!(has_tail, "protocol V1 keeps its legacy carryover behavior");
+        let request = mcp
+            .send_request(
+                "thread/realtime/list",
+                Some(serde_json::json!({"threadId": started.thread_id})),
+            )
+            .await?;
+        let history: codex_app_server_protocol::ThreadRealtimeListResponse =
+            timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
+        let start_id = "realtime-session-start:call:Voice/one";
+        let request = mcp
+            .send_request(
+                "thread/realtime/list",
+                Some(serde_json::json!({"threadId": started.thread_id, "eventId": start_id})),
+            )
+            .await?;
+        let start: codex_app_server_protocol::ThreadRealtimeListResponse =
+            timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
+        let [start] = start.data.as_slice() else {
+            panic!("the known call ID should resolve its opening marker");
+        };
+        assert_eq!(start.item.id, start_id);
+        assert!(matches!(
+            start.item.content,
+            ThreadRealtimeItemContent::RealtimeSessionStarted
+        ));
+        let end = history
+            .data
+            .iter()
+            .find(|entry| {
+                matches!(
+                    entry.item.content,
+                    ThreadRealtimeItemContent::RealtimeSessionClosed { .. }
+                )
+            })
+            .expect("a closed call has a closing marker");
+        assert!(start.position < end.position);
+        let realtime = history
+            .data
+            .iter()
+            .map(|entry| &entry.item)
+            .collect::<Vec<_>>();
+        assert!(
+            realtime.iter().any(|item| matches!(
+                &item.content, ThreadRealtimeItemContent::Frame { channels }
+                    if channels.voice_transcript.text == "final words"
+            )),
+            "sealed speech is readable immediately after Closed"
+        );
         let request = mcp
             .send_thread_turns_list_request(ThreadTurnsListParams {
                 thread_id: started.thread_id.clone(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,
                 items_view: None,
             })
             .await?;
-        let turns: ThreadTurnsListResponse =
-            timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
-        assert_eq!(tails[0].turn_id, turns.data[0].id);
+        let turns: TurnsPage = timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
         turns.data
     } else {
         let request = mcp
@@ -1936,15 +1975,20 @@ async fn realtime_conversation_stop_emits_closed_notification(
         history.thread.turns
     };
     assert_eq!(turns.len(), 1);
-    assert_eq!(
-        turns[0].status,
-        if running {
-            TurnStatus::InProgress
-        } else {
-            TurnStatus::Completed
+    if let Some(turn) = turns.first() {
+        assert_eq!(
+            turn.status,
+            if running {
+                TurnStatus::InProgress
+            } else {
+                TurnStatus::Completed
+            }
+        );
+        assert_eq!(Uuid::parse_str(&turn.id)?.get_version_num(), 7);
+        if let Some(id) = &running_turn_id {
+            assert_eq!(&turn.id, id);
         }
-    );
-    assert_eq!(Uuid::parse_str(&turns[0].id)?.get_version_num(), 7);
+    }
 
     response_tx.send(())?;
     if running {
@@ -2009,7 +2053,6 @@ async fn realtime_mode_uses_client_instructions_on_entry_and_exit() -> Result<()
             voice_session_id: None,
             transport: None,
             version: None,
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -2298,7 +2341,6 @@ async fn realtime_webrtc_start_emits_sdp_notification() -> Result<()> {
                 sdp: "v=offer\r\n".to_string(),
             }),
             version: Some(RealtimeConversationVersion::V1),
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -2526,7 +2568,6 @@ async fn existing_call_attaches_without_reinitializing_the_client_session(
                 call_id: "rtc_existing".to_string(),
             }),
             version,
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -2589,7 +2630,6 @@ async fn existing_call_attaches_without_reinitializing_the_client_session(
 #[test_case("prompt"; "rejects prompt")]
 #[test_case("initialItems"; "rejects initial items")]
 #[test_case("model"; "rejects model")]
-#[test_case("voice"; "rejects voice")]
 #[test_case("delegationAckFiller"; "rejects delegation acknowledgement filler")]
 #[tokio::test]
 async fn existing_call_rejects_client_owned_session_configuration(option: &str) -> Result<()> {
@@ -2624,7 +2664,6 @@ async fn existing_call_rejects_client_owned_session_configuration(option: &str) 
             call_id: "rtc_existing".to_string(),
         }),
         version: Some(RealtimeConversationVersion::V3),
-        voice: None,
     };
     match option {
         "includeStartupContext" => params.include_startup_context = Some(true),
@@ -2636,7 +2675,6 @@ async fn existing_call_rejects_client_owned_session_configuration(option: &str) 
             }]);
         }
         "model" => params.model = Some("another-model".to_string()),
-        "voice" => params.voice = Some(RealtimeVoice::Cove),
         "delegationAckFiller" => params.delegation_ack_filler = Some(true),
         option => anyhow::bail!("unsupported test option: {option}"),
     }
@@ -2708,7 +2746,7 @@ async fn webrtc_v3_start_posts_live_session_and_joins_without_session_update() -
     assert_call_create_multipart(
         harness.call_capture.single_request(),
         "v=offer\r\n",
-        r#"{"audio":{"output":{"voice":"marin"}},"delegation":{"ack_filler":false,"type":"client"},"instructions":"backend prompt\n\nstartup context","model":"gpt-live-1.1-codex"}"#,
+        r#"{"delegation":{"ack_filler":false,"type":"client"},"instructions":"backend prompt\n\nstartup context","model":"gpt-live-1.1-codex"}"#,
         "/v1/live",
     )?;
     assert!(
@@ -2735,75 +2773,6 @@ async fn webrtc_v3_start_posts_live_session_and_joins_without_session_update() -
         "Frameless WebRTC sideband must not send a second session.update"
     );
 
-    harness.shutdown().await;
-    Ok(())
-}
-
-#[test_case(None, None, "marin"; "cleared setting uses API default")]
-#[test_case(Some("maple"), None, "maple"; "changed setting takes effect")]
-#[test_case(Some("maple"), Some("marin"), "marin"; "explicit voice overrides setting")]
-#[tokio::test]
-async fn webrtc_v3_uses_current_voice_setting(
-    saved_voice: Option<&str>,
-    requested_voice: Option<&str>,
-    expected_voice: &str,
-) -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let mut harness = RealtimeE2eHarness::new(
-        RealtimeTestVersion::V1,
-        no_main_loop_responses(),
-        realtime_sideband(vec![open_realtime_sideband_connection(vec![vec![]])]),
-    )
-    .await?;
-    let config_path = harness._codex_home.path().join("config.toml");
-    let original_config = std::fs::read_to_string(&config_path)?;
-    std::fs::write(
-        &config_path,
-        original_config.replace("[realtime]", "[realtime]\nvoice = \"cove\""),
-    )?;
-    let request_id = harness
-        .mcp
-        .send_thread_start_request_with_auto_env(ThreadStartParams::default())
-        .await?;
-    let thread: ThreadStartResponse =
-        timeout(DEFAULT_TIMEOUT, harness.mcp.read_response(request_id)).await??;
-
-    // The thread retains Cove. The next call must use the current setting, including removal.
-    let updated_config = match saved_voice {
-        Some(voice) => {
-            original_config.replace("[realtime]", &format!("[realtime]\nvoice = {voice:?}"))
-        }
-        None => original_config,
-    };
-    std::fs::write(config_path, updated_config)?;
-    let request_id = harness
-        .mcp
-        .send_thread_realtime_start_request(serde_json::from_value(json!({
-            "threadId": thread.thread.id,
-            "version": "v3",
-            "transport": {"type": "webrtc", "sdp": "v=offer\r\n"},
-            "outputModality": "audio",
-            "includeStartupContext": false,
-            "prompt": "voice selection test",
-            "voice": requested_voice,
-        }))?)
-        .await?;
-    let _: ThreadRealtimeStartResponse =
-        timeout(DEFAULT_TIMEOUT, harness.mcp.read_response(request_id)).await??;
-    let _: ThreadRealtimeSdpNotification = harness.read_notification("thread/realtime/sdp").await?;
-    assert_call_create_multipart(
-        harness.call_capture.single_request(),
-        "v=offer\r\n",
-        &json!({
-            "audio": {"output": {"voice": expected_voice}},
-            "delegation": {"type": "client"},
-            "instructions": "backend prompt",
-            "model": "gpt-live-1.1-codex",
-        })
-        .to_string(),
-        "/v1/live",
-    )?;
     harness.shutdown().await;
     Ok(())
 }
@@ -4254,7 +4223,6 @@ async fn realtime_webrtc_start_surfaces_backend_error() -> Result<()> {
                 sdp: "v=offer\r\n".to_string(),
             }),
             version: Some(RealtimeConversationVersion::V1),
-            voice: None,
         })
         .await?;
     let _: ThreadRealtimeStartResponse =
@@ -4396,6 +4364,17 @@ async fn login_with_api_key(mcp: &mut TestAppServer, api_key: &str) -> Result<()
         timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
     assert_eq!(login, LoginAccountResponse::ApiKey {});
 
+    Ok(())
+}
+
+async fn enable_local_realtime_frames(mcp: &mut TestAppServer) -> Result<()> {
+    let request = mcp
+        .send_experimental_feature_enablement_set_request(ExperimentalFeatureEnablementSetParams {
+            enablement: BTreeMap::from([("realtime_frames_local".to_string(), true)]),
+        })
+        .await?;
+    let _: ExperimentalFeatureEnablementSetResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
     Ok(())
 }
 
@@ -4780,7 +4759,6 @@ async fn realtime_requests_use_runtime_auth(transport: &str, mode: &str) -> Resu
                     } else {
                         RealtimeConversationVersion::V2
                     }),
-                    voice: None,
                 })
                 .await?;
             let _: ThreadRealtimeStartResponse =

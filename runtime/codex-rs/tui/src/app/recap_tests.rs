@@ -45,6 +45,7 @@ use uuid::Uuid;
 fn turn(status: TurnStatus) -> Turn {
     Turn {
         id: "turn".to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items: Vec::new(),
         items_view: Default::default(),
@@ -954,7 +955,7 @@ fn track_in_flight_recap(app: &mut App, thread_id: ThreadId) -> (RecapRequest, T
 
 async fn app_with_visible_thread(thread_id: ThreadId) -> Box<App> {
     let mut app = make_test_app().await;
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app
 }
 

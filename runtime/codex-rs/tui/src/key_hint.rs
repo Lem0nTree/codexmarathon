@@ -166,6 +166,22 @@ impl KeyBinding {
     }
 }
 
+/// The terminal can identify the physical Ctrl+C/D keys even when the active
+/// layout produces another character. Check the original modifiers because a
+/// shifted character can already have consumed Shift in `event.modifiers`.
+pub(crate) fn base_layout_shortcut(event: KeyEvent) -> Option<KeyEvent> {
+    let (KeyCode::Char(active), Some((base @ ('c' | 'd'), KeyModifiers::CONTROL))) =
+        (event.code, event.base_layout)
+    else {
+        return None;
+    };
+    (!active.is_ascii()).then_some(KeyEvent {
+        code: KeyCode::Char(base),
+        base_layout: None,
+        ..event
+    })
+}
+
 pub(crate) fn normalize_key_parts(
     key: KeyCode,
     mut modifiers: KeyModifiers,
@@ -186,7 +202,32 @@ pub(crate) fn normalize_key_parts(
         modifiers.insert(KeyModifiers::SHIFT);
         return (KeyCode::Char(ch.to_ascii_lowercase()), modifiers);
     }
+    let (key, modifiers) = normalize_non_ascii_key_parts(key, modifiers);
     KeyBinding::new(key, modifiers).normalized_parts()
+}
+
+/// Give configured Unicode literals and terminal events the same scalar identity.
+/// ASCII and named-key aliases keep their existing configuration rules.
+pub(crate) fn normalize_non_ascii_key_parts(
+    key: KeyCode,
+    mut modifiers: KeyModifiers,
+) -> (KeyCode, KeyModifiers) {
+    if let KeyCode::Char(ch) = key
+        && !ch.is_ascii()
+        && ch.is_uppercase()
+    {
+        let mut lowercase = ch.to_lowercase();
+        if let Some(lower) = lowercase.next()
+            && lowercase.next().is_none()
+            && lower != ch
+            && !lower.is_ascii()
+        {
+            // A key contains one scalar. Never fold a Unicode key into an ASCII consent key.
+            modifiers.insert(KeyModifiers::SHIFT);
+            return (KeyCode::Char(lower), modifiers);
+        }
+    }
+    (key, modifiers)
 }
 
 fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {

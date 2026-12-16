@@ -111,7 +111,12 @@ pub enum RawTraceEventPayload {
     /// The harness appended this Responses item to its history. This is not
     /// evidence of its rendered content, which may be truncated before sampling.
     HistoryItemAccepted {
+        /// Metadata on the accepted assistant output, including harness annotations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        internal_chat_message_metadata_passthrough: Option<serde_json::Value>,
         item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_tool_call_id: Option<ToolCallId>,
         /// A delivery may never appear in a subsequent inference or compaction snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_message_payload: Option<RawPayloadRef>,

@@ -24,6 +24,9 @@ fn feature_overrides_allow_daemon_without_allowing_arbitrary_config() {
         ("tui={fullscreen_transcript=true,animations=false}", false),
         ("features={}", false),
         ("model='test'", false),
+        ("approvals_reviewer='auto_review'", false),
+        ("approval_policy='on-request'", false),
+        ("sandbox_mode='workspace-write'", false),
     ] {
         let overrides = codex_utils_cli::CliConfigOverrides {
             raw_overrides: vec![raw.to_string()],
@@ -42,6 +45,43 @@ fn feature_overrides_allow_daemon_without_allowing_arbitrary_config() {
             "{raw}"
         );
     }
+}
+
+#[tokio::test]
+async fn daemon_launch_telemetry_counts_one_failure_without_exposing_unknown_os_codes() {
+    use opentelemetry_sdk::metrics::data::AggregatedMetrics;
+    use opentelemetry_sdk::metrics::data::MetricData;
+    use opentelemetry_sdk::metrics::data::ScopeMetrics;
+
+    let metrics = codex_otel::MetricsClient::new(
+        codex_otel::MetricsConfig::in_memory("test", "test", "1", Default::default())
+            .with_runtime_reader(),
+    )
+    .unwrap();
+    let error = anyhow::Error::from(std::io::Error::from_raw_os_error(i32::MAX));
+    let home = TempDir::new().unwrap();
+    daemon_telemetry::record_attempt(&metrics, home.path(), &Err(error.into())).await;
+
+    let snapshot = metrics.snapshot().unwrap();
+    let mut counters = snapshot.scope_metrics().flat_map(ScopeMetrics::metrics);
+    let counter = counters.next().unwrap();
+    assert_eq!(counter.name(), "codex.daemon.start");
+    assert!(counters.next().is_none());
+    let AggregatedMetrics::U64(MetricData::Sum(sum)) = counter.data() else {
+        panic!("expected daemon attempt counter");
+    };
+    let mut points = sum.data_points();
+    let point = points.next().unwrap();
+    assert!(points.next().is_none());
+    assert_eq!(point.value(), 1);
+    let tags: std::collections::BTreeMap<_, _> = point
+        .attributes()
+        .map(|a| (a.key.as_str(), a.value.to_string()))
+        .collect();
+    assert_eq!(tags["outcome"], "failed");
+    assert_eq!(tags["failure_reason"], "other");
+    assert_eq!(tags["failure_stage"], "unknown");
+    assert_eq!(tags["os_error_kind"], "other");
 }
 
 #[test]
@@ -76,6 +116,7 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
     for allow_embedded_fallback in [false, true] {
         for scenario in [
             "matching",
+            "search preference",
             "unreachable daemon",
             "conflicting client",
             "explicit enable",
@@ -88,6 +129,7 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
         ] {
             let cli_overrides = codex_utils_cli::CliConfigOverrides {
                 raw_overrides: match scenario {
+                    "search preference" => vec!["features.prefer_search_mcp=true"],
                     "matching" => vec![
                         "features.instant_interrupt=true",
                         "features.remote_compaction_v2=true",
@@ -189,7 +231,10 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
             let result =
                 daemon_startup::compatibility_warning(&target, &config, &cli_overrides).await;
             server.await?;
-            if matches!(scenario, "matching" | "managed" | "legacy managed") {
+            if matches!(
+                scenario,
+                "matching" | "search preference" | "managed" | "legacy managed"
+            ) {
                 assert_eq!(result?, None);
                 continue;
             }
@@ -342,8 +387,13 @@ fn daemon_eligibility_preserves_launch_options_and_explains_exclusions() {
     for (args, expected) in [
         ("--no-daemon", Some("--no-daemon")),
         ("--worktree", None),
+        ("--search", None),
+        ("--search --no-daemon", Some("--no-daemon")),
         ("--worktree --no-daemon", Some("--no-daemon")),
-        ("--oss", Some("--oss")),
+        ("--oss", None),
+        ("--oss --local-provider ollama -m custom", None),
+        ("--oss --local-provider lmstudio", None),
+        ("--oss --no-daemon", Some("--no-daemon")),
         ("--profile test", Some("--profile")),
         ("--strict-config", Some("--strict-config")),
         (
@@ -362,12 +412,33 @@ fn daemon_eligibility_preserves_launch_options_and_explains_exclusions() {
                 &[],
                 &LoaderOverrides::default(),
                 /*workload_identity_selected*/ false,
-                /*exec_server_url*/ None
+                |_| false
             ),
             expected
         );
     }
     let cli = Cli::parse_from(["codex"]);
+    for var in ["CODEX_OSS_BASE_URL", "CODEX_OSS_PORT"] {
+        for (cli, expected) in [
+            (&cli, None),
+            (
+                &Cli::parse_from(["codex", "--oss"]),
+                Some(daemon_startup::OSS_ENDPOINT_EXCLUSION),
+            ),
+        ] {
+            assert_eq!(
+                daemon_startup::exclusion(
+                    cli,
+                    &[],
+                    &LoaderOverrides::default(),
+                    /*workload_identity_selected*/ false,
+                    |name| name == var
+                ),
+                expected
+            );
+        }
+    }
+    let cli = Cli::parse_from(["codex", "--search"]);
     let overrides = [("web_search".into(), toml::Value::String("live".into()))];
     let loader = LoaderOverrides {
         ignore_user_config: true,
@@ -379,7 +450,7 @@ fn daemon_eligibility_preserves_launch_options_and_explains_exclusions() {
             LoaderOverrides::default(),
             false,
             None,
-            "command-line configuration overrides (-c, --enable, --disable, or --search)",
+            daemon_startup::CONFIG_OVERRIDE_EXCLUSION,
         ),
         (&[][..], loader, false, None, "custom configuration loader"),
         (
@@ -393,12 +464,12 @@ fn daemon_eligibility_preserves_launch_options_and_explains_exclusions() {
             &[][..],
             LoaderOverrides::default(),
             false,
-            Some(std::ffi::OsStr::new("executor")),
+            Some(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR),
             "executor selection (CODEX_EXEC_SERVER_URL)",
         ),
     ] {
         assert_eq!(
-            daemon_startup::exclusion(&cli, kv, &loader, workload, executor),
+            daemon_startup::exclusion(&cli, kv, &loader, workload, |name| Some(name) == executor),
             Some(expected)
         );
     }
@@ -416,7 +487,19 @@ fn daemon_exclusion_warning_snapshot() {
         ),
         format!(
             "Running without the shared background server: {} requires embedded mode.",
+            daemon_startup::CONFIG_OVERRIDE_EXCLUSION
+        ),
+        format!(
+            "Running without the shared background server: {} requires embedded mode.",
             daemon_startup::GATEWAY_SIGN_IN_EXCLUSION
+        ),
+        format!(
+            "Running without the shared background server: {} requires embedded mode.",
+            daemon_startup::OSS_ENDPOINT_EXCLUSION
+        ),
+        format!(
+            "Running without the shared background server: {} requires embedded mode.",
+            daemon_startup::CUSTOM_OSS_PROVIDER_EXCLUSION
         ),
     ]);
     let text = cell

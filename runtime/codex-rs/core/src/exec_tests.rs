@@ -1,4 +1,5 @@
 use super::*;
+use crate::sandboxing::ExecRequest;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
@@ -288,6 +289,7 @@ async fn exec_full_buffer_capture_ignores_expiration() -> Result<()> {
             arg0: None,
         },
         /*native_program*/ None,
+        /*attached_fds*/ Vec::new(),
         NetworkSandboxPolicy::Enabled,
         /*stdout_stream*/ None,
         /*after_spawn*/ None,
@@ -325,6 +327,7 @@ async fn exec_full_buffer_capture_keeps_io_drain_timeout_when_descendant_holds_p
                 arg0: None,
             },
             /*native_program*/ None,
+            /*attached_fds*/ Vec::new(),
             NetworkSandboxPolicy::Enabled,
             /*stdout_stream*/ None,
             /*after_spawn*/ None,
@@ -1244,7 +1247,10 @@ async fn process_exec_tool_call_uses_platform_sandbox_for_network_only_restricti
         /*use_legacy_landlock*/ false,
     )
     .await?;
-    assert_eq!(request.sandbox, expected.unwrap_or(SandboxType::None));
+    assert_eq!(
+        request.as_ref().sandbox(),
+        expected.unwrap_or(SandboxType::None)
+    );
     Ok(())
 }
 
@@ -1276,6 +1282,7 @@ async fn build_exec_request_projects_workspace_roots_only_for_windows_sandbox() 
             /*use_legacy_landlock*/ false,
         )
         .await
+        .map(PreparedLocalExecRequest::into_exec_request)
     };
     let native_roots = vec![cwd.clone(), temp_dir.path().join("additional").abs()];
     let request = build_request(
@@ -1334,6 +1341,7 @@ async fn build_exec_request_projects_workspace_roots_only_for_windows_sandbox() 
 
 #[test_case(false; "checker_error")]
 #[test_case(true; "checker_timeout")]
+#[ignore = "sandbox integrity checks are paused"]
 fn command_runs_after_integrity_check_failure(time_out: bool) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let cwd = directory.path().abs();
@@ -1351,6 +1359,7 @@ fn command_runs_after_integrity_check_failure(time_out: bool) -> anyhow::Result<
     // a native sandbox installation to test the checker's failure isolation.
     let request = SandboxExecRequest {
         native_program: None,
+        attached_fds: Vec::new(),
         command: if cfg!(windows) {
             vec![
                 "cmd.exe".into(),
@@ -1471,6 +1480,7 @@ async fn kill_child_process_group_kills_grandchildren_on_timeout() -> Result<()>
     let output = exec(
         params,
         /*native_program*/ None,
+        /*attached_fds*/ Vec::new(),
         NetworkSandboxPolicy::Restricted,
         /*stdout_stream*/ None,
         /*after_spawn*/ None,

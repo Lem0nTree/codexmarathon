@@ -27,6 +27,7 @@ doctest = false
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 age = { workspace = true }
 codex-utils-process = { workspace = true }
 anyhow = { workspace = true }
@@ -41,9 +42,7 @@ codex-app-server-test-client = { workspace = true }
 codex-arg0 = { workspace = true }
 codex-build-info = { workspace = true }
 codex-api = { workspace = true }
-codex-chatgpt = { workspace = true }
 codex-cloud-config = { workspace = true }
-codex-cloud-tasks = { path = "../cloud-tasks" }
 codex-utils-cli = { workspace = true }
 codex-config = { workspace = true }
 codex-core = { workspace = true }
@@ -91,6 +90,7 @@ codex-utils-path-uri = { workspace = true }
 codex-utils-redacted-string = { workspace = true }
 codex-websocket-auth = { workspace = true }
 crossterm = { workspace = true, features = ["event-stream"] }
+filedescriptor = "0.8.3"
 futures = { workspace = true }
 http = { workspace = true }
 libc = { workspace = true }
@@ -104,6 +104,7 @@ supports-color = { workspace = true }
 sys-locale = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
+    "fs",
     "io-std",
     "io-util",
     "macros",
@@ -111,6 +112,7 @@ tokio = { workspace = true, features = [
     "process",
     "rt-multi-thread",
     "signal",
+    "sync",
     "time",
 ] }
 toml = { workspace = true }

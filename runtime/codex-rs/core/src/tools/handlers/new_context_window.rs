@@ -1,4 +1,3 @@
-use crate::compact::AutoCompactionDisabled;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -35,10 +34,7 @@ impl ToolExecutor<ToolInvocation> for NewContextWindowHandler {
         self.spec.clone()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             if !matches!(invocation.payload, ToolPayload::Function { .. }) {
                 return Err(FunctionCallError::RespondToModel(
@@ -46,13 +42,7 @@ impl ToolExecutor<ToolInvocation> for NewContextWindowHandler {
                 ));
             }
 
-            if invocation
-                .session
-                .services
-                .thread_extension_data
-                .get::<AutoCompactionDisabled>()
-                .is_some()
-            {
+            if !invocation.session.allows_auto_compaction() {
                 return Err(FunctionCallError::RespondToModel(
                     "Context resets are disabled for this thread.".to_string(),
                 ));

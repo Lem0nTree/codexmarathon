@@ -33,12 +33,12 @@ use codex_execpolicy::Policy;
 use codex_execpolicy::RuleMatch;
 use codex_features::Feature;
 use codex_model_provider::create_model_provider;
-use codex_network_proxy::EnvironmentNetworkPolicy;
 use codex_network_proxy::NetworkDecision;
 use codex_network_proxy::NetworkDecisionSource;
 use codex_network_proxy::NetworkPolicyDecision;
 use codex_network_proxy::NetworkPolicyRequest;
 use codex_network_proxy::NetworkProtocol;
+use codex_network_proxy::environment_policy_from_config;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::error::SandboxErr;
 use codex_protocol::models::AdditionalPermissionProfile as PermissionProfile;
@@ -63,6 +63,7 @@ use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::sse_response;
 use core_test_support::responses::start_mock_server;
+use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use std::fs;
 use std::sync::Arc;
@@ -71,6 +72,61 @@ use tempfile::tempdir;
 use test_case::test_case;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn guardian_saves_forwarded_user_instructions_after_interruption() -> anyhow::Result<()> {
+    let (mut session, turn) = make_session_and_context().await;
+    let path = attach_thread_persistence(&mut session).await;
+    session.preserve_review_writes = true;
+    let instructions = codex_history::SenderUserMessages {
+        receiver_turn_id: turn.sub_id.clone(),
+        receiver_message_id: "delivery".to_owned(),
+        text: "Stop the release.".to_owned(),
+    };
+    let delivery = ResponseItemEnvelope {
+        item: serde_json::from_value(json!({
+            "type": "function_call_output", "id": "delivery",
+            "name": "send_message_to_thread", "namespace": "codex_app", "output": "Inspect."
+        }))?,
+        metadata: Some(CodexHarnessMetadata {
+            sender_user_messages: Some(Box::new(instructions.clone())),
+            ..Default::default()
+        }),
+    };
+
+    // Block the writer, then drop the turn's future once it hands off the append.
+    let live = session.live_thread().unwrap();
+    let flush = tokio::task::unconstrained(live.flush());
+    tokio::pin!(flush);
+    assert!(futures::poll!(&mut flush).is_pending());
+    let recording = session.record_prepared_conversation_items(
+        &turn,
+        turn.model_info(),
+        vec![delivery],
+        Vec::new(),
+    );
+    assert!(
+        tokio::task::unconstrained(recording)
+            .now_or_never()
+            .is_none()
+    );
+    flush.await?;
+    session.drain_code_mode_messages().await;
+    live.flush().await?;
+
+    let history = RolloutRecorder::get_rollout_history(&path).await?;
+    let saved = history
+        .get_rollout_items()
+        .iter()
+        .find_map(|item| match item {
+            RolloutItem::ResponseItem(item) => {
+                item.metadata.as_ref()?.sender_user_messages.as_deref()
+            }
+            _ => None,
+        });
+    assert_eq!(saved, Some(&instructions));
+    Ok(())
+}
 
 fn expect_text_output<T>(output: &T) -> String
 where
@@ -266,8 +322,8 @@ async fn request_permissions_routes_to_guardian_when_reviewer_is_enabled() {
     };
     let environment = turn_context
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .selection();
     let response = tokio::time::timeout(
         Duration::from_secs(45),
@@ -374,8 +430,8 @@ async fn request_permissions_uses_issuing_step_policy_and_reviewer() {
             PreparedPermissionRequest {
                 environment_id: step
                     .environments
-                    .primary()
-                    .expect("primary environment")
+                    .resolve_env(/*target*/ None)
+                    .expect("default environment")
                     .selection
                     .environment_id
                     .clone(),
@@ -471,8 +527,8 @@ async fn request_permissions_guardian_review_stops_when_cancelled(
         async move {
             let environment = turn_context
                 .initial_environments
-                .primary()
-                .expect("primary environment")
+                .resolve_env(/*target*/ None)
+                .expect("default environment")
                 .selection();
             session
                 .request_permissions_for_environment(
@@ -578,7 +634,7 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
     let TurnEnvironmentState::Ready(environment) =
         &mut turn_context_raw.initial_environments.environments[0]
     else {
-        panic!("primary environment should be ready");
+        panic!("default environment should be ready");
     };
     environment.config_mut().permission_profile =
         config.permissions.permission_profile_state().snapshot();
@@ -616,7 +672,7 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-            call_id: "test-call".to_string(),
+            call_id: "test-call".into(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: crate::tools::context::ToolCallSource::Direct,
             native_call: None,
@@ -699,7 +755,7 @@ async fn strict_auto_review_turn_grant_forces_guardian_for_exec_command_policy_s
     let TurnEnvironmentState::Ready(environment) =
         &mut turn_context_raw.initial_environments.environments[0]
     else {
-        panic!("primary environment should be ready");
+        panic!("default environment should be ready");
     };
     environment.config_mut().permission_profile =
         config.permissions.permission_profile_state().snapshot();
@@ -742,7 +798,7 @@ async fn strict_auto_review_turn_grant_forces_guardian_for_exec_command_policy_s
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-            call_id: "strict-shell-command-call".to_string(),
+            call_id: "strict-shell-command-call".into(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: ToolCallSource::Direct,
             native_call: None,
@@ -896,7 +952,7 @@ async fn delayed_exec_command_uses_its_captured_authority_after_next_turn_starts
         step_context,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-        call_id: call_id.to_string(),
+        call_id: call_id.into(),
         tool_name: codex_tools::ToolName::plain("exec_command"),
         source: ToolCallSource::Direct,
         native_call: None,
@@ -1023,10 +1079,10 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
     let mut environment = context
         .step_context
         .environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
-    environment.config_mut().network_policy = Some(EnvironmentNetworkPolicy::from_config(
+    environment.config_mut().network_policy = Some(environment_policy_from_config(
         &NetworkProxyConfig {
             enabled: true,
             ..Default::default()
@@ -1051,6 +1107,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
                 approval.call_id.clone(),
                 Some(current_turn.sub_id.clone()),
                 ReviewDecision::Abort,
+                /*submissions*/ None,
             )
             .await;
         session
@@ -1058,6 +1115,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
                 approval.call_id,
                 Some(approval.turn_id),
                 ReviewDecision::Approved,
+                /*submissions*/ None,
             )
             .await;
     };
@@ -1104,7 +1162,7 @@ async fn guardian_allows_unified_exec_additional_permissions_requests_past_polic
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::clone(&tracker),
-            call_id: "exec-call".to_string(),
+            call_id: "exec-call".into(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: crate::tools::context::ToolCallSource::Direct,
             native_call: None,
@@ -1230,7 +1288,7 @@ async fn exec_command_allows_sticky_turn_permissions_without_inline_request_perm
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-            call_id: "sticky-turn-grant".to_string(),
+            call_id: "sticky-turn-grant".into(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: crate::tools::context::ToolCallSource::Direct,
             native_call: None,
@@ -1330,6 +1388,7 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
     let mut thread_extension_init = codex_extension_api::ExtensionDataInit::default();
     thread_extension_init.insert(codex_extension_api::SessionIsolation::Isolated);
     let (session, io) = Session::spawn(SessionSpawnArgs {
+        child_service_tier: None,
         attached_thread: false,
         startup: None,
         config,
@@ -1346,9 +1405,11 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         skills_service,
         plugins_manager,
         mcp_manager,
+        network_proxy_hosting: crate::NetworkProxyHosting::default(),
         code_mode_session_provider: Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
         extensions: codex_extension_api::empty_extension_registry(),
         conversation_history: InitialHistory::New,
+        create_preparation: None,
         resume_preparation: None,
         history_initialization: HistoryInitialization::New,
         disabled_plugin_ids: None,
@@ -1365,6 +1426,7 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         dynamic_tools: Vec::new(),
         metrics_service_name: None,
         inherited_environments: None,
+        inherited_model_id_mapping: None,
         inherited_exec_policy: Some(Arc::new(parent_exec_policy)),
         parent_rollout_thread_trace: codex_rollout_trace::ThreadTraceContext::disabled(),
         user_shell_override: None,

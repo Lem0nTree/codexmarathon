@@ -12,6 +12,7 @@ use super::UserMessage;
 use super::UserMessageHistoryRecord;
 use super::UserMessageSource;
 use super::user_message_preview_text;
+use crate::bottom_pane::QueuedInputAction;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PendingInputPreview {
@@ -20,10 +21,12 @@ pub(super) struct PendingInputPreview {
     pub(super) rejected_steers: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct InputQueueState {
+    /// Client IDs still in the widget's app mailbox, in submission order.
+    pub(super) awaiting_dispatch: Vec<(String, super::user_messages::DispatchReceipt)>,
     /// The visible draft confirmed during startup, awaiting the protected-input handoff.
-    pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
+    pub(super) startup_submission: Option<super::startup_submission::StartupSubmission>,
     /// User inputs queued while a turn is in progress.
     pub(super) queued_user_messages: VecDeque<QueuedUserMessage>,
     /// History records for queued user messages. Slash commands such as `/goal`
@@ -57,9 +60,53 @@ pub(super) struct InputQueueState {
     pub(super) rate_limit_recovery_pending: bool,
     /// Pause for user recovery (for example an image or permission failure), independent of delivery.
     pub(super) recovered_queue: bool,
+    pub(super) recovered_answers: bool,
 }
 
 impl InputQueueState {
+    pub(super) fn take_submitted_message(
+        &mut self,
+        client_id: &str,
+        prompt: &mut Option<UserMessage>,
+        source: UserMessageSource,
+    ) -> Option<(UserMessage, UserMessageHistoryRecord, UserMessageSource)> {
+        if self.pending_user_message_client_id.as_deref() == Some(client_id) {
+            self.pending_user_message_client_id = None;
+            self.user_turn_pending_start = false;
+            let history = self
+                .pending_user_message_history_record
+                .take()
+                .unwrap_or(UserMessageHistoryRecord::UserMessageText);
+            prompt.take().map(|message| (message, history, source))
+        } else {
+            self.take_pending_steer(client_id)
+                .map(|p| (p.user_message, p.history_record, p.source))
+        }
+    }
+
+    /// A snapshot may outlive this widget's mailbox. Recover messages whose
+    /// commands have not reached the dispatcher as editable local input.
+    /// Every tracked command is already a model turn, including those starting with `!` or `/`.
+    pub(super) fn recover_undispatched(
+        &mut self,
+        prompt: &mut Option<UserMessage>,
+        source: UserMessageSource,
+    ) {
+        let waiting = std::mem::take(&mut self.awaiting_dispatch);
+        for (id, receipt) in waiting.into_iter().rev() {
+            if let Some((message, history, source)) =
+                self.take_submitted_message(&id, prompt, source)
+            {
+                self.queued_user_messages.push_front(QueuedUserMessage {
+                    delivery: MessageDelivery::AwaitingDispatch(receipt),
+                    source,
+                    ..QueuedUserMessage::new(message, QueuedInputAction::Literal)
+                });
+                self.queued_user_message_history_records.push_front(history);
+            }
+        }
+    }
+
     pub(super) fn take_pending_steer(&mut self, client_id: &str) -> Option<PendingSteer> {
         let index = self
             .pending_steers
@@ -77,7 +124,7 @@ impl InputQueueState {
     pub(super) fn has_unconfirmed_messages(&self) -> bool {
         self.queued_user_messages
             .iter()
-            .any(|message| matches!(message.delivery, MessageDelivery::Unconfirmed(_)))
+            .any(QueuedUserMessage::is_unconfirmed)
     }
 
     pub(super) fn has_queued_follow_up_messages(&self) -> bool {
@@ -85,8 +132,10 @@ impl InputQueueState {
     }
 
     pub(super) fn clear(&mut self) {
+        self.awaiting_dispatch.clear();
         self.startup_submission = None;
         self.recovered_queue = false;
+        self.recovered_answers = false;
         self.queued_user_messages.clear();
         self.queued_user_message_history_records.clear();
         self.user_turn_pending_start = false;
@@ -154,6 +203,7 @@ mod tests {
         state.pending_steers.push_back(PendingSteer {
             client_id: "test-submission".to_string(),
             admitted_turn_id: None,
+            retry_on_interrupt: false,
             optimistically_rendered: false,
             user_message: UserMessage::from("pending"),
             history_record: UserMessageHistoryRecord::UserMessageText,

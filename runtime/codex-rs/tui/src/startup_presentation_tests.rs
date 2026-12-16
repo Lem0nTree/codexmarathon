@@ -22,7 +22,7 @@ async fn selected_profile_controls_submit_before_the_first_frame() -> anyhow::Re
             &selected,
             // Presentation must not compile the local execution profile.
             format!(
-                "default_permissions = \"server-only\"\ndisable_paste_burst = true\n[permissions.server-only]\nextends = \"missing-local-parent\"\n[tui.keymap.composer]\nsubmit = {submit}\n"
+                "default_permissions = \"server-only\"\ndisable_paste_burst = true\n[permissions.server-only]\nextends = \"missing-local-parent\"\n[tui]\nmax_conversation_width = 80\n[tui.keymap.composer]\nsubmit = {submit}\n"
             ),
         )?;
         let presentation = load(
@@ -40,10 +40,11 @@ async fn selected_profile_controls_submit_before_the_first_frame() -> anyhow::Re
         .await?;
         assert_eq!(
             (
-                presentation.screen.keymap.composer.submit,
+                presentation.screen.keymap.composer.submit.clone(),
                 presentation.screen.disable_paste_burst,
+                presentation.screen.max_conversation_width,
             ),
-            (expected_bindings, true),
+            (expected_bindings, true, Some(80)),
         );
     }
     Ok(())

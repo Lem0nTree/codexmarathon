@@ -6,8 +6,10 @@ use sqlx::Row;
 
 use super::super::LocalThreadStore;
 use super::super::rollout_lineage::LineageWalk;
+use super::TurnReadOptions;
 use super::segment_paging::page_item_rows;
 use super::segment_paging::page_turn_rows;
+use super::segment_paging::read_history_head_from_segments;
 use super::segment_paging::validate_page_size;
 use super::sqlite_integer;
 use super::turn_lookup::find_turn;
@@ -19,6 +21,7 @@ use crate::StoredTurn;
 use crate::StoredTurnError;
 use crate::StoredTurnItemsView;
 use crate::StoredTurnStatus;
+use crate::ThreadHistoryHead;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::TurnPage;
@@ -50,8 +53,10 @@ pub(super) struct RolloutHistoryPosition {
 }
 
 pub(super) struct StoredTurnRow {
+    pub metadata_position: Option<i64>,
     pub position: RolloutHistoryPosition,
     pub turn_id: String,
+    pub client_turn_id: Option<String>,
     pub root_turn_id: Option<String>,
     pub status: StoredTurnStatus,
     pub error: Option<StoredTurnError>,
@@ -99,30 +104,53 @@ pub(super) struct StoredThreadItemRow {
     pub item: StoredThreadItem,
 }
 
+pub(in crate::local) async fn read_history_head(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+) -> ThreadStoreResult<ThreadHistoryHead> {
+    prepare_paginated_read(
+        store,
+        thread_id,
+        /*include_archived*/ true,
+        "read_history_head",
+        /*project_unindexed*/ true,
+    )
+    .await?;
+    let pool = store.thread_history_db().await?;
+    let mut lineage = LineageWalk::for_history_page(store, thread_id);
+    read_history_head_from_segments(pool, &mut lineage, thread_id).await
+}
+
 pub(in crate::local) async fn list_turns(
     store: &LocalThreadStore,
     params: ListTurnsParams,
+    options: TurnReadOptions<'_>,
 ) -> ThreadStoreResult<TurnPage> {
-    validate_thread_for_paginated_reads(
+    prepare_paginated_read(
         store,
         params.thread_id,
         params.include_archived,
         "list_turns",
+        /*project_unindexed*/ true,
     )
     .await?;
     validate_page_size(params.page_size)?;
     let pool = store.thread_history_db().await?;
     let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
-    let page = page_turn_rows(
-        pool,
-        params.thread_id,
-        &mut lineage,
-        params.cursor.as_deref(),
-        params.page_size,
-        params.sort_direction,
-        params.items_view,
-    )
-    .await?;
+    let page_options = TurnReadOptions {
+        include_sources: options.include_sources
+            && store.turn_metadata_enabled().await
+            && lineage.is_standalone().await?,
+        ..options
+    };
+    let (page, items_revision) = page_turn_rows(pool, &mut lineage, &params, page_options).await?;
+    if let Some(turn_id) = options.turn_id
+        && page.rows.is_empty()
+    {
+        return Err(ThreadStoreError::InvalidRequest {
+            message: format!("turn not found: {turn_id}"),
+        });
+    }
     let mut turns = Vec::with_capacity(page.rows.len());
     for turn in page.rows {
         let items = match params.items_view {
@@ -138,8 +166,24 @@ pub(in crate::local) async fn list_turns(
             }
             StoredTurnItemsView::Summary => turn.summary_items,
         };
+        let cursor = if options.include_sources
+            && options.turn_id.is_none()
+            && params.items_view == StoredTurnItemsView::NotLoaded
+        {
+            Some(serialize_cursor(
+                params.thread_id,
+                CursorScope::Turns,
+                turn.position.rollout_ordinal,
+                /*include_anchor*/ true,
+            )?)
+        } else {
+            None
+        };
         turns.push(StoredTurn {
+            metadata_position: turn.metadata_position,
+            cursor,
             turn_id: turn.turn_id,
+            client_turn_id: turn.client_turn_id,
             root_turn_id: turn.root_turn_id,
             items,
             items_view: params.items_view,
@@ -153,6 +197,7 @@ pub(in crate::local) async fn list_turns(
 
     Ok(TurnPage {
         turns,
+        items_revision,
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
     })
@@ -162,11 +207,12 @@ pub(in crate::local) async fn list_items(
     store: &LocalThreadStore,
     mut params: ListItemsParams,
 ) -> ThreadStoreResult<ItemPage> {
-    validate_thread_for_paginated_reads(
+    prepare_paginated_read(
         store,
         params.thread_id,
         params.include_archived,
         "list_items",
+        /*project_unindexed*/ true,
     )
     .await?;
     if let Some(ids) = &params.item_ids {
@@ -203,28 +249,75 @@ pub(super) async fn validate_thread_for_paginated_reads(
     include_archived: bool,
     operation: &'static str,
 ) -> ThreadStoreResult<()> {
+    prepare_paginated_read(
+        store,
+        thread_id,
+        include_archived,
+        operation,
+        /*project_unindexed*/ false,
+    )
+    .await
+}
+
+async fn prepare_paginated_read(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    include_archived: bool,
+    operation: &'static str,
+    project_unindexed: bool,
+) -> ThreadStoreResult<()> {
     let Some(state_db) = store.state_db().await else {
         return Err(ThreadStoreError::Unsupported { operation });
     };
-    let Some(metadata) =
-        state_db
-            .get_thread(thread_id)
-            .await
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!("failed to read thread metadata: {err}"),
-            })?
-    else {
-        return Err(ThreadStoreError::Unsupported { operation });
+    let check_index = || async {
+        let Some(metadata) =
+            state_db
+                .get_thread(thread_id)
+                .await
+                .map_err(|err| ThreadStoreError::Internal {
+                    message: format!("failed to read thread metadata: {err}"),
+                })?
+        else {
+            return Ok(false);
+        };
+        if metadata.archived_at.is_some() && !include_archived {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: format!("thread {thread_id} is archived"),
+            });
+        }
+        match metadata.history_mode {
+            ThreadHistoryMode::Legacy => Err(ThreadStoreError::Unsupported { operation }),
+            ThreadHistoryMode::Paginated => Ok(true),
+        }
     };
-    if metadata.archived_at.is_some() && !include_archived {
-        return Err(ThreadStoreError::InvalidRequest {
-            message: format!("thread {thread_id} is archived"),
-        });
+    if check_index().await? {
+        return Ok(());
     }
-    match metadata.history_mode {
-        ThreadHistoryMode::Legacy => Err(ThreadStoreError::Unsupported { operation }),
-        ThreadHistoryMode::Paginated => Ok(()),
+    if project_unindexed && store.live_recorders.lock().await.contains_key(&thread_id) {
+        // The index can appear even if projecting the first append failed. Recheck
+        // access under the writer lock, then catch up the live rollout either way.
+        let _guard = store.live_writer_locks.lock(thread_id).await;
+        let indexed = check_index().await?;
+        if let Ok((recorder, rollout_id, ThreadHistoryMode::Paginated)) =
+            crate::local::live_writer::live_writer_parts(store, thread_id).await
+            && recorder.has_flushed_creation_meta()
+        {
+            // LineageWalk already projects each history page in rollback mode.
+            if store.config.sqlite.prefers_rollback_journal().await {
+                return Ok(());
+            }
+            return crate::local::thread_history_materialization::materialize_to_sqlite(
+                store,
+                rollout_id,
+                recorder.rollout_path(),
+            )
+            .await;
+        }
+        if indexed {
+            return Ok(());
+        }
     }
+    Err(ThreadStoreError::Unsupported { operation })
 }
 
 async fn load_inherited_summary_items(
@@ -322,10 +415,12 @@ pub(super) fn stored_turn_row(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult
         .transpose()
         .map_err(super::thread_history_error)?;
     Ok(StoredTurnRow {
+        metadata_position: row.try_get("metadata_position")?,
         position: RolloutHistoryPosition {
             rollout_ordinal: row.try_get("rollout_ordinal")?,
         },
         turn_id: row.try_get("turn_id")?,
+        client_turn_id: row.try_get("client_turn_id")?,
         root_turn_id: row.try_get("root_turn_id")?,
         status,
         error,

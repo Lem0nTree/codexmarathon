@@ -66,7 +66,7 @@ fn edits_beyond_the_catalog_description_cap_keep_the_same_fingerprint() {
             .unwrap();
         prepared
             .entries_for_render(
-                &rendered, /*grants*/ None, /*primary_environment*/ None,
+                &rendered, /*grants*/ None, /*repository_environment*/ None,
             )
             .into_values()
             .next()
@@ -440,6 +440,201 @@ fn host_only_prompts_preserve_existing_behavior_with_and_without_aliases() {
       - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.
     - Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.
     "###);
+
+    for (catalog, compress) in [
+        (&unaliased_catalog, false),
+        (&catalog, false),
+        (&catalog, true),
+    ] {
+        for omit in [false, true] {
+            let policy = SkillCatalogRenderPolicy::CORE_COMPATIBLE
+                .with_host_path_compression(compress)
+                .with_omitted_descriptions(omit);
+            let render = |policy| {
+                PreparedSkillCatalog::new(catalog, policy)
+                    .render(
+                        SkillMetadataBudget::Characters(8_000),
+                        /*include_skills_usage_instructions*/ true,
+                    )
+                    .unwrap()
+            };
+            let paths = render(policy);
+            let names = render(policy.with_pathless_host_skills(/*pathless_host_skills*/ true));
+            assert_eq!(names.prompt.kind, paths.prompt.kind);
+            assert!(names.skill_root_lines.is_empty());
+            let body = names
+                .into_fragment(/*include_skills_usage_instructions*/ true)
+                .unwrap()
+                .body()
+                .expect_text();
+            assert!(body.contains("skills.read"));
+            assert!(body.contains("until EOF"));
+            assert!(!body.contains("### Skill roots"));
+            assert!(!body.contains("(file:"));
+            assert!(!body.contains("the listed path"));
+            assert_eq!(body.contains("Alpha skill."), !omit);
+        }
+    }
+}
+
+#[test]
+fn a_single_standalone_skill_saves_space_including_its_root_table() {
+    let catalog = SkillCatalog {
+        entries: vec![
+            entry(
+                "outline",
+                "Draft an outline.",
+                /*short_description*/ None,
+            )
+            .with_alias_root("/skills"),
+        ],
+        ..SkillCatalog::default()
+    };
+    let render = |policy| {
+        available_skills_fragment(
+            &catalog,
+            /*include_skills_usage_instructions*/ false,
+            policy,
+            SkillMetadataBudget::Characters(8_000),
+        )
+        .expect("standalone catalog")
+        .body()
+        .expect_text()
+    };
+    let policy = SkillCatalogRenderPolicy::CORE_COMPATIBLE;
+    let original = render(policy);
+    let compact = render(policy.with_host_path_compression(/*compress_host_paths*/ true));
+    assert!(compact.contains("- `r0` = `/skills`"));
+    assert!(compact.contains("- outline [r0]: Draft an outline."));
+    assert!(compact.len() < original.len());
+}
+
+#[test]
+fn compact_paths_use_the_exact_host_folder_and_preserve_distinct_roots() {
+    let user = "/Users/test/.codex/skills";
+    let repo = "/work/project/.agents/skills";
+    let catalog = SkillCatalog {
+        entries: [
+            (user, "review", "review"),
+            (repo, "review", "review"),
+            (user, "drive:sheets", "sheets"),
+            (user, "docs:db:migrate", "migrate"),
+            (user, ":orphan", "orphan"),
+            (user, "check", "nested/check"),
+            (user, "docs:guide", "Guide"),
+            (user, "summary", "summarize"),
+        ]
+        .into_iter()
+        .map(|(root, name, folder)| {
+            entry_with_path(
+                name,
+                "Instructions",
+                /*short_description*/ None,
+                &format!("{root}/{folder}/SKILL.md"),
+            )
+            .with_alias_root(root)
+        })
+        .collect(),
+        ..SkillCatalog::default()
+    };
+    let policy = SkillCatalogRenderPolicy::EXTENSION_COMPATIBLE
+        .with_host_path_compression(/*compress_host_paths*/ true);
+    let rendered = render_available_skills(
+        &catalog,
+        policy,
+        SkillMetadataBudget::Characters(8_000),
+        /*include_skills_usage_instructions*/ false,
+        /*alias_plan*/ None,
+    )
+    .unwrap();
+    assert_eq!(
+        rendered.skill_root_lines,
+        [format!("- `r0` = `{user}`"), format!("- `r1` = `{repo}`"),]
+    );
+    assert_eq!(
+        rendered.skill_lines,
+        [
+            "- review [r0]: Instructions",
+            "- review [r1]: Instructions",
+            "- drive:sheets [r0]: Instructions",
+            "- docs:db:migrate: Instructions (file: r0/migrate/SKILL.md)",
+            "- :orphan: Instructions (file: r0/orphan/SKILL.md)",
+            "- check: Instructions (file: r0/nested/check/SKILL.md)",
+            "- docs:guide: Instructions (file: r0/Guide/SKILL.md)",
+            "- summary: Instructions (file: r0/summarize/SKILL.md)",
+        ]
+    );
+}
+
+#[test]
+fn compact_intro_keeps_mixed_host_skills_within_the_catalog_budget() {
+    let root = format!("/{}", "long-skills-root/".repeat(8).trim_end_matches('/'));
+    let catalog = SkillCatalog {
+        entries: [
+            ("notes:release-notes", "release-notes/SKILL.md"),
+            ("review", "review/SKILL.md"),
+            ("test", "test/SKILL.md"),
+            ("renamed", "original/SKILL.md"),
+            ("nested", "extras/nested/SKILL.md"),
+            ("readme", "readme/INSTRUCTIONS.md"),
+        ]
+        .into_iter()
+        .map(|(name, relative_path)| {
+            entry_with_path(
+                name,
+                "Description.",
+                /*short_description*/ None,
+                &format!("{root}/{relative_path}"),
+            )
+            .with_alias_root(root.clone())
+        })
+        .collect(),
+        ..SkillCatalog::default()
+    };
+    let budget = SkillMetadataBudget::Tokens(90);
+    let rendered = render_available_skills(
+        &catalog,
+        SkillCatalogRenderPolicy::EXTENSION_COMPATIBLE
+            .with_host_path_compression(/*compress_host_paths*/ true)
+            .with_omitted_descriptions(/*omit_descriptions*/ true),
+        budget,
+        /*include_skills_usage_instructions*/ false,
+        /*alias_plan*/ None,
+    )
+    .expect("bounded host catalog");
+    assert_eq!(
+        rendered.skill_lines,
+        [
+            "- notes:release-notes [r0]",
+            "- review [r0]",
+            "- test [r0]",
+            "- renamed: (file: r0/original/SKILL.md)",
+            "- nested: (file: r0/extras/nested/SKILL.md)",
+            "- readme: (file: r0/readme/INSTRUCTIONS.md)",
+        ]
+    );
+    assert!(
+        rendered.metadata_cost(budget, /*include_skills_usage_instructions*/ false)
+            <= budget.limit()
+    );
+}
+
+#[test]
+fn compact_description_budget_includes_the_separator() {
+    // The first character fills the last estimated token exactly. Counting only
+    // one byte for ": " would let the following ASCII character spill over.
+    let skill = entry("test", "éab", /*short_description*/ None);
+    let policy = SkillCatalogRenderPolicy::CORE_COMPATIBLE
+        .with_host_path_compression(/*compress_host_paths*/ true);
+    for budget in [
+        SkillMetadataBudget::Characters(0),
+        SkillMetadataBudget::Tokens(0),
+    ] {
+        let line = SkillLine::with_locator(&skill, policy, "r0/test/SKILL.md".to_string());
+        let limit = metadata_line_cost(budget, "- test [r0]: é");
+        let rendered = render_skill_lines(vec![line], budget.with_limit(limit));
+        assert_eq!(rendered.lines, ["- test [r0]: é"]);
+    }
 }
 
 #[test]
@@ -641,6 +836,7 @@ async fn host_alias_roots_follow_core_discovery_order() -> Result<(), Box<dyn st
             turn_id: Some("turn-1".to_string()),
             executor_roots: Vec::new(),
             host_snapshot: Some(Arc::new(HostSkillsSnapshot::new(Arc::new(outcome)))),
+            include_plugin_descriptions: false,
             include_host_skills: true,
             include_bundled_skills: false,
             include_cloud_skills: false,
@@ -1017,6 +1213,7 @@ async fn singleton_plugin_versions_share_the_marketplace_alias_root()
             turn_id: Some("turn-1".to_string()),
             executor_roots: Vec::new(),
             host_snapshot: Some(Arc::new(HostSkillsSnapshot::new(Arc::new(outcome)))),
+            include_plugin_descriptions: false,
             include_host_skills: true,
             include_bundled_skills: false,
             include_cloud_skills: false,

@@ -26,9 +26,8 @@ pub use codex_cloud_client::EnvironmentSelection;
 pub use codex_cloud_client::ProjectEnvironment;
 pub use codex_cloud_client::SavedEnvironment;
 mod path;
-mod remote;
+use codex_app_server_remote_client as remote;
 mod remote_addr;
-mod remote_websocket;
 pub use cloud::CLOUD_RECOVERY_NETWORK_BLOCKED;
 pub use cloud::CloudClient;
 pub use cloud::CloudCommand;
@@ -36,12 +35,11 @@ pub use cloud::CloudOperation;
 pub use cloud::CloudRecoveryRelease;
 pub use cloud::CloudRequestHandle;
 pub use cloud::CloudUserMessageReceipt;
+pub use cloud::PreparedResumeEnded;
 pub use cloud_backend::CloudRecoverySignInChanged;
 mod server_request;
 pub use server_request::AppServerReplyHandle;
 
-use std::error::Error;
-use std::fmt;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
@@ -55,6 +53,8 @@ pub use codex_app_server::in_process::InProcessServerEvent;
 use codex_app_server::in_process::InProcessStartArgs;
 use codex_app_server::in_process::LogDbLayer;
 pub use codex_app_server::in_process::StateDbHandle;
+pub use codex_app_server::in_process::ThreadPermissions;
+use codex_app_server::in_process::ThreadPermissionsReader;
 pub use codex_app_server::verified_local_daemon_socket;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientNotification;
@@ -65,8 +65,8 @@ use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::Result as JsonRpcResult;
-use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadSource;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
@@ -75,7 +75,9 @@ use codex_core::config::Config;
 pub use codex_core::otel_init::build_provider as build_otel_provider;
 pub use codex_exec_server::EnvironmentManager;
 pub use codex_exec_server::ExecServerRuntimeOptions;
+use codex_features::Feature;
 use codex_feedback::CodexFeedback;
+use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::de::DeserializeOwned;
@@ -111,118 +113,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 // Covers the embedded drain, its analytics flush, and final task join.
 const IN_PROCESS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Raw app-server request result for typed in-process requests.
-///
-/// Even on the in-process path, successful responses still travel back through
-/// the same JSON-RPC result envelope used by socket/stdio transports because
-/// `MessageProcessor` continues to produce that shape internally.
-pub type RequestResult = std::result::Result<JsonRpcResult, JSONRPCErrorError>;
-
-#[derive(Debug, Clone)]
-pub enum AppServerEvent {
-    Lagged {
-        skipped: usize,
-    },
-    ServerNotification(Box<ServerNotification>),
-    ServerRequest(Box<ServerRequest>),
-    /// A native Cloud reply stream ended. The underlying thread can still be running.
-    ThreadStreamDisconnected(Box<codex_app_server_protocol::ErrorNotification>),
-    /// The Cloud worker is listening again on the same conversation.
-    ThreadStreamReconnected(String),
-    Disconnected {
-        message: String,
-    },
-}
-
-impl From<InProcessServerEvent> for AppServerEvent {
-    fn from(value: InProcessServerEvent) -> Self {
-        match value {
-            InProcessServerEvent::Lagged { skipped } => Self::Lagged { skipped },
-            InProcessServerEvent::ServerNotification(notification) => {
-                Self::ServerNotification(notification)
-            }
-            InProcessServerEvent::ServerRequest(request) => Self::ServerRequest(request),
-        }
-    }
-}
-
-/// Layered error for [`InProcessAppServerClient::request_typed`].
-///
-/// This keeps transport failures, server-side JSON-RPC failures, and response
-/// decode failures distinct so callers can decide whether to retry, surface a
-/// server error, or treat the response as an internal request/response mismatch.
-#[derive(Debug)]
-pub enum TypedRequestError {
-    Transport {
-        method: String,
-        source: IoError,
-    },
-    Server {
-        method: String,
-        source: JSONRPCErrorError,
-    },
-    Deserialize {
-        method: String,
-        source: serde_json::Error,
-    },
-}
-
-impl fmt::Display for TypedRequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transport { method, source } => {
-                write!(f, "{method} transport error: {source}")
-            }
-            Self::Server { method, source } => {
-                write!(
-                    f,
-                    "{method} failed: {} (code {})",
-                    source.message, source.code
-                )?;
-                if let Some(data) = source.data.as_ref() {
-                    write!(f, ", data: {data}")?;
-                }
-                Ok(())
-            }
-            Self::Deserialize { method, source } => {
-                write!(f, "{method} response decode error: {source}")
-            }
-        }
-    }
-}
-
-impl Error for TypedRequestError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Transport { source, .. } => Some(source),
-            Self::Server { .. } => None,
-            Self::Deserialize { source, .. } => Some(source),
-        }
-    }
-}
-
-// Await transport in a separate statement before calling this: dropping the
-// completed future must precede any caller-provided Deserialize implementation.
-fn decode_typed_response<T>(
-    method: &str,
-    response: IoResult<RequestResult>,
-) -> Result<T, TypedRequestError>
-where
-    T: DeserializeOwned,
-{
-    let response = response.map_err(|source| TypedRequestError::Transport {
-        method: method.to_string(),
-        source,
-    })?;
-    let result = response.map_err(|source| TypedRequestError::Server {
-        method: method.to_string(),
-        source,
-    })?;
-    serde_json::from_value(result).map_err(|source| TypedRequestError::Deserialize {
-        method: method.to_string(),
-        source,
-    })
-}
+pub use codex_app_server_remote_client::AppServerEvent;
+pub use codex_app_server_remote_client::RequestResult;
+pub use codex_app_server_remote_client::TypedRequestError;
+use codex_app_server_remote_client::decode_typed_response;
 
 #[derive(Clone)]
 pub struct InProcessClientStartArgs {
@@ -362,6 +256,7 @@ enum ClientCommand {
 /// boundary.
 pub struct InProcessAppServerClient {
     command_tx: mpsc::Sender<ClientCommand>,
+    thread_permissions_reader: ThreadPermissionsReader,
     event_rx: mpsc::UnboundedReceiver<InProcessServerEvent>,
     worker_handle: tokio::task::JoinHandle<()>,
 }
@@ -378,6 +273,17 @@ pub enum AppServerRequestHandle {
     Remote(crate::remote::RemoteAppServerRequestHandle),
 }
 
+impl AppServerRequestHandle {
+    /// Operating system reported by the app-server that serves these requests.
+    pub fn platform_os(&self) -> Option<&str> {
+        match self {
+            Self::InProcess(_) => Some(std::env::consts::OS),
+            Self::Remote(client) => client.platform_os.as_deref(),
+            Self::Cloud(_) => None,
+        }
+    }
+}
+
 pub enum AppServerClient {
     Cloud(CloudClient),
     InProcess(InProcessAppServerClient),
@@ -390,10 +296,17 @@ impl InProcessAppServerClient {
     /// The returned client is ready for requests and ordered event consumption.
     /// Request queues remain bounded without blocking on unread notifications.
     pub async fn start(args: InProcessClientStartArgs) -> IoResult<Self> {
+        let prefer_search_mcp = args.experimental_api
+            && matches!(
+                args.session_source,
+                SessionSource::Cli | SessionSource::Exec
+            )
+            && args.config.features.enabled(Feature::PreferSearchMcp);
         let channel_capacity = args.channel_capacity.max(1);
         let mut handle =
             codex_app_server::in_process::start(args.into_runtime_start_args()).await?;
         let request_sender = handle.sender();
+        let thread_permissions_reader = handle.thread_permissions_reader();
         let (command_tx, mut command_rx) = mpsc::channel::<ClientCommand>(channel_capacity);
         // e9996ec62a preserved transcript events by awaiting a bounded queue, but that can
         // deadlock a foreground request whose response is behind unread notifications.
@@ -407,7 +320,10 @@ impl InProcessAppServerClient {
                 tokio::select! {
                     command = command_rx.recv() => {
                         match command {
-                            Some(ClientCommand::Request { request, response_tx }) => {
+                            Some(ClientCommand::Request { mut request, response_tx }) => {
+                                if prefer_search_mcp {
+                                    apply_search_preference(&mut request);
+                                }
                                 let request_sender = request_sender.clone();
                                 // Request waits happen on a detached task so
                                 // this loop can keep draining runtime events
@@ -500,6 +416,7 @@ impl InProcessAppServerClient {
 
         Ok(Self {
             command_tx,
+            thread_permissions_reader,
             event_rx,
             worker_handle,
         })
@@ -509,6 +426,11 @@ impl InProcessAppServerClient {
         InProcessAppServerRequestHandle {
             command_tx: self.command_tx.clone(),
         }
+    }
+
+    /// Reads effective permissions for a thread loaded in this embedded server.
+    pub async fn thread_permissions(&self, thread_id: ThreadId) -> IoResult<ThreadPermissions> {
+        self.thread_permissions_reader.read(thread_id).await
     }
 
     /// Sends a typed client request and returns raw JSON-RPC result.
@@ -614,6 +536,7 @@ impl InProcessAppServerClient {
     pub async fn shutdown(self) -> IoResult<()> {
         let Self {
             command_tx,
+            thread_permissions_reader: _,
             event_rx,
             worker_handle,
         } = self;
@@ -732,6 +655,21 @@ impl InProcessAppServerRequestHandle {
 }
 
 impl AppServerRequestHandle {
+    /// Lists linked skills and ChatGPT skill names for the selected Cloud account.
+    /// A missing inventory means discovery failed but the account was reverified.
+    pub async fn cloud_account_skills(
+        &self,
+    ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+        match self {
+            Self::Cloud(handle) => handle.uploaded_skills().await,
+            Self::InProcess(_) | Self::Remote(_) => {
+                color_eyre::eyre::bail!(
+                    "Account skill discovery requires the native Cloud transport."
+                );
+            }
+        }
+    }
+
     /// Starts a native Cloud thread with a saved config or a default project checkout.
     pub async fn start_cloud_thread_with_environment(
         &self,
@@ -777,10 +715,15 @@ impl AppServerRequestHandle {
         }
     }
 
-    pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
+    pub async fn request(&self, mut request: ClientRequest) -> IoResult<RequestResult> {
         match self {
             Self::InProcess(handle) => handle.request(request).await,
-            Self::Remote(handle) => handle.request(request).await,
+            Self::Remote(handle) => {
+                if handle.prefers_search_mcp() {
+                    apply_search_preference(&mut request);
+                }
+                handle.request(request).await
+            }
             Self::Cloud(handle) => handle.request(request).await,
         }
     }
@@ -793,6 +736,28 @@ impl AppServerRequestHandle {
         let response = self.request(request).await;
         decode_typed_response(method, response)
     }
+}
+
+// Apply once at dispatch so auxiliary CLI launches follow the same preference.
+fn apply_search_preference(request: &mut ClientRequest) {
+    let choice = match request {
+        ClientRequest::ThreadStart { params, .. } => {
+            // Temporary structured requests intentionally have no environments.
+            if matches!(params.thread_source, Some(ThreadSource::Feature(_)))
+                && params.environments.as_ref().is_some_and(Vec::is_empty)
+            {
+                return;
+            }
+            &mut params.use_search_mcp
+        }
+        ClientRequest::ThreadResume { params, .. } => &mut params.use_search_mcp,
+        // Prediction forks inherit the parent's config and reject launch overrides.
+        ClientRequest::ThreadFork { params, .. } if !params.experimental_prediction_mode => {
+            &mut params.use_search_mcp
+        }
+        _ => return,
+    };
+    choice.get_or_insert(true);
 }
 
 impl AppServerClient {
@@ -828,7 +793,7 @@ impl AppServerClient {
     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
         match self {
             Self::InProcess(client) => client.request(request).await,
-            Self::Remote(client) => client.request(request).await,
+            Self::Remote(_) => self.request_handle().request(request).await,
             Self::Cloud(client) => client.request(request).await,
         }
     }
@@ -901,6 +866,7 @@ impl AppServerClient {
 
 #[cfg(test)]
 mod tests {
+    mod cli_search_tests;
     #[path = "reply_tests.rs"]
     mod replies;
     use super::*;
@@ -984,12 +950,17 @@ mod tests {
         }
     }
 
-    async fn start_test_client_with_capacity(
+    async fn start_test_client_with_options(
         session_source: SessionSource,
         channel_capacity: usize,
+        enabled_features: &[Feature],
     ) -> TestClient {
         let codex_home = TempDir::new().expect("temp dir");
-        let config = Arc::new(build_test_config_for_codex_home(codex_home.path()).await);
+        let mut config = build_test_config_for_codex_home(codex_home.path()).await;
+        for &feature in enabled_features {
+            config.features.enable(feature).unwrap();
+        }
+        let config = Arc::new(config);
         let state_db = init_state_db(config.as_ref())
             .await
             .expect("state db should initialize for in-process test");
@@ -1026,7 +997,8 @@ mod tests {
     }
 
     async fn start_test_client(session_source: SessionSource) -> TestClient {
-        start_test_client_with_capacity(session_source, DEFAULT_IN_PROCESS_CHANNEL_CAPACITY).await
+        start_test_client_with_options(session_source, DEFAULT_IN_PROCESS_CHANNEL_CAPACITY, &[])
+            .await
     }
 
     async fn start_test_remote_server<F, Fut>(handler: F) -> String
@@ -1205,6 +1177,7 @@ mod tests {
             thread_id: "thread".to_string(),
             turn: codex_app_server_protocol::Turn {
                 id: "turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1379,7 +1352,7 @@ mod tests {
     #[tokio::test]
     async fn tiny_channel_capacity_still_supports_request_roundtrip() {
         let client =
-            start_test_client_with_capacity(SessionSource::Exec, /*channel_capacity*/ 1).await;
+            start_test_client_with_options(SessionSource::Exec, /*channel_capacity*/ 1, &[]).await;
         let _response: ConfigRequirementsReadResponse = client
             .request_typed(ClientRequest::ConfigRequirementsRead {
                 request_id: RequestId::Integer(1),
@@ -1393,7 +1366,7 @@ mod tests {
     #[tokio::test]
     async fn unread_lossless_notifications_do_not_block_in_process_requests() {
         let mut client =
-            start_test_client_with_capacity(SessionSource::Cli, /*channel_capacity*/ 1).await;
+            start_test_client_with_options(SessionSource::Cli, /*channel_capacity*/ 1, &[]).await;
         let thread: ThreadStartResponse = client
             .request_typed(ClientRequest::ThreadStart {
                 request_id: RequestId::Integer(1),
@@ -2213,6 +2186,7 @@ mod tests {
 
         let mut client = InProcessAppServerClient {
             command_tx,
+            thread_permissions_reader: ThreadPermissionsReader::default(),
             event_rx,
             worker_handle,
         };
@@ -2321,6 +2295,7 @@ mod tests {
         });
         let client = InProcessAppServerClient {
             command_tx,
+            thread_permissions_reader: ThreadPermissionsReader::default(),
             event_rx,
             worker_handle,
         };

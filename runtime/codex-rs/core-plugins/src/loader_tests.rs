@@ -14,29 +14,24 @@ use codex_skills::SkillLoadFuture;
 use codex_utils_plugins::AGENT_PLUGIN_SCHEMA_URI;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::Barrier;
 
-// Yield at the skill loader so the buffered stream can poll its other plugin loads.
-struct OverlapTrackingSkillRootLoader {
+// Hold each plugin's skill scan until all configured plugins have reached it.
+struct BarrierSkillRootLoader {
     delegate: Arc<dyn SkillRootLoader<PluginSkillRoot>>,
-    active: AtomicUsize,
-    max_active: AtomicUsize,
+    ready: Barrier,
 }
 
-impl SkillRootLoader<PluginSkillRoot> for OverlapTrackingSkillRootLoader {
+impl SkillRootLoader<PluginSkillRoot> for BarrierSkillRootLoader {
     fn load_roots(
         &self,
         request: SkillRootLoadRequest<PluginSkillRoot>,
     ) -> SkillLoadFuture<'_, LoadedSkills> {
         Box::pin(async move {
-            let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
-            self.max_active.fetch_max(active, Ordering::Relaxed);
-            tokio::task::yield_now().await;
-            let result = self.delegate.load_roots(request).await;
-            self.active.fetch_sub(1, Ordering::Relaxed);
-            result
+            self.ready.wait().await;
+            self.delegate.load_roots(request).await
         })
     }
 }
@@ -60,10 +55,7 @@ fn user_layer(path: AbsolutePathBuf, config: &str) -> ConfigLayerEntry {
 async fn concurrent_plugin_loads_preserve_mcp_precedence_and_hook_warnings() {
     let temp_dir = TempDir::new().expect("tempdir");
     let mut config = String::new();
-    // Exercise more than one buffer of actual file reads, with conflicting MCP definitions.
-    let names: Vec<_> = (0..MAX_CONCURRENT_PLUGIN_LOADS + 2)
-        .map(|index| format!("plugin-{index:02}"))
-        .collect();
+    let names: Vec<_> = (0..10).map(|index| format!("plugin-{index:02}")).collect();
     // Declare plugin-00 last. Its name sorts first, so its shared MCP server should win.
     for name in names.iter().rev() {
         let root = temp_dir
@@ -118,28 +110,26 @@ async fn concurrent_plugin_loads_preserve_mcp_precedence_and_hook_warnings() {
             .await,
         );
     }
-    let overlap_loader = OverlapTrackingSkillRootLoader {
+    let skill_loader = BarrierSkillRootLoader {
         delegate: Arc::clone(&skill_root_loader),
-        active: AtomicUsize::new(0),
-        max_active: AtomicUsize::new(0),
+        ready: Barrier::new(names.len()),
     };
-    let loaded = load_plugins_from_layer_stack(
-        &stack,
-        &config.plugins,
-        RemoteInstalledPluginsSnapshot::default(),
-        &store,
-        /*plugin_skill_snapshots*/ None,
-        Some(Product::Codex),
-        /*remote_global_catalog_active*/ false,
-        &overlap_loader,
+    let loaded = tokio::time::timeout(
+        Duration::from_secs(10),
+        load_plugins_from_layer_stack(
+            &stack,
+            &config.plugins,
+            RemoteInstalledPluginsSnapshot::default(),
+            &store,
+            /*plugin_skill_snapshots*/ None,
+            Some(Product::Codex),
+            /*remote_global_catalog_active*/ false,
+            &skill_loader,
+        ),
     )
-    .await;
+    .await
+    .expect("all configured plugins should reach the skill loader together");
     assert_eq!(loaded, expected);
-    assert!(
-        (2..=MAX_CONCURRENT_PLUGIN_LOADS)
-            .contains(&overlap_loader.max_active.load(Ordering::Relaxed)),
-        "plugin skill loads should overlap without exceeding the buffer",
-    );
     assert!(loaded.iter().all(|plugin| plugin.has_enabled_skills));
     assert!(
         loaded
@@ -396,12 +386,25 @@ async fn legacy_manifest_can_point_at_root_mcp_json() {
 }
 
 #[tokio::test]
-async fn installed_agent_plugin_uses_isolated_data_root_for_stdio_mcp() {
+async fn installed_agent_plugin_shares_its_isolated_data_root_with_declared_hooks() {
     let temp_dir = TempDir::new().expect("tempdir");
     let plugin_root = temp_dir.path().join("plugins/cache/c/a-b/local");
     write_file(
         &plugin_root.join("plugin.json"),
-        &format!(r#"{{"$schema":"{AGENT_PLUGIN_SCHEMA_URI}","name":"a-b"}}"#),
+        &serde_json::json!({
+            "$schema": AGENT_PLUGIN_SCHEMA_URI,
+            "name": "a-b",
+            "extensions": {"com.openai": {"hooks": "./.codex-plugin/hooks.json"}},
+        })
+        .to_string(),
+    );
+    write_file(
+        &plugin_root.join(".codex-plugin/plugin.json"),
+        r#"{"name":"a-b","hooks":"./hooks/legacy.json"}"#,
+    );
+    write_file(
+        &plugin_root.join(".codex-plugin/hooks.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo check"}]}]}}"#,
     );
     write_file(
         &plugin_root.join("mcp.json"),
@@ -452,9 +455,18 @@ async fn installed_agent_plugin_uses_isolated_data_root_for_stdio_mcp() {
         .expect("absolute Agent Plugin data root")
         .canonicalize()
         .expect("canonical Agent Plugin data root");
-    let server = plugins
-        .first()
-        .and_then(|plugin| plugin.mcp_servers.get("example"))
+    let plugin = plugins.first().expect("loaded Agent plugin");
+    let [hook] = plugin.hook_sources.as_slice() else {
+        panic!("expected exactly one declared hook source");
+    };
+    assert_eq!(hook.source_relative_path, ".codex-plugin/hooks.json");
+    assert_eq!(
+        hook.plugin_data_root.canonicalize().unwrap(),
+        expected_data_root
+    );
+    let server = plugin
+        .mcp_servers
+        .get("example")
         .expect("Agent plugin stdio MCP server");
     let McpServerTransportConfig::Stdio { env, .. } = &server.transport else {
         panic!("expected stdio MCP server");
@@ -513,7 +525,7 @@ fn configured_plugins_from_stack_merges_enabled_effective_layers() {
     let project_mcp_servers = HashMap::from([(
         "example".to_string(),
         PluginMcpServerConfig {
-            enabled: false,
+            enabled: Some(false),
             ..PluginMcpServerConfig::default()
         },
     )]);
@@ -562,6 +574,31 @@ fn configured_plugins_from_stack_merges_enabled_effective_layers() {
         config.plugins.plugins["profile"].mcp_servers,
         project_mcp_servers
     );
+}
+
+#[test]
+fn bundled_mcp_server_enablement_requires_an_explicit_override() {
+    for (bundled, policy, expected) in [
+        (false, "codex_app.enabled = true", true),
+        (true, "codex_app.enabled = false", false),
+        (
+            false,
+            "codex_app.tools.read.approval_mode = 'approve'",
+            false,
+        ),
+        (true, "codex_app = {}", true),
+        (false, "", false),
+        (true, "", true),
+    ] {
+        let policies = toml::from_str(policy).unwrap();
+        let server = serde_json::from_value(serde_json::json!({
+            "command": "node", "enabled": bundled
+        }))
+        .unwrap();
+        let mut servers = HashMap::from([("codex_app".to_string(), server)]);
+        apply_configured_plugin_mcp_server_policies(&policies, &mut servers);
+        assert_eq!(servers["codex_app"].enabled, expected, "{policy}");
+    }
 }
 
 #[tokio::test]
@@ -923,6 +960,7 @@ fn load_sources(plugin_root: &AbsolutePathBuf) -> (Vec<PluginHookSource>, Vec<St
         &plugin_id(),
         &plugin_data_root,
         &loaded_manifest.manifest.paths,
+        loaded_manifest.format,
     )
 }
 
@@ -948,6 +986,87 @@ fn assert_sources(sources: &[PluginHookSource], expected_relative_paths: &[&str]
             .collect::<Vec<_>>(),
         vec![1; expected_relative_paths.len()]
     );
+}
+
+#[test]
+fn agent_plugin_requires_a_regular_hook_file() {
+    let (_tmp, root) = plugin_root();
+    fs::write(
+        root.join("plugin.json"),
+        serde_json::json!({
+            "$schema": AGENT_PLUGIN_SCHEMA_URI,
+            "name": "demo-plugin",
+            "extensions": {"com.openai": {"hooks": "./hooks"}},
+        })
+        .to_string(),
+    )
+    .expect("write root manifest");
+    write_hook_file(&root, "hooks/hooks.json", "SessionStart", "echo default");
+
+    let (sources, warnings) = load_sources(&root);
+
+    assert_sources(&sources, &[]);
+    assert_eq!(
+        warnings,
+        vec![format!(
+            "expected a regular hooks file inside the plugin root: {}",
+            root.join("hooks").display()
+        )]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_plugin_skips_hook_paths_with_symlinked_components() {
+    let (_tmp, root) = plugin_root();
+    write_hook_file(&root, "hooks/check.json", "PreToolUse", "echo check");
+    std::os::unix::fs::symlink("hooks", root.join("linked-dir")).unwrap();
+    std::os::unix::fs::symlink("hooks/check.json", root.join("linked-file.json")).unwrap();
+    write_file(
+        root.join("plugin.json").as_path(),
+        &serde_json::json!({
+            "$schema": AGENT_PLUGIN_SCHEMA_URI,
+            "name": "demo-plugin",
+            "extensions": {"com.openai": {"hooks": [
+                "./linked-dir/check.json", "./linked-file.json", "./hooks/check.json"
+            ]}},
+        })
+        .to_string(),
+    );
+
+    let (sources, warnings) = load_sources(&root);
+
+    assert_sources(&sources, &["hooks/check.json"]);
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("linked-dir"));
+    assert!(warnings[1].contains("linked-file.json"));
+}
+
+#[tokio::test]
+async fn hooks_only_load_warns_when_agent_plugin_data_directory_cannot_be_created() {
+    let home = TempDir::new().unwrap();
+    let store = PluginStore::new(home.path().to_path_buf());
+    let id = PluginId::parse("example@test").unwrap();
+    let root = store.plugin_root(&id, "local");
+    write_file(
+        root.join("plugin.json").as_path(),
+        &serde_json::json!({
+            "$schema": AGENT_PLUGIN_SCHEMA_URI,
+            "name": "example",
+            "extensions": {"com.openai": {"hooks": "./check.json"}},
+        })
+        .to_string(),
+    );
+    write_hook_file(&root, "check.json", "PreToolUse", "echo check");
+    let data_root = store.plugin_data_root_for_format(&id, PluginManifestFormat::AgentPlugin);
+    write_file(data_root.as_path(), "not a directory");
+
+    let config = toml::from_str("enabled = true").unwrap();
+    let plugin = load_plugin(id.as_key(), &config, &store, &PluginLoadScope::HooksOnly).await;
+
+    assert!(plugin.hook_sources.is_empty());
+    assert_eq!(plugin.hook_load_warnings.len(), 1);
+    assert!(plugin.hook_load_warnings[0].contains(&data_root.display().to_string()));
 }
 
 #[test]

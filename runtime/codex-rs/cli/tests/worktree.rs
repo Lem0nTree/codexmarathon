@@ -1,6 +1,7 @@
 //! Exercises interactive destination policy, startup and fork, and ownership before the first turn.
 
 use anyhow::Context as _;
+use codex_protocol::config_types::WebSearchMode;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -196,6 +197,7 @@ features.daemon_auto_start = {}
 features.mcp_oauth_refresh_coordination = true
 model_provider = "local"
 model = "test-model"
+web_search = "disabled"
 sandbox_mode = "workspace-write"
 windows.sandbox = "unelevated"
 tui.disable_paste_burst = true
@@ -310,6 +312,14 @@ trust_level = "trusted"
         "-c".into(),
         "suppress_unstable_features_warning=true".into(),
     ];
+    // The CLI and daemon both honor machine-wide search restrictions.
+    let requested_search = codex_core::config::ConfigBuilder::default()
+        .codex_home(home.clone())
+        .cli_overrides(vec![("web_search".into(), "live".into())])
+        .build()
+        .await?
+        .web_search_mode
+        .value();
     let mut owner = None;
     let mut previous: Vec<String> = Vec::new();
     let prompt = "describe checkout";
@@ -390,6 +400,10 @@ trust_level = "trusted"
             .mount(&server)
             .await;
         let mut args = worktree_args.clone();
+        let live_search = previous.is_empty() || explicit_cd;
+        if live_search {
+            args.push("--search".into());
+        }
         if backend == "daemon" && previous.is_empty() {
             args.extend(["-c".into(), "features.auth_elicitation=true".into()]);
         }
@@ -554,6 +568,8 @@ trust_level = "trusted"
             })
             .await
             .with_context(|| format!("daemon status timed out: {output}"))??;
+            // Dismiss the status modal before sending /quit to the composer.
+            session.writer_sender().send(b"\x03".to_vec()).await?;
         }
         if analytics {
             for reason in ["turn_start", "resize"] {
@@ -635,8 +651,9 @@ trust_level = "trusted"
         } else {
             session.terminate();
         }
-        let exit =
-            tokio::time::timeout(Duration::from_secs(/*secs*/ 10), spawned.exit_rx).await??;
+        let exit = tokio::time::timeout(Duration::from_secs(/*secs*/ 30), spawned.exit_rx)
+            .await
+            .context("timed out waiting for the worktree TUI to exit")??;
         // Include shutdown output: ConPTY can retain the channel after process exit.
         let _ = tokio::time::timeout(Duration::from_secs(/*secs*/ 1), async {
             while let Some(bytes) = stdout.recv().await {
@@ -816,6 +833,29 @@ trust_level = "trusted"
             );
         }
         assert_eq!(body["model"], "destination-model");
+        let search = body["tools"]
+            .as_array()
+            .context("request tools")?
+            .iter()
+            .find(|tool| tool["type"] == "web_search");
+        let mode = if live_search {
+            requested_search
+        } else {
+            WebSearchMode::Disabled
+        };
+        let expected = match mode {
+            WebSearchMode::Disabled => None,
+            WebSearchMode::Cached => Some((Value::Bool(false), false)),
+            WebSearchMode::Live => Some((Value::Bool(true), false)),
+            WebSearchMode::Indexed => Some((Value::Bool(true), true)),
+        };
+        assert_eq!(
+            search.map(|tool| (
+                tool["external_web_access"].clone(),
+                tool["indexed_web_access"] == true
+            )),
+            expected,
+        );
         assert!(context.contains("managed cloud instructions"), "{context}");
         if previous.is_empty() {
             // A legacy summary still says launcher A, but persisted turns use checkout B.

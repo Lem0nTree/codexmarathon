@@ -5,7 +5,6 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_prompts::ResolvedModelMessages;
-use codex_tools::IndirectNamespacePrefixes;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use std::borrow::Cow;
@@ -13,6 +12,7 @@ use std::sync::Arc;
 
 use super::ExecContext;
 use super::PUBLIC_TOOL_NAME;
+use super::code_mode_schema_options;
 use super::handle_runtime_response;
 use super::is_exec_tool_name;
 use super::output::CodeModeToolOutput;
@@ -24,14 +24,20 @@ type CodeModeNestedTool = (Arc<ToolSpec>, Option<Arc<dyn CoreToolRuntime>>);
 
 pub struct CodeModeExecuteHandler {
     spec: ToolSpec,
+    catalog_format: codex_code_mode::ToolCatalogFormat,
     nested_tool_specs: Vec<CodeModeNestedTool>,
 }
 
 impl CodeModeExecuteHandler {
-    pub(crate) fn new(spec: ToolSpec, nested_tool_specs: Vec<CodeModeNestedTool>) -> Self {
+    pub(crate) fn new(
+        spec: ToolSpec,
+        nested_tool_specs: Vec<CodeModeNestedTool>,
+        catalog_format: codex_code_mode::ToolCatalogFormat,
+    ) -> Self {
         Self {
             spec,
             nested_tool_specs,
+            catalog_format,
         }
     }
 
@@ -50,17 +56,14 @@ impl CodeModeExecuteHandler {
             session,
             turn: Arc::clone(&step_context.turn),
         };
-        let code_mode_input_schema_max_bytes = step_context
-            .turn
-            .config
-            .code_mode
-            .tool_input_schema_max_bytes;
+        let schema_options = code_mode_schema_options(&step_context.turn.config);
         let mut enabled_tools = Vec::with_capacity(self.nested_tool_specs.len());
         for (spec, cached_runtime) in &self.nested_tool_specs {
             let definitions = prepare_code_mode_tool_definitions(
                 cached_runtime.as_deref(),
                 || Cow::Borrowed(spec.as_ref()),
-                code_mode_input_schema_max_bytes,
+                schema_options,
+                self.catalog_format,
             );
             match definitions {
                 Cow::Borrowed(definitions) => enabled_tools.extend_from_slice(definitions),
@@ -70,17 +73,14 @@ impl CodeModeExecuteHandler {
         enabled_tools.sort_by(|left, right| left.name.cmp(&right.name));
         enabled_tools.dedup_by(|left, right| left.name == right.name);
         let model_messages = ResolvedModelMessages::from_model(&step_context.settings.model_info);
-        IndirectNamespacePrefixes::new(
-            model_messages.indirect_description_prefixes(),
-            step_context.tool_router.mcp_namespaces(),
-        )
-        .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
-        .apply_code_mode(&mut enabled_tools);
+        step_context
+            .tool_router
+            .indirect_namespace_prefixes(model_messages.indirect_description_prefixes())
+            .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
+            .apply_code_mode(&mut enabled_tools);
         let started_at = std::time::Instant::now();
-        let started_cell = exec
-            .session
-            .services
-            .code_mode_service
+        let code_mode = &exec.session.services.code_mode_service;
+        let started_cell = code_mode
             .execute(
                 codex_code_mode::ExecuteRequest {
                     tool_call_id: call_id.clone(),
@@ -120,9 +120,8 @@ impl CodeModeExecuteHandler {
                 call_id.as_str(),
                 args.code.as_str(),
             );
-        exec.session
-            .services
-            .code_mode_service
+        let starting = code_mode
+            .dispatch_broker
             .mark_cell_ready_for_dispatch(&cell_id, originating_call);
         let response = started_cell
             .initial_response()
@@ -138,16 +137,10 @@ impl CodeModeExecuteHandler {
         // Yielded cells keep running, so terminal lifecycle is only emitted
         // here when the first response also ended the runtime.
         if matches!(response, codex_code_mode::RuntimeResponse::Yielded { .. }) {
-            telemetry.record_cell_timing(
-                &cell_id,
-                codex_extension_api::CodeModeCellTiming::ExecYielded,
-            );
+            starting.record_yield(&exec.session, &call_id);
         } else {
             code_cell_trace.record_ended(&response);
-            exec.session
-                .services
-                .code_mode_service
-                .finish_cell_dispatch(&cell_id);
+            drop(starting);
             exec.session
                 .services
                 .analytics_events_client
@@ -165,7 +158,7 @@ impl CodeModeExecuteHandler {
             &step_context.settings.model_info,
             response,
             args.max_output_tokens,
-            exec.session.services.code_mode_service.output_truncation(),
+            code_mode.output_truncation(),
             wall_time,
             exec.turn.config.code_mode.experimental_show_cell_overhead,
         ))
@@ -181,10 +174,7 @@ impl ToolExecutor<ToolInvocation> for CodeModeExecuteHandler {
         self.spec.clone()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -233,7 +223,7 @@ impl CodeModeExecuteHandler {
                 .execute(
                     session,
                     step_context,
-                    call_id,
+                    call_id.into(),
                     originating_call,
                     input,
                     &mut telemetry,

@@ -68,6 +68,8 @@ async fn rc_menu_snapshot() {
     );
     chat.show_selection_view(pairing("ABCD-EFGH".into()));
     views.push(render_bottom_popup(&chat, /*width*/ 80));
+    chat.show_selection_view(menu(/*connection*/ None, ADMIN_UPDATE_GUIDANCE));
+    views.push(render_bottom_popup(&chat, /*width*/ 80));
     insta::assert_snapshot!("rc_menu", views.join("\n\n"));
 }
 
@@ -90,6 +92,7 @@ async fn rc_from_cloud_uses_only_the_parked_local_daemon() {
         AppServerClient::Cloud(local),
         ThreadParamsMode::Embedded,
     );
+    app.bind_test_backend(cloud_session.backend_id());
     let mut backends = BackendSessions::from_initial(cloud_session, vec![local_session]);
     let mut settings = app.backend_settings();
     settings.target = AppServerTarget::LocalDaemon {
@@ -107,7 +110,10 @@ async fn rc_from_cloud_uses_only_the_parked_local_daemon() {
     app.app_server_target = AppServerTarget::Cloud;
     drop(local_events);
     assert_eq!(
-        backends.next_event(/*paused_backend*/ None).await.0,
+        backends
+            .next_event(app.selected_backend_id(), /*paused_backend*/ None)
+            .await
+            .0,
         local_id
     );
     assert!(!backends.is_listening(local_id));

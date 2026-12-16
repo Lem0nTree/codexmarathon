@@ -1,10 +1,13 @@
 pub(crate) mod apply_patch;
 pub(crate) mod apply_patch_spec;
+mod config;
 mod current_time;
 mod dynamic;
+mod environment_info;
 pub(crate) mod extension_tools;
 mod get_context_remaining;
 pub(crate) mod get_context_remaining_spec;
+pub(crate) mod list_agent_models;
 mod list_available_plugins_to_install;
 pub(crate) mod list_available_plugins_to_install_spec;
 mod mcp;
@@ -60,8 +63,10 @@ pub(crate) use crate::tools::code_mode::CodeModeWaitHandler;
 pub use apply_patch::ApplyPatchHandler;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::AskForApproval;
+pub(crate) use config::ConfigTool;
 pub use current_time::CurrentTimeHandler;
 pub use dynamic::DynamicToolHandler;
+pub(crate) use environment_info::EnvironmentInfoHandler;
 pub use get_context_remaining::GetContextRemainingHandler;
 pub use list_available_plugins_to_install::ListAvailablePluginsToInstallHandler;
 pub use mcp::McpHandler;
@@ -86,6 +91,19 @@ pub use unified_exec::WriteStdinHandler;
 pub use view_image::ViewImageHandler;
 pub(crate) use wait_for_environment::WaitForEnvironmentHandler;
 pub use wait_for_environment::WaitForEnvironmentToolConfig;
+
+/// The canonical namespaces for request tools that previously used plain function names.
+pub(crate) fn request_tool_namespace(name: &str) -> Option<&'static str> {
+    match name {
+        request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME
+        | request_user_input_spec::REQUEST_USER_INPUT_ASYNC_TOOL_NAME
+        | request_user_input_spec::SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME => {
+            Some(request_user_input_spec::MESSAGE_USER_NAMESPACE)
+        }
+        shell_spec::REQUEST_PERMISSIONS_TOOL_NAME => Some(shell_spec::PERMISSIONS_NAMESPACE),
+        _ => None,
+    }
+}
 
 pub(crate) fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>
 where
@@ -161,9 +179,14 @@ where
     parse_arguments(arguments)
 }
 
+pub(super) const LEGACY_ENVIRONMENT_ID_DESCRIPTION: &str =
+    "Environment id from <environment_context>. Omit to use the primary environment.";
+pub(super) const ENVIRONMENT_ID_DESCRIPTION: &str =
+    "ID from <environment_context>. Required when more than one environment is attached.";
+
 #[derive(Deserialize)]
-pub(crate) struct ToolEnvironmentArgs {
-    pub(crate) environment_id: Option<String>,
+struct ToolEnvironmentArgs {
+    environment_id: Option<String>,
 }
 
 fn function_tool_environment<T: serde::de::DeserializeOwned>(
@@ -176,11 +199,11 @@ fn function_tool_environment<T: serde::de::DeserializeOwned>(
         ));
     };
     let environment_id = environment_id(parse_arguments(arguments)?);
-    resolve_tool_environment(
-        &invocation.step_context.environments,
-        environment_id.as_deref(),
-    )
-    .map(ToolEnvironments::single_executor)
+    let env = invocation
+        .step_context
+        .environments
+        .resolve_env(environment_id.as_deref())?;
+    Ok(ToolEnvironments::single_executor(env))
 }
 
 pub(crate) fn selected_executor<'a>(
@@ -190,40 +213,17 @@ pub(crate) fn selected_executor<'a>(
     match environments {
         ToolEnvironments::Arguments(args) if let [(_, env)] = args.as_slice() => Ok(env),
         // Direct handler callers may supply only the step context.
-        ToolEnvironments::All => resolve_tool_environment(snapshot, /*environment_id*/ None),
+        ToolEnvironments::All => Ok(snapshot.resolve_env(/*target*/ None)?),
         _ => Err(FunctionCallError::Fatal(
             "expected one executor for this call".to_string(),
         )),
     }
 }
 
-pub(crate) fn resolve_tool_environment<'a>(
-    environments: &'a TurnEnvironmentSnapshot,
-    environment_id: Option<&str>,
-) -> Result<&'a TurnEnvironment, FunctionCallError> {
-    environment_id.map_or_else(
-        || environments.primary(),
-        |environment_id| {
-            environments
-                .turn_environments()
-                .find(|environment| environment.selection.environment_id == environment_id)
-        },
-    ).ok_or_else(|| {
-        if let Some(environment_id) = environment_id
-            && !environments
-                .all_selections()
-                .iter()
-                .any(|selection| selection.environment_id == environment_id)
-        {
-            return FunctionCallError::RespondToModel(format!(
-                "unknown turn environment id `{environment_id}`"
-            ));
-        }
-        FunctionCallError::RespondToModel(
-            "No usable execution environment is available. Wait for an environment to become available before using this tool."
-                .to_string(),
-        )
-    })
+impl From<crate::environment_selection::ResolveEnvError> for FunctionCallError {
+    fn from(error: crate::environment_selection::ResolveEnvError) -> Self {
+        Self::RespondToModel(error.to_string())
+    }
 }
 
 /// Validates feature/policy constraints for `with_additional_permissions` and

@@ -4,6 +4,7 @@ use super::thread_input::ensure_direct_input_allowed;
 use super::*;
 use codex_config::types::McpServerAuth;
 use codex_core::McpRefreshReason;
+use codex_core::ThreadRegistration;
 use codex_extension_api::McpServerContributionContext;
 use codex_mcp::McpServerKey;
 use codex_mcp::McpServerSource;
@@ -18,6 +19,10 @@ use std::future::Future;
 use crate::thread_state::ThreadStateManager;
 
 const MCP_THREAD_ID_META_KEY: &str = "threadId";
+
+/// Held across thread-scoped MCP work, including detached requests and stream reconnects.
+#[derive(Default)]
+pub(super) struct McpRequests;
 
 #[derive(Clone)]
 pub(crate) struct McpRequestProcessor {
@@ -120,7 +125,13 @@ impl McpRequestProcessor {
     pub(super) async fn load_thread(
         &self,
         thread_id: &str,
-    ) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
+    ) -> Result<
+        (
+            Arc<CodexThread>,
+            tokio::sync::OwnedRwLockReadGuard<McpRequests>,
+        ),
+        JSONRPCErrorError,
+    > {
         let thread_id = ThreadId::from_string(thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
 
@@ -130,7 +141,20 @@ impl McpRequestProcessor {
             .await
             .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
 
-        Ok((thread_id, thread))
+        let guard = thread
+            .thread_extension_data()
+            .get_or_init(tokio::sync::RwLock::<McpRequests>::default)
+            .read_owned()
+            .await;
+        // Idle cleanup may have removed or replaced this runtime while we waited.
+        let registration = self
+            .thread_manager
+            .thread_registration(thread_id, &thread)
+            .await;
+        if !matches!(registration, ThreadRegistration::Current) || thread.has_shutdown_status() {
+            return Err(invalid_request(format!("thread not found: {thread_id}")));
+        }
+        Ok((thread, guard))
     }
 
     async fn mcp_server_oauth_login_response(
@@ -145,13 +169,12 @@ impl McpRequestProcessor {
             scopes,
             timeout_secs,
         } = params;
-        let auth = self.auth_manager.auth().await;
-        let (mcp_config, runtime_context) = match thread_id.as_deref() {
+        let (mcp_config, runtime_context, guard) = match thread_id.as_deref() {
             Some(thread_id) => {
-                let (_, thread) = self.load_thread(thread_id).await?;
+                let (thread, guard) = self.load_thread(thread_id).await?;
                 let (config, runtime_context) =
                     thread.current_mcp_config_and_runtime_context().await;
-                ((*config).clone(), runtime_context)
+                ((*config).clone(), runtime_context, Some(guard))
             }
             None => {
                 let config = self.load_global_config().await?;
@@ -164,9 +187,14 @@ impl McpRequestProcessor {
                     self.thread_manager.environment_manager(),
                     config.cwd.to_path_buf(),
                 );
-                (mcp_config, runtime_context)
+                (mcp_config, runtime_context, None)
             }
         };
+        codex_rmcp_client::ensure_oauth_storage_enabled(
+            mcp_config.mcp_oauth_credentials_store_mode,
+        )
+        .map_err(|error| invalid_request(error.to_string()))?;
+        let auth = self.auth_manager.auth().await;
         let effective_servers = codex_mcp::effective_mcp_servers(&mcp_config, auth.as_ref());
         let key = mcp_config
             .mcp_server_catalog
@@ -240,6 +268,7 @@ impl McpRequestProcessor {
                         client_id: &idp.client_id,
                         client_secret: idp.client_secret.as_ref().map(|secret| secret.as_str()),
                         token_endpoint_auth_method: idp.token_endpoint_auth_method,
+                        store_mode: mcp_config.mcp_oauth_credentials_store_mode,
                         keyring_backend_kind: mcp_config.auth_keyring_backend_kind,
                         callback_port: mcp_config.mcp_oauth_callback_port,
                         callback_url: mcp_config.mcp_oauth_callback_url.as_deref(),
@@ -260,6 +289,8 @@ impl McpRequestProcessor {
                 login.authorization_url,
                 login.login_id,
                 Box::pin(async move {
+                    // Credential commit revalidates the thread after browser sign-in.
+                    let _guard = guard;
                     match completion.wait_for(|state| state.is_complete()).await {
                         Ok(result) => match *result {
                             EnterpriseLoginCompletion::Succeeded => Ok(()),
@@ -391,11 +422,12 @@ impl McpRequestProcessor {
 
         let outgoing = Arc::clone(&self.outgoing);
         let thread = match params.thread_id.as_deref() {
-            Some(thread_id) => Some(self.load_thread(thread_id).await?.1),
+            Some(thread_id) => Some(self.load_thread(thread_id).await?),
             None => None,
         };
         let processor = self.clone();
         let task = async move {
+            let (thread, _guard) = thread.unzip();
             let result = processor
                 .list_mcp_server_status_response(params, thread)
                 .await;
@@ -567,14 +599,19 @@ impl McpRequestProcessor {
             (Arc::new(mcp_config), snapshot)
         };
 
-        let data: Vec<McpServerStatus> = keys
+        let mut data: Vec<McpServerStatus> = keys
             .iter()
-            .map(|key| McpServerStatus {
-                name: key.name().to_owned(),
-                environment_id: key.scoped_environment_id().map(str::to_owned),
-                runtime_status: runtime_statuses.get(key).copied().map(Into::into),
-                plugin_id: mcp_config.mcp_server_catalog.server(key).and_then(
-                    |server| match server.source() {
+            .map(|key| {
+                let server = mcp_config.mcp_server_catalog.server(key);
+                let http_url = server.and_then(|server| match &server.config().transport {
+                    McpServerTransportConfig::StreamableHttp { url, .. } => Some(url.as_str()),
+                    McpServerTransportConfig::Stdio { .. } => None,
+                });
+                McpServerStatus {
+                    name: key.name().to_owned(),
+                    environment_id: key.scoped_environment_id().map(str::to_owned),
+                    runtime_status: runtime_statuses.get(key).copied().map(Into::into),
+                    plugin_id: server.and_then(|server| match server.source() {
                         McpServerSource::Plugin(plugin)
                         | McpServerSource::SelectedPlugin(plugin) => {
                             Some(plugin.plugin_id().to_owned())
@@ -582,38 +619,41 @@ impl McpRequestProcessor {
                         McpServerSource::Config
                         | McpServerSource::Compatibility { .. }
                         | McpServerSource::Extension { .. } => None,
-                    },
-                ),
-                http_origin: mcp_config
-                    .mcp_server_catalog
-                    .server(key)
-                    .and_then(|server| match &server.config().transport {
-                        McpServerTransportConfig::StreamableHttp { url, .. } => {
-                            url::Url::parse(url).ok().and_then(|url| {
-                                matches!(url.scheme(), "http" | "https")
-                                    .then(|| url.origin().ascii_serialization())
-                            })
-                        }
-                        McpServerTransportConfig::Stdio { .. } => None,
                     }),
-                server_info: snapshot.server_infos.remove(key),
-                server_capabilities: snapshot.server_capabilities.remove(key),
-                tool_list_meta: snapshot
-                    .tool_list_meta
-                    .remove(key)
-                    .map(Arc::unwrap_or_clone),
-                tools: snapshot.tools_by_server.remove(key).unwrap_or_default(),
-                tools_error: snapshot.tools_errors.remove(key),
-                resources: snapshot.resources.remove(key).unwrap_or_default(),
-                resource_templates: snapshot.resource_templates.remove(key).unwrap_or_default(),
-                auth_status: snapshot
-                    .auth_statuses
-                    .remove(key)
-                    .unwrap_or(CoreMcpAuthStatus::Unsupported)
-                    .into(),
+                    http_origin: http_url
+                        .and_then(|url| url::Url::parse(url).ok())
+                        .filter(|url| matches!(url.scheme(), "http" | "https"))
+                        .map(|url| url.origin().ascii_serialization()),
+                    http_url: http_url.map(Into::into),
+                    server_info: snapshot.server_infos.remove(key),
+                    server_capabilities: snapshot.server_capabilities.remove(key),
+                    tool_list_meta: snapshot
+                        .tool_list_meta
+                        .remove(key)
+                        .map(Arc::unwrap_or_clone),
+                    tools: snapshot.tools_by_server.remove(key).unwrap_or_default(),
+                    tools_error: snapshot.tools_errors.remove(key),
+                    resources: snapshot.resources.remove(key).unwrap_or_default(),
+                    resource_templates: snapshot.resource_templates.remove(key).unwrap_or_default(),
+                    auth_status: snapshot
+                        .auth_statuses
+                        .remove(key)
+                        .unwrap_or(CoreMcpAuthStatus::Unsupported)
+                        .into(),
+                }
             })
             .collect();
 
+        if let Some(connector_id) = params.connector_id.as_deref() {
+            for status in &mut data {
+                status.tools.retain(|_, tool| {
+                    tool.meta.as_ref().is_some_and(|meta| {
+                        meta["connector_id"].as_str() == Some(connector_id)
+                            || meta["connectorId"].as_str() == Some(connector_id)
+                    })
+                });
+            }
+        }
         Ok(ListMcpServerStatusResponse { data, next_cursor })
     }
 
@@ -691,10 +731,11 @@ impl McpRequestProcessor {
         }
 
         if let Some(thread_id) = thread_id {
-            let (_, thread) = self.load_thread(&thread_id).await?;
+            let (thread, guard) = self.load_thread(&thread_id).await?;
             let response_request_id = request_id.clone();
 
             let task = async move {
+                let _guard = guard;
                 let origin_call_id = origin_call_id.filter(|_| is_codex_apps);
                 let result = match origin_call_id.as_deref() {
                     Some(call_id) => {
@@ -799,12 +840,13 @@ impl McpRequestProcessor {
     ) -> Result<(), JSONRPCErrorError> {
         let outgoing = Arc::clone(&self.outgoing);
         let thread_id = params.thread_id.clone();
-        let (_, thread) = self.load_thread(&thread_id).await?;
+        let (thread, guard) = self.load_thread(&thread_id).await?;
         ensure_direct_input_allowed(thread.as_ref()).await?;
         let meta = with_mcp_tool_call_thread_id_meta(params.meta, &thread_id);
         let response_request_id = request_id.clone();
 
         let task = async move {
+            let _guard = guard;
             let result = thread
                 .call_mcp_tool(
                     &params.server,

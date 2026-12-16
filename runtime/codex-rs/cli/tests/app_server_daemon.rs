@@ -170,6 +170,8 @@ fn explicit_restart_applies_feature_overrides_and_preserves_saved_settings() -> 
             "featureOverrides": {
                 "api_key_model_discovery": false,
                 "auth_elicitation": true,
+                "retired_toggle": true,
+                "guardianv3.shadow_enabled": false,
                 "connectors": true,
                 "apps": true
             }
@@ -187,6 +189,8 @@ fn explicit_restart_applies_feature_overrides_and_preserves_saved_settings() -> 
                 "connectors",
                 "-c",
                 "features.network_proxy.enabled=false",
+                "-c",
+                "features.send_message_to_user_async.root_agent=true",
             ],
             true,
         ),
@@ -215,8 +219,11 @@ fn explicit_restart_applies_feature_overrides_and_preserves_saved_settings() -> 
             serde_json::json!({
                 "api_key_model_discovery": discovery,
                 "auth_elicitation": true,
+                "retired_toggle": true,
+                "guardianv3.shadow_enabled": false,
                 "apps": false,
-                "network_proxy": false
+                "network_proxy": false,
+                "send_message_to_user_async": true
             })
         );
         assert_eq!(settings["updater"]["autoUpdateEnabled"], false);
@@ -461,6 +468,45 @@ fn wall_clock_shift_keeps_server_and_updater_managed() -> Result<()> {
     wait_for_exit(server_pid)?;
     assert_ne!(daemon.pid("app-server.pid")?, server_pid);
     assert_eq!(daemon.pid("app-server-updater.pid")?, updater_pid);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_daemon_and_updater_start_with_busybox_ps() -> Result<()> {
+    let daemon = TestDaemon::new()?;
+    // Simulate BusyBox rejecting the ps arguments, only for these CLI processes.
+    std::os::unix::fs::symlink("/bin/false", daemon.home.path().join("ps"))?;
+    let path = std::env::join_paths(std::iter::once(daemon.home.path().to_owned()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    for (action, expected) in [
+        ("start", "started"),
+        ("version", "running"),
+        ("stop", "stopped"),
+    ] {
+        let output = daemon
+            .command()
+            .env("PATH", &path)
+            .args(["app-server", "daemon", action])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "daemon {action} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(response["status"], expected);
+        if action == "start" {
+            for name in ["app-server.pid", "app-server-updater.pid"] {
+                let record =
+                    std::fs::read(daemon.home.path().join("app-server-daemon").join(name))?;
+                let record: Value = serde_json::from_slice(&record)?;
+                assert_eq!(record["processStartTime"], "");
+                assert!(record["processIdentity"].is_object());
+            }
+        }
+    }
     Ok(())
 }
 

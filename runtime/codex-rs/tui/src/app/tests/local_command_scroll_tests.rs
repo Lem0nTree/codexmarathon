@@ -16,8 +16,7 @@ fn hold_older_history(app: &mut App, tui: &mut crate::tui::Tui) {
                 .collect(),
         )),
     );
-    app.transcript_view
-        .jump_to_entry(&app.transcript_cells, /*index*/ 0);
+    app.jump_to_transcript_entry(/*index*/ 0);
     assert!(!app.transcript_view.is_following());
 }
 
@@ -26,8 +25,7 @@ fn transcript_buffer(app: &mut App) -> Buffer {
         /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 3,
     );
     let mut buffer = Buffer::empty(area);
-    app.transcript_view
-        .render(area, &mut buffer, &app.transcript_cells);
+    app.render_transcript(area, &mut buffer);
     buffer
 }
 
@@ -48,21 +46,53 @@ fn submit_local_command(app: &mut App, command: &str) {
 }
 
 #[tokio::test]
-async fn settings_pickers_preserve_the_reading_anchor_through_open_and_close() -> Result<()> {
+async fn disconnected_feedback_reveals_the_thread_id_from_older_history() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let id = ThreadId::new();
+    app.bind_thread_view(Some(id));
+    app.reconnect.offline = true;
+    hold_older_history(&mut app, &mut tui);
+    for ch in "/feedback".chars() {
+        app.handle_tui_event(
+            &mut tui,
+            &mut server,
+            TuiEvent::Key(KeyCode::Char(ch).into()),
+        )
+        .await?;
+    }
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Enter.into()))
+        .await?;
+    while let Ok(event) = events.try_recv() {
+        app.handle_event(&mut tui, &mut server, event).await?;
+    }
+    let visible = crate::app::owned_transcript::tests::buffer_text(&transcript_buffer(&mut app));
+    insta::assert_snapshot!(visible.replace(&id.to_string(), "<id>"), @"
+    older 5
+
+    • Thread ID <id> Reconnect and retry /feedback.
+    ");
+    tui.set_owned_screen(/*owned*/ false)?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn composer_modals_preserve_the_reading_anchor_through_open_and_close() -> Result<()> {
     let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut server = start_config_write_test_app_server(&app).await?;
     tui.set_owned_screen(/*owned*/ true)?;
-    app.chat_widget.handle_thread_session(test_thread_session(
-        ThreadId::new(),
-        app.config.cwd.to_path_buf(),
-    ));
+    app.configure_test_thread(ThreadId::new());
     app.sync_tui_theme_selection("base16-ocean-dark".to_string());
     hold_older_history(&mut app, &mut tui);
     let held = transcript_buffer(&mut app);
 
     for (command, close) in [
         ("/model", KeyCode::Esc),
+        ("/status", KeyCode::Esc),
         ("/theme", KeyCode::Enter),
         ("/keymap", KeyCode::Esc),
         ("/memories", KeyCode::Esc),
@@ -146,8 +176,8 @@ async fn settings_picker_save_failures_reveal_their_errors() -> Result<()> {
         },
         AppEvent::PersistPlanModeReasoningEffort(Some(ReasoningEffortConfig::High)),
         AppEvent::UpdateMemorySettings {
-            use_memories: true,
-            generate_memories: true,
+            use_memories: !app.chat_widget.config_ref().memories.use_memories,
+            generate_memories: app.chat_widget.config_ref().memories.generate_memories,
         },
         AppEvent::EnableFeatureForNewThreads(Feature::MemoryTool),
         AppEvent::KeymapCaptured {
@@ -186,8 +216,7 @@ async fn settings_picker_save_failures_reveal_their_errors() -> Result<()> {
                 /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 8,
             );
             let mut buffer = Buffer::empty(area);
-            app.transcript_view
-                .render(area, &mut buffer, &app.transcript_cells);
+            app.render_transcript(area, &mut buffer);
             let visible = buffer
                 .content
                 .chunks(/*chunk_size*/ 80)
@@ -225,9 +254,8 @@ async fn settings_confirmations_reveal_their_history_output() -> Result<()> {
     tui.set_owned_screen(/*owned*/ true)?;
     // A stale thread id makes the active-thread update fail independently of config writes.
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
-    app.chat_widget
-        .handle_thread_session(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(thread_id));
+    app.configure_test_thread(thread_id);
     for (event, output) in [
         (
             AppEvent::SelectSessionModel {
@@ -380,7 +408,7 @@ async fn local_command_and_inline_error_reveal_their_history_output() -> Result<
             "/model",
             "Model selection is disabled until startup completes.",
         ),
-        ("/status", "/status"),
+        ("/pwd", "Current working directory:"),
         ("/keymap invalid", "Usage: /keymap [debug]"),
     ] {
         hold_older_history(&mut app, &mut tui);
@@ -535,8 +563,7 @@ async fn usage_picker_opens_analytics_without_moving_the_background_transcript()
     app.handle_event(&mut tui, &mut server, follow).await?;
     assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("View analytics"));
     while events.try_recv().is_ok() {}
-    app.transcript_view
-        .jump_to_entry(&app.transcript_cells, /*index*/ 0);
+    app.jump_to_transcript_entry(/*index*/ 0);
 
     app.chat_widget
         .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

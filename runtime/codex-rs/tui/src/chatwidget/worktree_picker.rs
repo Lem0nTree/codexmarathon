@@ -22,9 +22,7 @@ impl ChatWidget {
         mode: ManagedWorktreeMode,
         name: Option<String>,
     ) {
-        if mode == ManagedWorktreeMode::New
-            && self.config.features.enabled(Feature::TuiMultiBackend)
-        {
+        if mode == ManagedWorktreeMode::New && self.has_alternate_backend {
             self.app_event_tx
                 .send(AppEvent::ChooseNewSessionCheckout { name });
             return;
@@ -276,6 +274,7 @@ impl ChatWidget {
         Some(match action {
             Action::Resume(owner) => AppEvent::ResumeSessionByIdOrName(owner.to_string()),
             Action::Copy(cwd) => AppEvent::CopySelection {
+                feedback: None,
                 text: cwd.to_str()?.into(),
                 label: "Worktree working directory".to_string(),
                 format: crate::clipboard_copy::CopyFormat::PlainText,

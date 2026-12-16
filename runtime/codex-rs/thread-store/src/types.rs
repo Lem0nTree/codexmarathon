@@ -70,6 +70,17 @@ pub struct ThreadPersistenceMetadata {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtraConfig {}
 
+/// Controls whether history inherited from a fork's source thread is returned by `list_turns`
+/// and `list_items`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InheritedHistoryVisibility {
+    /// Include inherited history in `list_turns` and `list_items`.
+    #[default]
+    Full,
+    /// Omit inherited history from `list_turns` and `list_items`.
+    ModelContextOnly,
+}
+
 /// Parameters required to create a persisted thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateThreadParams {
@@ -111,6 +122,12 @@ pub struct CreateThreadParams {
     pub history_mode: ThreadHistoryMode,
     /// Exclusive prefix of another paginated rollout inherited by this thread.
     pub history_base: Option<HistoryPosition>,
+    /// Last turn included in `history_base`, when the backend resolved a turn boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_inherited_turn_id: Option<String>,
+    /// Visibility of the history inherited through `history_base`.
+    #[serde(default)]
+    pub inherited_history_visibility: InheritedHistoryVisibility,
     /// First rollout ordinal that belongs to this subagent's projected history.
     pub subagent_history_start_ordinal: Option<u64>,
     /// Initial context-window identity captured when the thread was created.
@@ -188,11 +205,10 @@ pub struct StoredThreadHistory {
     pub revision: Option<String>,
 }
 
-/// Persisted rollout items needed to reconstruct the latest model-visible context.
+/// Rollout items for reconstructing the latest model context, in replay order.
 ///
-/// Local stores may return only a resumable suffix while stores without targeted reads may return
-/// the full persisted history. In either case, `items` remain in replay order and are suitable for
-/// the existing rollout reconstruction path.
+/// Stores may omit earlier records and fields that reconstruction doesn't need.
+/// Read the original history when you need complete persisted records.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredModelContext {
     /// Thread id represented by the model context.
@@ -243,6 +259,8 @@ pub struct PreparedFork {
     pub source_thread_id: ThreadId,
     /// Frozen physical rollout prefix inherited by the child.
     pub history_base: Option<HistoryPosition>,
+    /// Last turn included in `history_base`, when the backend resolved a turn boundary.
+    pub last_inherited_turn_id: Option<String>,
     /// Bounded model context selected by the requested fork boundary.
     pub model_context: Arc<Vec<RolloutItem>>,
     /// Opening preview from the frozen transcript when compaction omitted it from model context.
@@ -266,6 +284,7 @@ impl PreparedFork {
         Self {
             source_thread_id,
             history_base,
+            last_inherited_turn_id: None,
             model_context,
             preview_before_compaction: None,
             _source_reservation: Some(Box::new(source_reservation)),
@@ -282,6 +301,7 @@ impl PreparedFork {
         Self {
             source_thread_id,
             history_base,
+            last_inherited_turn_id: None,
             model_context,
             preview_before_compaction: None,
             _source_reservation: None,
@@ -544,8 +564,16 @@ pub struct ListTurnsParams {
 /// Store-owned turn representation used by turn pagination APIs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredTurn {
+    /// Verified projection position captured alongside the returned summary.
+    #[serde(skip)]
+    pub metadata_position: Option<i64>,
+    /// Inclusive turn cursor for listing metadata across turns.
+    #[serde(skip)]
+    pub cursor: Option<String>,
     /// Turn id.
     pub turn_id: String,
+    /// Opaque identifier supplied by the caller when starting this turn, if any.
+    pub client_turn_id: Option<String>,
     /// Causal root recorded for this turn. Older projected turns may not have one.
     pub root_turn_id: Option<String>,
     /// Projected app-server item snapshots associated with this turn, according to `items_view`.
@@ -564,11 +592,24 @@ pub struct StoredTurn {
     pub duration_ms: Option<i64>,
 }
 
+/// Inclusive cursors for paging backwards from the newest persisted turn and item.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadHistoryHead {
+    /// Newest visible turn, if any.
+    pub turns_backwards_cursor: Option<String>,
+    /// Newest visible item in creation order, even if it belongs to an older turn.
+    pub items_backwards_cursor: Option<String>,
+    /// Opaque revision covering the persisted items, when known.
+    pub items_revision: Option<String>,
+}
+
 /// A page of stored turns.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnPage {
     /// Turns returned for this page.
     pub turns: Vec<StoredTurn>,
+    /// Opaque revision of the persisted items across this thread, when known for this page.
+    pub items_revision: Option<String>,
     /// Opaque cursor to continue listing.
     pub next_cursor: Option<String>,
     /// Opaque cursor for fetching in the opposite direction.

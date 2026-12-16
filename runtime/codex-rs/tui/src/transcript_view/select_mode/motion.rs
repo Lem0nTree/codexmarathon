@@ -24,8 +24,16 @@ impl TranscriptView {
         let cursor = mode.cursor(selection);
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);
+        if let Some(mark) = mode.mark
+            && let Scope::Block(block) = mark.scope
+        {
+            self.move_block(cells, mark, block, motion);
+            return;
+        }
         let next = match motion {
-            _ if let Some((mark, table)) = mode.mark.and_then(|mark| Some((mark, mark.table?))) => {
+            _ if let Some((mark, table)) =
+                mode.mark.and_then(|mark| Some((mark, mark.table()?))) =>
+            {
                 if table.kind == TableMarkKind::Cells {
                     self.move_select_table(cells, mode, mark, motion);
                     return;
@@ -75,6 +83,24 @@ impl TranscriptView {
                 mode.preferred_column = None;
                 self.move_select_line(cells, cursor, matches!(motion, CursorMotion::LineEnd))
             }
+            CursorMotion::Beginning | CursorMotion::End if self.has_dot_focus() => {
+                mode.preferred_column = None;
+                self.layout(cells, cursor.index).and_then(|layout| {
+                    let mut offsets = selectable_graphemes(layout.text())
+                        .map(|(offset, _)| offset)
+                        .filter(|offset| layout.is_cursor_position(*offset));
+                    let offset = if matches!(motion, CursorMotion::End) {
+                        offsets.next_back()
+                    } else {
+                        offsets.next()
+                    }?;
+                    Some(Anchor {
+                        offset,
+                        row_bias: 0,
+                        ..cursor
+                    })
+                })
+            }
             CursorMotion::Beginning | CursorMotion::End => {
                 mode.preferred_column = None;
                 if matches!(motion, CursorMotion::Beginning) && self.history.has_unloaded_history()
@@ -88,6 +114,10 @@ impl TranscriptView {
             self.select_mode = Some(mode);
             return;
         };
+        if self.dot_focus.is_some() && cursor.key != next.key {
+            return;
+        }
+
         if let Some(mark) = &mut mode.mark {
             mark.active = next;
             mark.active_edges = None;
@@ -319,7 +349,11 @@ impl TranscriptView {
         };
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);
-        if let Some(table) = mark.table {
+        if let Scope::Block(block) = mark.scope {
+            self.sync_block_range(cells, mark, block);
+            return;
+        }
+        if let Some(table) = mark.table() {
             self.sync_select_table(cells, mark, table);
             return;
         }

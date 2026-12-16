@@ -9,6 +9,7 @@
 
 use super::MAIN_RESERVED_BINDINGS;
 use super::RuntimeKeymap;
+use super::RuntimeKeymapData;
 use super::TRANSCRIPT_BACKTRACK_RESERVED_BINDINGS;
 use super::bindings::KeymapActionId;
 use super::bindings::KeymapContext;
@@ -66,10 +67,17 @@ const FOCUSED_SIDEBAR: u64 = 1 << 29;
 const TRANSCRIPT_SELECT: u64 = 1 << 30;
 const COMPOSER_EDIT_ONLY: u64 = 1 << 31;
 const CLOUD_ENVIRONMENT_SELECTION: u64 = 1 << 32;
+const COMPOSER_SUBMIT: u64 = 1 << 33;
+const CHAT_SCROLL: u64 = 1 << 34;
 
 const TRANSCRIPT_BROWSING: u64 = 1 << 14;
 
 impl KeymapContextSet {
+    /// Retain submission without enabling other composer shortcuts in a popup.
+    pub(crate) const fn with_composer_submit(self) -> Self {
+        Self(self.0 | COMPOSER_SUBMIT)
+    }
+
     pub(crate) const fn composer_edit_only() -> Self {
         Self(COMPOSER_EDIT_ONLY)
     }
@@ -100,6 +108,14 @@ impl KeymapContextSet {
     /// Add only the detail-close action to an owned composer path.
     pub(crate) const fn with_transcript_close(self) -> Self {
         Self(self.0 | context_bit(KeymapContext::Pager) | TRANSCRIPT_CLOSE)
+    }
+
+    pub(crate) const fn with_chat_scroll(self) -> Self {
+        Self(self.0 | CHAT_SCROLL)
+    }
+
+    pub(crate) const fn allows_chat_scroll(self) -> bool {
+        self.0 & CHAT_SCROLL != 0
     }
 
     /// Native browsing keeps pager actions and the configured detail toggle active.
@@ -137,6 +153,10 @@ impl KeymapContextSet {
 
     pub(crate) const fn raw_key_capture() -> Self {
         Self(RAW_KEY_CAPTURE)
+    }
+
+    pub(super) fn captures_raw_keys(self) -> bool {
+        self.0 & RAW_KEY_CAPTURE != 0
     }
 
     /// Only function-key voice bindings extend beyond chat; other surfaces own editing keys.
@@ -178,11 +198,15 @@ impl KeymapContextSet {
                         && completion.is_none_or(|key| key == binding.chord.completion)
                 })
         });
-        if self.0 & RAW_KEY_CAPTURE != 0 || conflicts {
+        if self.captures_raw_keys() || conflicts {
             Self(self.0 | VOICE_TOGGLE_BLOCKED)
         } else {
             Self(self.0 | VOICE_TOGGLE)
         }
+    }
+
+    pub(crate) const fn with_command_center_navigation(self) -> Self {
+        self.with_pane_directions().with_main_composer_focus()
     }
 
     pub(crate) const fn with_pane_directions(self) -> Self {
@@ -225,6 +249,12 @@ impl KeymapContextSet {
 
     /// Whether this input path can dispatch the action, including focus-specific exclusions.
     pub(crate) fn contains_action(self, action: KeymapActionId) -> bool {
+        if self.0 & COMPOSER_SUBMIT != 0
+            && action.context == KeymapContext::Composer
+            && action.action == "submit"
+        {
+            return true;
+        }
         if self.0 & COMPOSER_EDIT_ONLY != 0 && action.context == KeymapContext::Composer {
             let edit = matches!(action.action, "undo" | "redo");
             return edit != self.contains(KeymapContext::Composer);
@@ -237,6 +267,7 @@ impl KeymapContextSet {
         }
         if action.context == KeymapContext::Global {
             match action.action {
+                "open_agents" if self.0 & MAIN_COMPOSER_FOCUS != 0 => return true,
                 "change_host" => return self.0 & BACKEND_CYCLING != 0,
                 "choose_cloud_environment" => return self.0 & CLOUD_ENVIRONMENT_SELECTION != 0,
                 _ => {}
@@ -258,7 +289,10 @@ impl KeymapContextSet {
             };
             return self.0 & required != 0;
         }
-        if action.context == KeymapContext::Chat && action.action == "open_presets" {
+        if action.is_chat_scroll() {
+            return self.allows_chat_scroll();
+        }
+        if action.is_main_chat_only() {
             return self.contains(KeymapContext::Chat)
                 && self.contains(KeymapContext::Global)
                 && !self.contains(KeymapContext::List);
@@ -515,6 +549,9 @@ Reduce `tui.keymap.global.leader` alternatives or `leader ...` bindings."
                         && binding.action.action == "close_transcript"),
                     !(contexts.0 & TRANSCRIPT_ACTIONS != 0
                         && binding.action.context == KeymapContext::Pager),
+                    contexts.0 & MAIN_COMPOSER_FOCUS != 0
+                        && contexts.contains(KeymapContext::Agents)
+                        && binding.action.context != KeymapContext::Agents,
                     contexts.is_warnings() && binding.action.context != KeymapContext::List,
                     contexts.is_warnings() && binding.action.context == KeymapContext::Global,
                 )
@@ -698,15 +735,14 @@ impl KeyChordMatcher {
         self.pending.take().is_some()
     }
 
-    pub(crate) fn expire(&mut self, contexts: KeymapContextSet) -> bool {
+    pub(crate) fn expire(&mut self, contexts: KeymapContextSet) -> Option<KeymapContextSet> {
         if self.pending.is_some_and(|pending| {
             pending.contexts != contexts
                 || (!pending.persistent && pending.started_at.elapsed() >= KEY_CHORD_TIMEOUT)
         }) {
-            self.pending = None;
-            return true;
+            return self.pending.take().map(|pending| pending.contexts);
         }
-        false
+        None
     }
 
     pub(crate) fn advance(
@@ -719,7 +755,7 @@ impl KeyChordMatcher {
             return KeyChordMatch::Ignored;
         }
 
-        self.expire(contexts);
+        let _ = self.expire(contexts);
 
         if self.pending.is_some() && key_event.kind != KeyEventKind::Press {
             return KeyChordMatch::Ignored;
@@ -775,7 +811,7 @@ impl KeyChordMatcher {
     }
 }
 
-pub(super) fn install_dispatch_bindings(keymap: &mut RuntimeKeymap) -> Result<(), String> {
+pub(super) fn install_dispatch_bindings(keymap: &mut RuntimeKeymapData) -> Result<(), String> {
     let actions = keymap
         .chords
         .bindings
@@ -869,7 +905,7 @@ pub(crate) fn normalize_chord_binding(binding: KeyBinding) -> KeyBinding {
 }
 
 /// Reject chords that would shadow an active single binding or fixed shortcut.
-pub(super) fn validate_chord_conflicts(keymap: &RuntimeKeymap) -> Result<(), String> {
+pub(super) fn validate_chord_conflicts(keymap: &RuntimeKeymapData) -> Result<(), String> {
     for (index, binding) in keymap.chords.bindings.iter().enumerate() {
         validate_binding_shape(binding)?;
         validate_reserved_strokes(binding)?;
@@ -970,6 +1006,21 @@ alt, super, or a non-character key so ordinary text input is not intercepted.",
 
 fn validate_reserved_strokes(binding: &RuntimeChordBinding) -> Result<(), String> {
     let path = binding.action.config_path();
+    if (matches!(
+        binding.action.context,
+        KeymapContext::VimNormal | KeymapContext::VimOperator | KeymapContext::VimSearch
+    ) || binding.action.context == KeymapContext::VimTextObject
+        && binding.chord.prefix.parts() == (KeyCode::Char('0'), KeyModifiers::NONE))
+        && matches!(
+            binding.chord.prefix.parts(),
+            (KeyCode::Char('0'..='9'), KeyModifiers::NONE)
+        )
+    {
+        return Err(format!(
+            "Invalid `{path}` = `{}`: plain digit prefixes 0-9 are reserved for Vim counts. Choose a different chord prefix.",
+            binding.spec
+        ));
+    }
     let strokes = [
         binding.chord.prefix.parts(),
         binding.chord.completion.parts(),

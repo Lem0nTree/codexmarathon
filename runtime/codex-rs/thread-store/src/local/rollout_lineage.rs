@@ -95,9 +95,15 @@ async fn attached_history_start(path: &Path, start: u64) -> std::io::Result<u64>
         };
         match line.item {
             RolloutItem::SessionMeta(_)
-            | RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(_))
+            | RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(_),
+                ..
+            }
             | RolloutItem::ResponseItem(_) => {}
-            RolloutItem::EventMsg(EventMsg::TurnAborted(_)) => {
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnAborted(_),
+                ..
+            } => {
                 return Ok(line.ordinal.map_or(start, |n| n.saturating_add(1)));
             }
             _ => break,
@@ -147,6 +153,7 @@ async fn managed_ancestor_path(
 }
 
 struct RolloutBounds {
+    standalone: bool,
     owner: ThreadId,
     start_ordinal: u64,
     parent: Option<HistoryPosition>,
@@ -327,6 +334,11 @@ impl RolloutBounds {
         }
         let Some(base) = meta.meta.history_base else {
             return Ok(RolloutBounds {
+                standalone: meta.meta.subagent_history_start_ordinal.is_none()
+                    && !matches!(
+                        meta.meta.source,
+                        codex_protocol::protocol::SessionSource::SubAgent(_)
+                    ),
                 owner: meta.meta.id,
                 start_ordinal: 1,
                 parent: None,
@@ -342,6 +354,7 @@ impl RolloutBounds {
             && codex_rollout::forked_from_ordinal_exclusive(&meta.meta, Some(path))
                 .is_some_and(|end| base.end_ordinal_exclusive <= end);
         Ok(RolloutBounds {
+            standalone: false,
             owner: meta.meta.id,
             start_ordinal,
             parent: Some(base),

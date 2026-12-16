@@ -1,12 +1,38 @@
+use super::ENVIRONMENT_ID_DESCRIPTION;
+use super::LEGACY_ENVIRONMENT_ID_DESCRIPTION;
 use super::unified_exec::ExecCommandHandlerOptions;
 use codex_tools::JsonSchema;
+use codex_tools::ResponsesApiNamespace;
+use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-pub(crate) fn create_exec_command_tool(options: ExecCommandHandlerOptions) -> ToolSpec {
+pub(super) enum ShellToolContext {
+    Direct,
+    CodeMode,
+}
+
+impl ShellToolContext {
+    fn max_output_tokens(self) -> JsonSchema {
+        let description = match self {
+            Self::Direct => {
+                "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+            }
+            Self::CodeMode => {
+                "Output token budget. If omitted, return all captured output up to policy limits."
+            }
+        };
+        JsonSchema::number(Some(description.to_string()))
+    }
+}
+
+pub(super) fn create_exec_command_tool(
+    options: ExecCommandHandlerOptions,
+    context: ShellToolContext,
+) -> ToolSpec {
     let yield_time_ms_description = if cfg!(windows) {
         "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms."
     } else {
@@ -20,8 +46,7 @@ pub(crate) fn create_exec_command_tool(options: ExecCommandHandlerOptions) -> To
         (
             "workdir".to_string(),
             JsonSchema::string(Some(
-                "Working directory for the command. Defaults to the turn cwd."
-                    .to_string(),
+                "Working directory for the command. Defaults to the turn cwd.".to_string(),
             )),
         ),
         (
@@ -35,12 +60,7 @@ pub(crate) fn create_exec_command_tool(options: ExecCommandHandlerOptions) -> To
             "yield_time_ms".to_string(),
             JsonSchema::number(Some(yield_time_ms_description.to_string())),
         ),
-        (
-            "max_output_tokens".to_string(),
-            JsonSchema::number(Some(
-                "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.".to_string(),
-            )),
-        ),
+        ("max_output_tokens".to_string(), context.max_output_tokens()),
     ]);
     properties.insert(
         "shell".to_string(),
@@ -59,13 +79,10 @@ pub(crate) fn create_exec_command_tool(options: ExecCommandHandlerOptions) -> To
             .to_string(),
         )),
     );
-    if options.include_environment_id {
+    if let Some(description) = options.environment_id_description {
         properties.insert(
             "environment_id".to_string(),
-            JsonSchema::string(Some(
-                "Environment id from <environment_context>. Omit to use the primary environment."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(description.to_string())),
         );
     }
     properties.extend(create_approval_parameters(
@@ -94,7 +111,7 @@ pub(crate) fn create_exec_command_tool(options: ExecCommandHandlerOptions) -> To
     })
 }
 
-pub fn create_write_stdin_tool() -> ToolSpec {
+pub(super) fn create_write_stdin_tool(context: ShellToolContext) -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "session_id".to_string(),
@@ -114,12 +131,7 @@ pub fn create_write_stdin_tool() -> ToolSpec {
                 "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.".to_string(),
             )),
         ),
-        (
-            "max_output_tokens".to_string(),
-            JsonSchema::number(Some(
-                "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.".to_string(),
-            )),
-        ),
+        ("max_output_tokens".to_string(), context.max_output_tokens()),
     ]);
 
     ToolSpec::Function(ResponsesApiTool {
@@ -138,7 +150,21 @@ pub fn create_write_stdin_tool() -> ToolSpec {
     })
 }
 
-pub fn create_request_permissions_tool(description: String) -> ToolSpec {
+pub(crate) const PERMISSIONS_NAMESPACE: &str = "permissions";
+pub(crate) const REQUEST_PERMISSIONS_TOOL_NAME: &str = "request_permissions";
+
+pub(crate) fn create_request_permissions_tool(per_environment_context: bool) -> ToolSpec {
+    let (targeting, id_description) = if per_environment_context {
+        (
+            "`environment_id` is required when more than one environment is attached.",
+            ENVIRONMENT_ID_DESCRIPTION,
+        )
+    } else {
+        (
+            "Use environment_id to target a specific attached environment; omit it to use the primary environment.",
+            LEGACY_ENVIRONMENT_ID_DESCRIPTION,
+        )
+    };
     let properties = BTreeMap::from([
         (
             "reason".to_string(),
@@ -148,17 +174,16 @@ pub fn create_request_permissions_tool(description: String) -> ToolSpec {
         ),
         (
             "environment_id".to_string(),
-            JsonSchema::string(Some(
-                "Environment id from <environment_context>. Omit to use the primary environment."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(id_description.to_string())),
         ),
         ("permissions".to_string(), permission_profile_schema()),
     ]);
 
-    ToolSpec::Function(ResponsesApiTool {
-        name: "request_permissions".to_string(),
-        description,
+    let tool = ResponsesApiTool {
+        name: REQUEST_PERMISSIONS_TOOL_NAME.to_string(),
+        description: format!(
+            "Request additional filesystem or network permissions from the user and wait for the client to grant a subset of the requested permission profile. {targeting} Relative filesystem paths resolve against the selected environment cwd. Granted permissions apply automatically to later shell-like commands in the current turn, or for the rest of the session if the client approves them at session scope."
+        ),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(
@@ -167,12 +192,12 @@ pub fn create_request_permissions_tool(description: String) -> ToolSpec {
             Some(false.into()),
         ),
         output_schema: None,
+    };
+    ToolSpec::Namespace(ResponsesApiNamespace {
+        name: PERMISSIONS_NAMESPACE.to_string(),
+        description: "Request additional filesystem or network permissions.".to_string(),
+        tools: vec![ResponsesApiNamespaceTool::Function(tool)],
     })
-}
-
-pub fn request_permissions_tool_description() -> String {
-    "Request additional filesystem or network permissions from the user and wait for the client to grant a subset of the requested permission profile. Use environment_id to target a specific attached environment; omit it to use the primary environment. Relative filesystem paths resolve against the selected environment cwd. Granted permissions apply automatically to later shell-like commands in the current turn, or for the rest of the session if the client approves them at session scope."
-        .to_string()
 }
 
 fn unified_exec_output_schema() -> Value {

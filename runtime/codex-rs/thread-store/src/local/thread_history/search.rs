@@ -8,7 +8,9 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::strip_user_message_prefix;
 use futures::TryStreamExt;
 use pulldown_cmark::Event;
+use pulldown_cmark::LinkType;
 use pulldown_cmark::Parser;
+use pulldown_cmark::Tag;
 use pulldown_cmark::TagEnd;
 use serde::Deserialize;
 use serde::Serialize;
@@ -37,7 +39,8 @@ struct SearchCursor {
     thread_id: ThreadId,
     search_term: String,
     next_rollout_ordinal: i64,
-    next_occurrence_index: usize,
+    // Raw-text cursors counted hidden destinations. Reject them instead of skipping visible hits.
+    next_visible_occurrence_index: usize,
 }
 
 struct CandidateRow {
@@ -111,61 +114,37 @@ pub(in crate::local) async fn search_thread_occurrences(
             .map(|ordinal| sqlite_integer(ordinal, "rollout ordinal"))
             .transpose()?
             .unwrap_or(i64::MAX);
+        // Filter by kind before looking up turn metadata for each item in this ordinal range.
+        // An older writer can leave the kind empty on the selected final answer.
         let mut rows = sqlx::query(
             r#"
-SELECT turn_id, item_id, rollout_ordinal, item_json, turn_rollout_ordinal
-FROM (
-    SELECT
-        items.turn_id,
-        items.item_id,
-        items.rollout_ordinal,
-        items.item_json,
-        turns.rollout_ordinal AS turn_rollout_ordinal
-    FROM thread_items AS items
-    JOIN thread_turns AS turns
-      ON turns.thread_id = items.thread_id
-     AND turns.turn_id = items.turn_id
-    WHERE items.thread_id = ?
-      AND (
-          items.item_type = 'userMessage'
-          OR (
-              items.item_type = 'agentMessage'
-              AND json_extract(items.item_json, '$.phase') = 'partial_answer'
-          )
+SELECT
+    items.turn_id,
+    items.item_id,
+    items.rollout_ordinal,
+    items.item_json,
+    turns.rollout_ordinal AS turn_rollout_ordinal
+FROM thread_items AS items
+JOIN thread_turns AS turns
+  ON turns.thread_id = items.thread_id
+ AND turns.turn_id = items.turn_id
+WHERE items.thread_id = ?
+  AND (items.item_type IN ('userMessage', 'agentMessage') OR items.item_type = '')
+  AND (
+      items.item_type = 'userMessage'
+      OR items.item_id = turns.final_agent_item_id
+      OR (
+          items.item_type = 'agentMessage'
+          AND json_extract(items.item_json, '$.phase') = 'partial_answer'
       )
-      AND items.rollout_ordinal >= ?
-      AND items.rollout_ordinal < ?
-      AND turns.rollout_ordinal >= ?
-      AND turns.rollout_ordinal < ?
-
-    UNION ALL
-
-    SELECT
-        items.turn_id,
-        items.item_id,
-        items.rollout_ordinal,
-        items.item_json,
-        turns.rollout_ordinal AS turn_rollout_ordinal
-    FROM thread_turns AS turns
-    JOIN thread_items AS items
-      ON items.thread_id = turns.thread_id
-     AND items.turn_id = turns.turn_id
-     AND items.item_id = turns.final_agent_item_id
-    WHERE turns.thread_id = ?
-      AND turns.final_agent_item_id IS NOT NULL
-      AND items.rollout_ordinal >= ?
-      AND items.rollout_ordinal < ?
-      AND turns.rollout_ordinal >= ?
-      AND turns.rollout_ordinal < ?
-)
-ORDER BY rollout_ordinal ASC
+  )
+  AND items.rollout_ordinal >= ?
+  AND items.rollout_ordinal < ?
+  AND turns.rollout_ordinal >= ?
+  AND turns.rollout_ordinal < ?
+ORDER BY items.rollout_ordinal ASC
         "#,
         )
-        .bind(segment.rollout_id().to_string())
-        .bind(next_rollout_ordinal)
-        .bind(end_rollout_ordinal)
-        .bind(segment_start_ordinal)
-        .bind(end_rollout_ordinal)
         .bind(segment.rollout_id().to_string())
         .bind(next_rollout_ordinal)
         .bind(end_rollout_ordinal)
@@ -188,7 +167,7 @@ ORDER BY rollout_ordinal ASC
             let first_occurrence_index = cursor
                 .as_ref()
                 .filter(|cursor| cursor.next_rollout_ordinal == row.rollout_ordinal)
-                .map_or(0, |cursor| cursor.next_occurrence_index);
+                .map_or(0, |cursor| cursor.next_visible_occurrence_index);
             let remaining = params
                 .page_size
                 .saturating_add(1)
@@ -242,7 +221,7 @@ ORDER BY rollout_ordinal ASC
                             thread_id: params.thread_id,
                             search_term: params.search_term,
                             next_rollout_ordinal: row.rollout_ordinal,
-                            next_occurrence_index: occurrence_index,
+                            next_visible_occurrence_index: occurrence_index,
                         })?),
                     });
                 }
@@ -326,14 +305,15 @@ fn searchable_text(item: &ThreadItemPayload) -> Option<Cow<'_, str>> {
                 .filter(|text| !text.is_empty())
                 .peekable();
             let first = text_parts.next()?;
-            match text_parts.next() {
-                None => Some(Cow::Borrowed(first)),
-                Some(second) => {
-                    let mut parts = vec![first, second];
-                    parts.extend(text_parts);
-                    Some(Cow::Owned(parts.concat()))
-                }
+            let text = match text_parts.peek() {
+                None => Cow::Borrowed(first),
+                Some(_) => Cow::Owned(std::iter::once(first).chain(text_parts).collect()),
+            };
+            // Inline elements address byte ranges in the literal prompt.
+            if content.iter().any(|part| matches!(part, UserInput::Text { text_elements, .. } if !text_elements.is_empty())) {
+                return Some(text);
             }
+            Some(user_link_labels(text))
         }
         ThreadItemPayload::AgentMessage { text, .. } => {
             let text = markdown_to_search_text(text);
@@ -357,6 +337,47 @@ fn searchable_text(item: &ThreadItemPayload) -> Option<Cow<'_, str>> {
         | ThreadItemPayload::ExitedReviewMode { .. }
         | ThreadItemPayload::ContextCompaction { .. } => None,
     }
+}
+
+// Leave literal prompt text (including code and whitespace) alone outside inline links.
+fn user_link_labels(source: Cow<'_, str>) -> Cow<'_, str> {
+    if !source.contains("](") {
+        return source;
+    }
+    let mut text = String::new();
+    let mut copied = 0;
+    let mut events = Parser::new(&source).into_offset_iter();
+    while let Some((event, span)) = events.next() {
+        if !matches!(
+            event,
+            Event::Start(Tag::Link {
+                link_type: LinkType::Inline,
+                ..
+            })
+        ) {
+            continue;
+        }
+        text.push_str(&source[copied..span.start]);
+        for (event, _) in events.by_ref() {
+            match event {
+                Event::End(TagEnd::Link) => break,
+                Event::Text(value) | Event::Code(value) | Event::InlineHtml(value) => {
+                    text.push_str(&value)
+                }
+                Event::SoftBreak | Event::HardBreak => text.push('\n'),
+                _ => {}
+            }
+        }
+        copied = span.end;
+    }
+    if copied == 0 {
+        return source;
+    }
+    text.push_str(&source[copied..]);
+    if text.trim().is_empty() {
+        return source;
+    }
+    Cow::Owned(text)
 }
 
 fn markdown_to_search_text(markdown: &str) -> String {

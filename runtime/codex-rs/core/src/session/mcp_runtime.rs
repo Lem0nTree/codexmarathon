@@ -18,9 +18,9 @@ use codex_mcp::McpStartupPolicy;
 use codex_mcp::PreparedMcpCall;
 use codex_mcp::ToolInfo;
 use codex_otel::auth_storage::AuthStorageOriginator;
-use codex_protocol::capabilities::SelectedCapabilityRoot;
 
 pub(super) struct McpDesiredState {
+    model: String,
     pub(super) config: Arc<Config>,
     pub(super) auth: Option<CodexAuth>,
     pub(super) submit_id: String,
@@ -29,6 +29,11 @@ pub(super) struct McpDesiredState {
     pub(super) environments: TurnEnvironmentSnapshot,
     pub(super) local_process_cwd: PathBuf,
     pub(super) disabled_plugin_ids: Vec<String>,
+}
+
+struct ExecutorMcpServers<'a> {
+    environment_id: &'a str,
+    servers: Vec<(String, McpServerConfig)>,
 }
 
 impl Session {
@@ -41,7 +46,6 @@ impl Session {
             || current.runtime_workspace_roots != next.runtime_workspace_roots
             || current.step_settings.approval_policy.value()
                 != next.step_settings.approval_policy.value()
-            || current.step_settings.approvals_reviewer != next.step_settings.approvals_reviewer
             || current.permission_profile() != next.permission_profile()
             || current.windows_sandbox_level != next.windows_sandbox_level
     }
@@ -85,10 +89,12 @@ impl Session {
             )
         };
         let config =
-            self.build_per_turn_config(&session_configuration, environments.local_selection());
+            Self::build_per_turn_config(&session_configuration, environments.local_selection());
+        let settings = &session_configuration.step_settings;
         let local_process_cwd = config.cwd.to_path_buf();
 
         McpDesiredState {
+            model: settings.collaboration_mode.model().to_owned(),
             config: Arc::new(config),
             auth,
             submit_id: self.next_internal_sub_id(),
@@ -107,12 +113,14 @@ impl Session {
         mcp_projection: McpRuntimeProjection,
         resolved_environments: &TurnEnvironmentSnapshot,
     ) -> anyhow::Result<()> {
-        let config = self.build_per_turn_config(
+        let config = Self::build_per_turn_config(
             session_configuration,
             resolved_environments.local_selection(),
         );
+        let settings = &session_configuration.step_settings;
         let local_process_cwd = config.cwd.to_path_buf();
         let desired = McpDesiredState {
+            model: settings.collaboration_mode.model().to_owned(),
             config: Arc::new(config),
             auth,
             submit_id: INITIAL_SUBMIT_ID.to_owned(),
@@ -124,8 +132,7 @@ impl Session {
         };
         self.publish_mcp_runtime(
             &desired,
-            mcp_projection,
-            /*ready_selected_capability_roots*/ &[],
+            std::future::ready(mcp_projection).boxed(),
             Some(self.mcp_elicitation_reviewer()),
         )
         .instrument(info_span!(
@@ -142,53 +149,38 @@ impl Session {
         &'a self,
         config: &'a Config,
         environments: &'a TurnEnvironmentSnapshot,
-        mut projection: McpRuntimeProjection,
+        projection_future: BoxFuture<'a, McpRuntimeProjection>,
     ) -> BoxFuture<'a, McpRuntimeProjection> {
+        if self.isolation == codex_extension_api::SessionIsolation::Isolated
+            || self
+                .services
+                .mcp_thread_init
+                .get::<crate::mcp::McpServersDisabled>()
+                .is_some()
+            || !environments
+                .turn_environments()
+                .any(|selected| selected.environment().is_remote())
+        {
+            return projection_future;
+        }
+
         Box::pin(async move {
-            if self.isolation == codex_extension_api::SessionIsolation::Isolated
-                || self
-                    .services
-                    .mcp_thread_init
-                    .get::<crate::mcp::McpServersDisabled>()
-                    .is_some()
-            {
-                return projection;
-            }
-
+            // A serial executor can queue config behind root discovery. Each read keeps its
+            // full timeout after host projection, which also establishes catalog precedence.
+            let projection_done = tokio::sync::Notify::new();
+            let timeout_start_future = projection_done.notified().shared();
+            let host_projection_future =
+                projection_future.inspect(|_| projection_done.notify_one());
+            let (mut projection, discovered) = tokio::join!(
+                host_projection_future,
+                self.discover_selected_environment_mcp_servers(environments, timeout_start_future)
+            );
             let mut catalog = None;
-            for selected in environments.turn_environments() {
-                let environment = selected.environment();
-                if !environment.is_remote() {
-                    continue;
-                }
-
-                let environment_id = &selected.selection.environment_id;
-                let discovery = environment
-                    .discover_http_mcp_servers(selected.cwd().clone())
-                    .await;
-                let outcome = if discovery.is_ok() {
-                    "success"
-                } else {
-                    "error"
-                };
-                // Count completed discovery attempts, including refreshes, before host policy
-                // or MCP startup determines whether the server's tools become available.
-                self.services.session_telemetry.counter(
-                    "codex.mcp.executor_discovery",
-                    /*inc*/ 1,
-                    &[("outcome", outcome)],
-                );
-                let servers = match discovery {
-                    Ok(servers) => servers,
-                    Err(error) => {
-                        tracing::warn!(
-                            environment_id,
-                            %error,
-                            "failed to discover executor-local MCP servers"
-                        );
-                        continue;
-                    }
-                };
+            for ExecutorMcpServers {
+                environment_id,
+                servers,
+            } in discovered
+            {
                 for (name, mut server) in servers {
                     let outcome = if server.enabled {
                         "found"
@@ -223,7 +215,7 @@ impl Session {
                         );
                         continue;
                     }
-                    server.environment_id = environment_id.clone();
+                    server.environment_id = environment_id.to_owned();
                     if let Some(requirements) = config
                         .config_layer_stack
                         .requirements()
@@ -258,28 +250,72 @@ impl Session {
         })
     }
 
+    async fn discover_selected_environment_mcp_servers<'a>(
+        &self,
+        environments: &'a TurnEnvironmentSnapshot,
+        timeout_start: impl Future<Output = ()> + Clone,
+    ) -> Vec<ExecutorMcpServers<'a>> {
+        let mut discovered = Vec::new();
+        for selected in environments.turn_environments() {
+            let environment = selected.environment();
+            if !environment.is_remote() {
+                continue;
+            }
+            let environment_id = selected.selection.environment_id.as_str();
+            let discovery = environment
+                .discover_http_mcp_servers(
+                    selected.cwd().clone(),
+                    self.enabled(Feature::ReuseExecutorConfigForMcp),
+                    timeout_start.clone(),
+                )
+                .await;
+            let outcome = if discovery.is_ok() {
+                "success"
+            } else {
+                "error"
+            };
+            // Count completed discovery attempts, including refreshes, before host policy
+            // or MCP startup determines whether the server's tools become available.
+            self.services.session_telemetry.counter(
+                "codex.mcp.executor_discovery",
+                /*inc*/ 1,
+                &[("outcome", outcome)],
+            );
+            let servers = match discovery {
+                Ok(servers) => servers,
+                Err(error) => {
+                    tracing::warn!(
+                        environment_id,
+                        %error,
+                        "failed to discover executor-local MCP servers"
+                    );
+                    continue;
+                }
+            };
+            discovered.push(ExecutorMcpServers {
+                environment_id,
+                servers,
+            });
+        }
+        discovered
+    }
+
     #[tracing::instrument(name = "mcp.runtime.refresh", skip_all)]
     pub(super) async fn publish_mcp_runtime(
         &self,
         desired: &McpDesiredState,
-        mcp_projection: McpRuntimeProjection,
-        ready_selected_capability_roots: &[SelectedCapabilityRoot],
+        projection_future: BoxFuture<'_, McpRuntimeProjection>,
         elicitation_reviewer: Option<ElicitationReviewerHandle>,
     ) {
         let mcp_projection = self
             .project_selected_environment_mcp_servers(
                 &desired.config,
                 &desired.environments,
-                mcp_projection,
+                projection_future,
             )
             .await;
         let selected_plugins = mcp_projection.selected_plugins.clone();
-        let input = self.build_mcp_runtime_input(
-            desired,
-            mcp_projection,
-            ready_selected_capability_roots,
-            elicitation_reviewer,
-        );
+        let input = self.build_mcp_runtime_input(desired, mcp_projection, elicitation_reviewer);
         AuthStorageOriginator::from_client_name(&desired.originator)
             .scope(self.services.mcp_runtime.replace(input))
             .await;
@@ -348,13 +384,13 @@ impl Session {
         &self,
         desired: &McpDesiredState,
         mcp_projection: McpRuntimeProjection,
-        ready_selected_capability_roots: &[SelectedCapabilityRoot],
         elicitation_reviewer: Option<ElicitationReviewerHandle>,
     ) -> McpRuntimeInput {
         let auth = desired.auth.clone();
         let McpRuntimeProjection {
             mut config,
             plugins_available,
+            ready_selected_capability_roots,
             selected_plugins: _,
         } = mcp_projection;
         config.host_cwd = desired.config.cwd.clone();
@@ -365,8 +401,11 @@ impl Session {
             auth.as_ref(),
         );
         let mcp_config = Arc::new(config);
-        let runtime_context =
+        let mut runtime_context =
             self.mcp_runtime_context(&desired.environments, &desired.local_process_cwd);
+        if desired.config.use_search_mcp == Some(true) {
+            runtime_context.apps_discovery_model = Some(desired.model.clone());
+        }
         McpRuntimeInput {
             network_policy_metadata: None,
             runtime_auth: desired
@@ -392,7 +431,7 @@ impl Session {
             },
             config: mcp_config,
             plugins_available,
-            ready_selected_capability_roots: ready_selected_capability_roots.to_vec(),
+            ready_selected_capability_roots,
             mcp_servers,
             submit_id: desired.submit_id.clone(),
             tx_event: Some(self.get_tx_event()),

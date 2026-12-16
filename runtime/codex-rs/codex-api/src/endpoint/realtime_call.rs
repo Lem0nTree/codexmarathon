@@ -10,7 +10,6 @@ use codex_client::HttpTransport;
 use codex_client::Request;
 use codex_client::RequestBody;
 use codex_client::RequestTelemetry;
-use codex_protocol::protocol::RealtimeVoice;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
@@ -22,7 +21,6 @@ use serde_json::to_string;
 use serde_json::to_value;
 use std::sync::Arc;
 use tracing::instrument;
-use tracing::trace;
 
 const MULTIPART_BOUNDARY: &str = "codex-realtime-call-boundary";
 const MULTIPART_CONTENT_TYPE: &str = "multipart/form-data; boundary=codex-realtime-call-boundary";
@@ -35,10 +33,17 @@ pub struct RealtimeCallClient<T: HttpTransport> {
 ///
 /// `sdp` configures the peer connection. `call_id` is parsed from the response `Location` header
 /// and is later used by the server-side sideband WebSocket to join this exact call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RealtimeCallResponse {
     pub sdp: String,
     pub call_id: String,
+}
+
+impl std::fmt::Debug for RealtimeCallResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealtimeCallResponse")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize)]
@@ -50,7 +55,8 @@ struct BackendRealtimeCallRequest<'a> {
 impl<T: HttpTransport> RealtimeCallClient<T> {
     pub fn new(transport: T, provider: Provider, auth: SharedAuthProvider) -> Self {
         Self {
-            session: EndpointSession::new(transport, provider, auth),
+            // Both the SDP offer and the response Location contain private call data.
+            session: EndpointSession::new(transport.without_request_logging(), provider, auth),
         }
     }
 
@@ -130,18 +136,13 @@ impl<T: HttpTransport> RealtimeCallClient<T> {
     pub async fn create_with_session_and_headers(
         &self,
         sdp: String,
-        mut session_config: RealtimeSessionConfig,
+        session_config: RealtimeSessionConfig,
         extra_headers: HeaderMap,
     ) -> Result<RealtimeCallResponse, ApiError> {
-        trace!(target: "codex_api::realtime_websocket::wire", "realtime call request SDP: {sdp}");
         // WebRTC can begin inference as soon as the peer connection comes up, so the initial
         // session payload is sent with call creation. Legacy sidebands still send session.update
         // after joining; Frameless sidebands attach to the session that is already running.
         validate_avas_session_config(&session_config)?;
-        if self.uses_backend_request_shape() {
-            // ChatGPT keeps its own default; API calls use the wire adapter's default.
-            session_config.voice.get_or_insert(RealtimeVoice::Cove);
-        }
         let event_parser = session_config.event_parser;
         let path = self.path_for_session(event_parser);
         let mut session = realtime_session_json(session_config)?;
@@ -267,7 +268,6 @@ fn decode_call_id_from_location(headers: &HeaderMap) -> Result<String, ApiError>
         .ok_or_else(|| ApiError::Stream("realtime call response missing Location".to_string()))?
         .to_str()
         .map_err(|err| ApiError::Stream(format!("invalid realtime call Location: {err}")))?;
-    trace!("realtime call Location: {location}");
 
     location
         .split('?')
@@ -277,9 +277,7 @@ fn decode_call_id_from_location(headers: &HeaderMap) -> Result<String, ApiError>
         .find(|segment| is_realtime_call_id_segment(segment))
         .map(str::to_string)
         .ok_or_else(|| {
-            ApiError::Stream(format!(
-                "realtime call Location does not contain a call id: {location}"
-            ))
+            ApiError::Stream("realtime call Location does not contain a call id".to_string())
         })
 }
 
@@ -312,7 +310,6 @@ mod tests {
     use codex_client::TransportError;
     use codex_protocol::protocol::ConversationTextParams;
     use codex_protocol::protocol::ConversationTextRole;
-    use codex_protocol::protocol::RealtimeVoice;
     use http::StatusCode;
     use pretty_assertions::assert_eq;
     use std::sync::Mutex;
@@ -401,14 +398,12 @@ mod tests {
             event_parser: RealtimeEventParser::V1,
             session_mode: RealtimeSessionMode::Conversational,
             output_modality: RealtimeOutputModality::Audio,
-            voice: Some(RealtimeVoice::Cove),
         }
     }
 
     fn realtime_v2_session_config(session_id: &str) -> RealtimeSessionConfig {
         RealtimeSessionConfig {
             event_parser: RealtimeEventParser::RealtimeV2,
-            voice: Some(RealtimeVoice::Marin),
             ..realtime_session_config(session_id)
         }
     }
@@ -417,6 +412,67 @@ mod tests {
         RealtimeSessionConfig {
             event_parser: RealtimeEventParser::FramelessBidi,
             ..realtime_session_config(session_id)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_creation_keeps_offer_and_location_out_of_http_logs() {
+        use codex_http_client::ClientRouteClass;
+        use codex_http_client::HttpClientFactory;
+        use codex_http_client::OutboundProxyPolicy;
+        use codex_http_client::ReqwestTransport;
+        use codex_http_client::RouteAwareClientPool;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .insert_header("location", "/realtime/calls/rtc_private")
+                    .set_body_string("v=answer"),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/backend-api", server.uri());
+        let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+        // Keep parallel tests from caching these callsites as disabled.
+        let _quiet = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                .finish(),
+        );
+        for transport in [
+            ReqwestTransport::from_http_client(
+                factory.build_client(&url, ClientRouteClass::Api).unwrap(),
+            ),
+            ReqwestTransport::from_route_aware_client_pool(RouteAwareClientPool::new(
+                factory,
+                ClientRouteClass::Api,
+            )),
+        ] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let _guard = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(log.reopen().unwrap())
+                .finish()
+                .set_default();
+            // Warm the shared connection cache and prove both diagnostics are enabled.
+            let control = Request::new(Method::POST, url.clone()).with_json(&"control_body");
+            transport.execute(control).await.unwrap();
+            let before = std::fs::read_to_string(log.path()).unwrap();
+            assert!(before.contains("control_body"));
+            assert!(before.contains("rtc_private"));
+
+            let client = RealtimeCallClient::new(transport, provider(&url), Arc::new(DummyAuth));
+            let call = client
+                .create_with_session("private_offer".into(), realtime_session_config("session"))
+                .await
+                .unwrap();
+            assert_eq!(call.call_id, "rtc_private");
+            let after = std::fs::read_to_string(log.path()).unwrap();
+            let call_logs = &after[before.len()..];
+            assert!(!call_logs.contains("private_offer"));
+            assert!(!call_logs.contains("rtc_private"));
         }
     }
 
@@ -564,38 +620,37 @@ mod tests {
 
     #[tokio::test]
     async fn sends_frameless_session_call_to_live_without_legacy_query_params() {
-        for (voice, expected_voice) in [
-            (None, "marin"),
-            (Some(RealtimeVoice::Marin), "marin"),
-            (Some(RealtimeVoice::Cove), "cove"),
-        ] {
-            let transport = CapturingTransport::with_location("/v1/live/rtc_frameless");
-            let client = RealtimeCallClient::new(
-                transport.clone(),
-                provider("https://api.openai.com/v1"),
-                Arc::new(DummyAuth),
-            );
+        let transport = CapturingTransport::with_location("/v1/live/rtc_frameless");
+        let client = RealtimeCallClient::new(
+            transport.clone(),
+            provider("https://api.openai.com/v1"),
+            Arc::new(DummyAuth),
+        );
 
-            let mut session_config = frameless_bidi_session_config("sess-api");
-            session_config.voice = voice;
-            let response = client
-                .create_with_session("v=offer\r\n".to_string(), session_config)
-                .await
-                .expect("request should succeed");
+        let session_config = frameless_bidi_session_config("sess-api");
+        let response = client
+            .create_with_session("v=offer\r\n".to_string(), session_config)
+            .await
+            .expect("request should succeed");
 
-            assert_eq!(response.call_id, "rtc_frameless");
-            let request = transport.last_request.lock().unwrap().clone().unwrap();
-            assert_eq!(request.method, Method::POST);
-            assert_eq!(request.url, "https://api.openai.com/v1/live");
-            let Some(RequestBody::Raw(body)) = request.body else {
-                panic!("multipart body should be raw");
-            };
-            let body = std::str::from_utf8(&body).expect("multipart body should be utf-8");
-            assert!(body.contains("\"model\":\"gpt-realtime\""));
-            assert!(body.contains("\"delegation\":{\"type\":\"client\"}"));
-            assert!(!body.contains("\"id\":\"sess-api\""));
-            assert!(body.contains(&format!("\"voice\":\"{expected_voice}\"")));
-        }
+        assert_eq!(response.call_id, "rtc_frameless");
+        let request = transport.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(request.url, "https://api.openai.com/v1/live");
+        let Some(RequestBody::Raw(body)) = request.body else {
+            panic!("multipart body should be raw");
+        };
+        let body = std::str::from_utf8(&body).expect("multipart body should be utf-8");
+        assert!(body.contains("\"model\":\"gpt-realtime\""));
+        assert!(body.contains("\"delegation\":{\"type\":\"client\"}"));
+        assert!(!body.contains("\"id\":\"sess-api\""));
+        let session: Value = serde_json::from_str(
+            body.lines()
+                .find(|line| line.starts_with('{'))
+                .expect("multipart body should contain session JSON"),
+        )
+        .expect("session should be JSON");
+        assert!(session.pointer("/audio/output/voice").is_none());
     }
 
     #[tokio::test]
@@ -707,60 +762,57 @@ mod tests {
 
     #[tokio::test]
     async fn sends_backend_frameless_session_call_to_realtime_calls() {
-        for (voice, expected_voice) in [(None, "cove"), (Some(RealtimeVoice::Maple), "maple")] {
-            let transport = CapturingTransport::with_location("/v1/live/rtc_backend_frameless");
-            let client = RealtimeCallClient::new(
-                transport.clone(),
-                provider("https://chatgpt.com/backend-api/codex"),
-                Arc::new(DummyAuth),
-            );
-            let mut session_config = frameless_bidi_session_config("sess-backend");
-            session_config.voice = voice;
-            session_config.initial_items = vec![
-                ConversationTextParams {
-                    text: "Remember this.".to_string(),
-                    role: ConversationTextRole::Developer,
-                },
-                ConversationTextParams {
-                    text: "Understood.".to_string(),
-                    role: ConversationTextRole::Assistant,
-                },
-            ];
+        let transport = CapturingTransport::with_location("/v1/live/rtc_backend_frameless");
+        let client = RealtimeCallClient::new(
+            transport.clone(),
+            provider("https://chatgpt.com/backend-api/codex"),
+            Arc::new(DummyAuth),
+        );
+        let mut session_config = frameless_bidi_session_config("sess-backend");
+        session_config.initial_items = vec![
+            ConversationTextParams {
+                text: "Remember this.".to_string(),
+                role: ConversationTextRole::Developer,
+            },
+            ConversationTextParams {
+                text: "Understood.".to_string(),
+                role: ConversationTextRole::Assistant,
+            },
+        ];
 
-            let response = client
-                .create_with_session("v=offer\r\n".to_string(), session_config)
-                .await
-                .expect("request should succeed");
+        let response = client
+            .create_with_session("v=offer\r\n".to_string(), session_config)
+            .await
+            .expect("request should succeed");
 
-            assert_eq!(response.call_id, "rtc_backend_frameless");
-            let request = transport.last_request.lock().unwrap().clone().unwrap();
-            assert_eq!(request.method, Method::POST);
-            assert_eq!(
-                request.url,
-                "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
-            );
-            let Some(RequestBody::Json(body)) = request.body else {
-                panic!("backend request body should be JSON");
-            };
-            assert_eq!(body["session"]["delegation"]["type"], "client");
-            assert_eq!(body["session"]["audio"]["output"]["voice"], expected_voice);
-            assert!(body["session"].get("id").is_none());
-            assert_eq!(
-                body["session"]["initial_items"],
-                serde_json::json!([
-                    {
-                        "type": "message",
-                        "role": "developer",
-                        "content": [{"type": "input_text", "text": "Remember this."}],
-                    },
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "Understood."}],
-                    },
-                ])
-            );
-        }
+        assert_eq!(response.call_id, "rtc_backend_frameless");
+        let request = transport.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(
+            request.url,
+            "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
+        );
+        let Some(RequestBody::Json(body)) = request.body else {
+            panic!("backend request body should be JSON");
+        };
+        assert_eq!(body["session"]["delegation"]["type"], "client");
+        assert!(body.pointer("/session/audio/output/voice").is_none());
+        assert!(body["session"].get("id").is_none());
+        assert_eq!(
+            body["session"]["initial_items"],
+            serde_json::json!([
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "Remember this."}],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Understood."}],
+                },
+            ])
+        );
     }
 
     #[tokio::test]
@@ -793,7 +845,7 @@ mod tests {
 
         assert_eq!(
             err.to_string(),
-            "stream error: realtime call Location does not contain a call id: /v1/realtime/calls"
+            "stream error: realtime call Location does not contain a call id"
         );
     }
 

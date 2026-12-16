@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -19,6 +20,8 @@ use codex_hooks::HookEnvironmentExecutor;
 use codex_hooks::Hooks;
 use codex_network_proxy::NetworkProxy;
 use codex_protocol::models::PermissionProfile;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
@@ -32,6 +35,9 @@ use crate::tools::network_approval::remote_network_proxy_launch;
 use crate::tools::sandboxing::ToolError;
 use crate::unified_exec::exec_env_policy_from_shell_policy;
 
+// Each write costs a round trip. 10 MiB fits below both the 16 MiB WebSocket frame
+// limit and the 64 MiB Noise message limit after Base64 encoding.
+const HOOK_INPUT_CHUNK_BYTES: usize = 10 * 1024 * 1024;
 const MAX_HOOK_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn with_environment_hooks(
@@ -44,6 +50,7 @@ pub(crate) fn with_environment_hooks(
         turn,
         environments,
         /*target_environments*/ &[],
+        /*tool_cwd*/ None,
     )
 }
 
@@ -52,15 +59,53 @@ pub(crate) fn with_tool_environment_hooks(
     turn: &Arc<TurnContext>,
     environments: &TurnEnvironmentSnapshot,
     target_environments: &[&str],
+    tool_cwd: Option<&PathUri>,
 ) -> Hooks {
+    let mut sources = environment_hook_sources(environments, target_environments);
+    if let ([environment_id], Some(cwd)) = (target_environments, tool_cwd)
+        && let Some(source) = sources
+            .iter_mut()
+            .find(|source| source.environment_id == *environment_id)
+    {
+        source.tool_cwd = Some(cwd.clone());
+    }
     session.hooks().with_environment_hooks(
-        environment_hook_sources(environments, target_environments),
+        sources,
         Arc::new(EnvironmentCommandExecutor {
             environments: environments.clone(),
             session: Arc::clone(session),
             turn: Arc::clone(turn),
+            workspace_roots: Mutex::default(),
         }),
     )
+}
+
+/// Command hooks read directly from the filesystem. A list of roots cannot enforce
+/// nested read denials, so only report scope that a hook can enforce on its own.
+fn hook_workspace_roots(turn: &TurnContext, environment: &TurnEnvironment) -> Vec<String> {
+    let Some(convention) = environment.executor_path_convention() else {
+        return Vec::new();
+    };
+    let sandbox = environment
+        .sandbox_context(turn.granted_permissions(&environment.selection.environment_id));
+    let policy = sandbox.permissions.file_system_sandbox_policy();
+    if policy.has_denied_read_restrictions_for_convention(Some(convention)) {
+        return Vec::new();
+    }
+    let context = sandbox.policy_context();
+    let can_read = policy.read_path_matcher(&context);
+    environment
+        .workspace_roots()
+        .iter()
+        .filter(|root| can_read(root))
+        .filter(|root| root.infer_path_convention() == Some(convention))
+        .filter_map(|root| {
+            let rendered = LegacyAppPathString::from_path_uri(root, convention).ok()?;
+            let round_trip = rendered.to_path_uri(convention).ok()?;
+            (round_trip.starts_with(root) && root.starts_with(&round_trip))
+                .then(|| rendered.into_string())
+        })
+        .collect()
 }
 
 pub(crate) fn environment_hook_sources(
@@ -77,6 +122,7 @@ pub(crate) fn environment_hook_sources(
         .map(|environment| EnvironmentHookSource {
             environment_id: environment.selection.environment_id.clone(),
             cwd: environment.cwd().clone(),
+            tool_cwd: None,
             hooks: environment.config().environment_hooks.clone(),
         })
         .collect()
@@ -86,6 +132,7 @@ struct EnvironmentCommandExecutor {
     environments: TurnEnvironmentSnapshot,
     session: Arc<Session>,
     turn: Arc<TurnContext>,
+    workspace_roots: Mutex<HashMap<String, Arc<[String]>>>,
 }
 
 impl EnvironmentCommandExecutor {
@@ -100,14 +147,15 @@ impl EnvironmentCommandExecutor {
             &self.session,
             &self.turn,
             Some(environment),
-            self.turn.network.clone(),
+            self.turn
+                .network_for(environment.permission_profile())
+                .cloned(),
             &environment.selection.environment_id,
             environment.permission_profile(),
             environment.config().network_policy.as_ref(),
             process_id.as_str(),
             /*fallback_policy_decider*/ None,
-        )
-        .await?;
+        )?;
         let network_proxy = if let Some(network) = &network {
             let (launch, _) = remote_network_proxy_launch(environment, network, &self.turn).await?;
             launch.proxy.enabled.then_some(launch)
@@ -156,6 +204,32 @@ impl Drop for HookProcessGuard {
 }
 
 impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned scope cache must not authorize roots"
+    )]
+    fn workspace_roots(&self, environment_id: Option<&str>) -> Arc<[String]> {
+        let environment = match environment_id {
+            Some(id) => self
+                .environments
+                .turn_environments()
+                .find(|environment| environment.selection.environment_id == id),
+            None => self.environments.local(),
+        };
+        let Some(environment) = environment else {
+            return Arc::default();
+        };
+        let mut roots = self
+            .workspace_roots
+            .lock()
+            .expect("hook scope cache lock poisoned");
+        Arc::clone(
+            roots
+                .entry(environment.selection.environment_id.clone())
+                .or_insert_with(|| hook_workspace_roots(&self.turn, environment).into()),
+        )
+    }
+
     fn execute(
         &self,
         environment_id: &str,
@@ -167,7 +241,7 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
         let environment_id = environment_id.to_owned();
         let command = command.to_owned();
         let env = env.clone();
-        let input_json = input_json.to_owned();
+        let input_json = format!("{input_json}\n").into_bytes();
         async move {
             let environment = self
                 .environments
@@ -181,7 +255,6 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
 
             // Exec-server keeps pipe stdin open and older executors have no close-stdin RPC.
             // JSON is one line: read precisely that line, then give the hook a pipe that reaches EOF.
-            let input_json = format!("{input_json}\n").into_bytes();
             let script = match shell.shell_type {
                 // Start the hook on a new line so a leading `(` doesn't become Bash's arithmetic `((`.
                 ShellType::Sh | ShellType::Bash | ShellType::Zsh => format!(
@@ -216,10 +289,13 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
             let mut guard = HookProcessGuard(Some(Arc::clone(&process)));
             let events = process.subscribe_events();
             let output = tokio::time::timeout_at(deadline, async {
-                let written = process.write(input_json).await?;
-                if written.status != codex_exec_server::WriteStatus::Accepted {
-                    bail!("hook process did not accept its input: {:?}", written.status);
+                for chunk in input_json.chunks(HOOK_INPUT_CHUNK_BYTES) {
+                    let written = process.write(chunk.to_vec()).await?;
+                    if written.status != codex_exec_server::WriteStatus::Accepted {
+                        bail!("hook process did not accept its input: {:?}", written.status);
+                    }
                 }
+                drop(input_json);
                 // A finished hook can deliver its decision while the read RPC is still queued.
                 tokio::select! {
                     biased;
@@ -309,3 +385,7 @@ impl HookOutputBuffer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hook_environment_executor_tests.rs"]
+mod tests;

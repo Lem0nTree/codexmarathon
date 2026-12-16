@@ -2,6 +2,7 @@ mod assertion;
 mod exchange;
 mod spiffe;
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -84,7 +85,7 @@ pub enum WorkloadIdentityError {
     SpiffeRejected(tonic::Code),
     #[error("the SPIFFE Workload API returned multiple JWT-SVIDs; configure an explicit SPIFFE ID")]
     AmbiguousSpiffeIdentity,
-    #[error("could not read workload identity assertion file {path}")]
+    #[error("{} Path: {path}", assertion_file_error_message(.source.kind()))]
     AssertionFile {
         path: PathBuf,
         #[source]
@@ -96,10 +97,28 @@ pub enum WorkloadIdentityError {
     InvalidTokenUrl,
     #[error("the workload identity token exchange is unavailable")]
     ExchangeUnavailable,
+    #[error(
+        "Could not establish a secure connection for workload identity sign-in. Check the trusted CA certificates on this host or container."
+    )]
+    ExchangeTlsFailure,
     #[error("the workload identity token exchange was rejected with HTTP {0}")]
     ExchangeRejected(u16),
     #[error("the workload identity token exchange returned an invalid response")]
     InvalidExchangeResponse,
+}
+
+fn assertion_file_error_message(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::NotFound => {
+            "Workload identity token file not found. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file visible to the Codex process."
+        }
+        ErrorKind::PermissionDenied => {
+            "Permission denied reading the workload identity token file. Check that the Codex process can read the file configured by OPENAI_IDENTITY_TOKEN_FILE."
+        }
+        _ => {
+            "Could not read the workload identity token file. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file the Codex process can read."
+        }
+    }
 }
 
 impl WorkloadIdentityError {
@@ -114,6 +133,7 @@ impl WorkloadIdentityError {
                     | std::io::ErrorKind::WouldBlock
             ),
             Self::ExchangeUnavailable
+            | Self::ExchangeTlsFailure
             | Self::SpiffeUnavailable
             | Self::ExchangeRejected(408 | 429 | 500..=599) => true,
             Self::SpiffeRejected(code) => matches!(

@@ -29,6 +29,7 @@ use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SelectedCapabilityRoot;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
@@ -95,7 +96,7 @@ const LARGE_OUTPUT_AUTO_COMPACT_LIMIT: i64 = 1_000_000;
 pub(super) const TEST_SERVER_NAME: &str = "tool_server";
 pub(super) const TEST_TOOL_NAME: &str = "echo_tool";
 const LARGE_RESPONSE_MESSAGE: &str = "large";
-const PROTOCOL_ERROR_MESSAGE: &str = "protocol-error";
+pub(super) const PROTOCOL_ERROR_MESSAGE: &str = "protocol-error";
 const ELICITATION_TRIGGER_MESSAGE: &str = "confirm";
 const ELICITATION_MESSAGE: &str = "Allow this request?";
 const URL_ELICITATION_TRIGGER_MESSAGE: &str = "auth";
@@ -103,6 +104,117 @@ const URL_ELICITATION_MESSAGE: &str = "Sign in to GitHub to continue.";
 const URL_ELICITATION_URL: &str = "https://github.example/login/device";
 const LATE_ENVIRONMENT_ID: &str = "late-environment";
 const SANDBOX_STATE_TOOL_NAME: &str = "sandbox_state";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_mcp_approvals_reach_both_tools() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let call = |id: &str| {
+        responses::ev_function_call_with_namespace(
+            id,
+            &format!("mcp__{TEST_SERVER_NAME}"),
+            TEST_TOOL_NAME,
+            &json!({"message": id}).to_string(),
+        )
+    };
+    let model = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_response_created("tools"),
+                call("first"),
+                call("second"),
+                responses::ev_completed("tools"),
+            ]),
+            create_final_assistant_message_sse_response("done")?,
+        ],
+    )
+    .await;
+    let (url, mcp) = start_mcp_server(/*sensitive_action*/ None).await?;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_model("mock-model")
+        .with_provider_config("supports_websockets = false")
+        .with_approval_policy("on-request")
+        .disable_feature(Feature::ToolCallMcpElicitation)
+        .with_extra_config(&format!(
+            r#"
+[mcp_servers.{TEST_SERVER_NAME}]
+url = "{url}/mcp"
+required = true
+default_tools_approval_mode = "prompt"
+supports_parallel_tool_calls = true
+"#
+        ))
+        .write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let thread = app.start_thread(ThreadStartParams::default()).await?.thread;
+    let _: TurnStartResponse = app
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: thread.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: "Run both tools".into(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    // Resume while both calls are waiting. Replay must preserve the two RPCs
+    // and their callbacks, even when answered in reverse order.
+    async fn read_pair(app: &mut TestAppServer) -> Result<[ServerRequest; 2]> {
+        timeout(DEFAULT_READ_TIMEOUT, async {
+            let first = app.read_stream_until_request_message().await?;
+            let second = app.read_stream_until_request_message().await?;
+            Ok([first, second])
+        })
+        .await?
+    }
+    let original = read_pair(&mut app).await?;
+    let resume = app
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread.id,
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(resume)).await??;
+    let replayed = read_pair(&mut app).await?;
+    assert_eq!(replayed, original);
+    for request in replayed.into_iter().rev() {
+        let ServerRequest::ToolRequestUserInput { request_id, params } = request else {
+            panic!("expected an approval question");
+        };
+        let question = &params.questions[0].id;
+        app.send_response(
+            request_id,
+            json!({"answers": {(question): {"answers": ["Allow"]}}}),
+        )
+        .await?;
+    }
+    let _: codex_app_server_protocol::TurnCompletedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_notification("turn/completed"),
+    )
+    .await??;
+    let requests = model.requests();
+    let result = requests.last().expect("tool outputs");
+    for id in ["first", "second"] {
+        let output = result
+            .function_call_output_text(id)
+            .expect("structured tool output");
+        let echoed: serde_json::Value =
+            serde_json::from_str(output.lines().last().expect("MCP result"))?;
+        assert_eq!(echoed["echoed"], id);
+    }
+    mcp.abort();
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_server_tool_call_uses_each_threads_sandbox_cwd() -> Result<()> {
@@ -1224,25 +1336,30 @@ async fn mcp_tool_call_completion_notification_contains_truncated_large_result()
     Ok(())
 }
 
+/// A warm resume must preserve a live MCP call and never resurrect it after Stop.
+#[test_case(false; "complete")]
+#[test_case(true; "interrupt_then_resume_twice")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_tool_call_hint_survives_mid_call_thread_read_and_resume() -> Result<()> {
+async fn mcp_tool_call_hint_survives_mid_call_thread_read_and_resume(
+    interrupt: bool,
+) -> Result<()> {
     let call_id = "call-mid-flight-mcp";
     let namespace = format!("mcp__{TEST_SERVER_NAME}");
-    let responses = vec![
-        responses::sse(vec![
-            responses::ev_response_created("resp-mid-flight"),
-            responses::ev_function_call_with_namespace(
-                call_id,
-                &namespace,
-                TEST_TOOL_NAME,
-                &serde_json::to_string(&json!({
-                    "message": ELICITATION_TRIGGER_MESSAGE,
-                }))?,
-            ),
-            responses::ev_completed("resp-mid-flight"),
-        ]),
-        create_final_assistant_message_sse_response("done")?,
-    ];
+    let mut responses = vec![responses::sse(vec![
+        responses::ev_response_created("resp-mid-flight"),
+        responses::ev_function_call_with_namespace(
+            call_id,
+            &namespace,
+            TEST_TOOL_NAME,
+            &serde_json::to_string(&json!({
+                "message": ELICITATION_TRIGGER_MESSAGE,
+            }))?,
+        ),
+        responses::ev_completed("resp-mid-flight"),
+    ])];
+    if !interrupt {
+        responses.push(create_final_assistant_message_sse_response("done")?);
+    }
     let responses_server = create_mock_responses_server_sequence(responses).await;
     let (mcp_server_url, mcp_server_handle) = start_mcp_server(/*sensitive_action*/ None).await?;
     let codex_home = TempDir::new()?;
@@ -1255,6 +1372,7 @@ async fn mcp_tool_call_hint_survives_mid_call_thread_read_and_resume() -> Result
         .await?;
     let ThreadStartResponse { thread, .. } = mcp
         .start_thread(ThreadStartParams {
+            history_mode: Some(ThreadHistoryMode::Paginated),
             model: Some("mock-model".to_string()),
             approval_policy: Some(codex_app_server_protocol::AskForApproval::UnlessTrusted),
             ..Default::default()
@@ -1330,6 +1448,31 @@ async fn mcp_tool_call_hint_survives_mid_call_thread_read_and_resume() -> Result
         .find(|item| matches!(item, ThreadItemPayload::McpToolCall { id, .. } if id == call_id))
         .expect("resumed thread should include the in-progress MCP tool call");
     assert_eq!(resumed_item, &expected_item);
+
+    if interrupt {
+        mcp.interrupt_turn_and_wait_for_aborted(thread.id.clone(), turn.id, DEFAULT_READ_TIMEOUT)
+            .await?;
+        mcp.clear_message_buffer();
+        for _ in 0..2 {
+            let id = mcp
+                .send_thread_resume_request(ThreadResumeParams {
+                    thread_id: thread.id.clone(),
+                    exclude_turns: true,
+                    ..Default::default()
+                })
+                .await?;
+            let _: ThreadResumeResponse =
+                timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+        }
+        // The second response fences replay from the first resume on the same listener.
+        assert!(
+            !mcp.pending_notification_methods()
+                .contains(&"item/started".to_string())
+        );
+        mcp_server_handle.abort();
+        let _ = mcp_server_handle.await;
+        return Ok(());
+    }
 
     mcp.send_response(
         request_id,
@@ -1490,6 +1633,9 @@ impl ServerHandler for ToolAppsMcpServer {
                 "codex_request_type": "approval_request",
                 "codex_approval_kind": "mcp_tool_call",
                 "codex_strict_auto_review": true,
+                "callId": context.meta.0.0.get("callId")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("strict approval request has a host call ID"),
                 "tool_name": request.name,
                 "tool_params": request.arguments,
                 "x-codex-turn-metadata": turn_metadata,
@@ -1726,7 +1872,7 @@ async fn serve_environment_until_shutdown(
     }
 }
 
-async fn wait_for_mcp_tool_call_completed(
+pub(super) async fn wait_for_mcp_tool_call_completed(
     mcp: &mut TestAppServer,
     call_id: &str,
 ) -> Result<ItemCompletedNotification> {

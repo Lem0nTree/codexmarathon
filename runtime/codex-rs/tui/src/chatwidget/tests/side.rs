@@ -1,4 +1,5 @@
 use super::*;
+use crate::bottom_pane::CommandPrefixHandling;
 use pretty_assertions::assert_eq;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -100,6 +101,8 @@ async fn slash_commands_without_side_flag_are_rejected_for_side_threads() {
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
     assert_eq!(chat.bottom_pane.composer_text(), "/fork");
     assert_eq!(chat.bottom_pane.remote_image_urls(), images);
+    chat.dispatch_command(SlashCommand::Persistent);
+    assert_eq!(chat.bottom_pane.remote_image_urls(), images);
 }
 
 #[tokio::test]
@@ -195,18 +198,23 @@ async fn submit_user_message_as_plain_user_turn_does_not_run_shell_commands() {
 
     chat.submit_user_message_as_plain_user_turn("!echo hello".into());
 
-    match next_submit_op(&mut op_rx) {
-        Op::UserTurn { items, .. } => assert_eq!(
-            items,
-            vec![UserInput::Text {
-                text: "!echo hello".to_string(),
-                text_elements: Vec::new(),
-            }]
-        ),
-        other => {
-            panic!("expected Op::UserTurn for side-conversation shell-like input, got {other:?}")
-        }
-    }
+    let expected = vec![UserInput::Text {
+        text: "!echo hello".to_string(),
+        text_elements: Vec::new(),
+    }];
+    assert_matches!(op_rx.try_recv(), Ok(Op::UserTurn { items, .. }) if items == expected);
+    let client_id = chat
+        .input_queue
+        .pending_user_message_client_id
+        .clone()
+        .expect("pending side question");
+    chat.restore_rejected_user_message(&client_id, "Daybreak required".into());
+    let draft = chat.bottom_pane.composer_draft_snapshot();
+    assert_eq!(draft.text, "!echo hello");
+    assert_eq!(draft.command_prefix, Some(CommandPrefixHandling::NO_SHELL));
+
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(op_rx.try_recv(), Ok(Op::UserTurn { items, .. }) if items == expected);
 }
 
 #[tokio::test]

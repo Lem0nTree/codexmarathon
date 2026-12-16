@@ -36,19 +36,25 @@ impl App {
             mut turn,
             prompt,
         } = retry;
-        if self.active_thread_id != Some(thread_id)
+        if self.active_thread_id() != Some(thread_id)
             || self.chat_widget.thread_id() != Some(thread_id)
-            || self.primary_thread_id != Some(thread_id)
+            || self.root_thread_id() != Some(thread_id)
         {
             return;
         }
-        if !self.chat_widget.can_retry_safety_buffered_turn(&turn_id) {
+        if !self.chat_widget.can_retry_safety_buffered_turn(&turn_id)
+            || !self.chat_widget.can_retry_with_model(&model)
+        {
             return;
         }
 
         let retry_config = self.chat_widget.config_ref().clone();
         let input_state = self.chat_widget.capture_thread_input_state();
-        if self.pending_server_profiles.contains_key(&thread_id) {
+        if self
+            .threads
+            .pending_server_profiles
+            .contains_key(&thread_id)
+        {
             self.fail_safety_buffered_branch(
                 input_state,
                 prompt,
@@ -59,6 +65,7 @@ impl App {
 
         let AppCommand::UserTurn {
             items,
+            client_user_message_id,
             cloud_submission,
             cwd,
             active_permission_profile,
@@ -87,16 +94,7 @@ impl App {
                 .add_error_message(format!("Failed to retry with a faster model: {err}"));
             return;
         }
-        let daybreak_enabled = self.chat_widget.daybreak_enabled
-            && !self.chat_widget.side_conversation_active()
-            && !self.side_threads.contains_key(&thread_id);
-        let eligible_account = self.chat_widget.daybreak_account_eligible();
-        if let Err(message) = crate::daybreak::program_for_turn(
-            &self.chat_widget.model_catalog().models,
-            &model,
-            eligible_account,
-            daybreak_enabled,
-        ) {
+        if let Err(message) = self.daybreak_program_for_turn(thread_id, &model) {
             self.chat_widget.add_error_message(message);
             return;
         }
@@ -195,6 +193,7 @@ impl App {
                 }),
         );
         let retry_display = ChatWidget::user_message_display_from_inputs(items);
+        let client_id = client_user_message_id.clone();
 
         self.config = retry_config.clone();
         let selected_profile = self.selected_server_profile(thread_id);
@@ -202,6 +201,7 @@ impl App {
             .fork_thread_at(
                 &self.local_settings,
                 retry_config,
+                self.chat_widget.fork_parent_permissions().as_ref(),
                 thread_id,
                 /*last_turn_id*/ None,
                 /*before_turn_id*/ Some(turn_id),
@@ -209,7 +209,7 @@ impl App {
                 selected_profile.as_ref(),
             )
             .await;
-        let started = match started {
+        let started = match self.accept_primary_session(app_server, started).await {
             Ok(started) => started,
             Err(err) => {
                 self.fail_safety_buffered_branch(input_state, prompt, err);
@@ -220,7 +220,8 @@ impl App {
         *approval_policy = started.session.approval_policy;
         *active_permission_profile = started.session.active_permission_profile.clone();
 
-        self.detach_current_thread_for_navigation(app_server, Some(retry_thread_id))
+        let destination = app_server.backend_id().thread(retry_thread_id);
+        self.detach_current_thread_for_navigation(app_server, Some(destination))
             .await;
         if let Err(err) = self
             .replace_chat_widget_with_app_server_thread(
@@ -255,7 +256,7 @@ impl App {
             return;
         }
         self.chat_widget
-            .commit_safety_buffered_retry_submission(retry_display);
+            .commit_safety_buffered_retry_submission(retry_display, client_id);
     }
 
     fn fail_safety_buffered_branch(

@@ -8,10 +8,9 @@ use pretty_assertions::assert_eq;
 async fn cloud_shell_command_reports_error_and_allows_next_prompt() -> Result<()> {
     let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.app_server_target = AppServerTarget::Cloud;
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.configure_test_thread_quiet(thread_id);
     let (client, mut requests, _server_events) =
         codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
     let mut session = AppServerSession::new(
@@ -48,7 +47,7 @@ async fn cloud_shell_command_reports_error_and_allows_next_prompt() -> Result<()
     };
     assert!(matches!(result, AppRunControl::Continue));
     assert_snapshot!(next_history_message(&mut events), @"■ Shell commands starting with ! are unavailable in Cloud conversations.");
-    assert_eq!(app.active_thread_id, Some(thread_id));
+    assert_eq!(app.active_thread_id(), Some(thread_id));
 
     app.chat_widget
         .restore_user_message_to_composer("Continue the conversation".into());
@@ -61,13 +60,12 @@ async fn cloud_shell_command_reports_error_and_allows_next_prompt() -> Result<()
 async fn unavailable_thread_routes_local_and_recovery_commands() -> Result<()> {
     let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
     let id = ThreadId::new();
-    app.active_thread_id = Some(id);
-    app.primary_thread_id = Some(id);
+    app.bind_thread_view(Some(id));
+    app.bind_task_root(id);
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:1")?,
     };
-    app.chat_widget
-        .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+    app.configure_test_thread(id);
     app.ensure_thread_channel(id).mark_replay_only();
     app.chat_widget
         .restore_user_message_to_composer("pending input".into());
@@ -141,8 +139,13 @@ async fn unavailable_thread_routes_local_and_recovery_commands() -> Result<()> {
         .restore_user_message_to_composer("/status".into());
     app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(KeyCode::Enter.into()))
         .await?;
-    let history = drain_history(&mut app, &mut tui, &mut session, &mut events).await?;
-    assert!(history.contains("Model:"), "{history}");
+    assert_eq!(
+        drain_history(&mut app, &mut tui, &mut session, &mut events).await?,
+        history
+    );
+    assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Model:"));
+    app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(KeyCode::Esc.into()))
+        .await?;
     assert!(app.chat_widget.composer_is_empty());
     assert!(ops.try_recv().is_err());
 
@@ -194,13 +197,12 @@ async fn unavailable_thread_new_and_clear_start_a_writable_session() -> Result<(
     {
         let (mut app, mut events, _) = make_test_app_with_channels().await;
         let id = ThreadId::new();
-        app.active_thread_id = Some(id);
-        app.primary_thread_id = Some(id);
+        app.bind_thread_view(Some(id));
+        app.bind_task_root(id);
         app.app_server_target = AppServerTarget::Remote {
             endpoint: crate::resolve_remote_addr("ws://127.0.0.1:1")?,
         };
-        app.chat_widget
-            .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+        app.configure_test_thread(id);
         app.ensure_thread_channel(id).mark_replay_only();
         match activity {
             "review" => app.chat_widget.replay_thread_turns(
@@ -220,6 +222,7 @@ async fn unavailable_thread_new_and_clear_start_a_writable_session() -> Result<(
                     thread_id: Some(id.to_string()),
                     name: "slow".into(),
                     status: McpServerStartupState::Starting,
+                    duration_ms: None,
                     error: None,
                     failure_reason: None,
                 }),
@@ -252,5 +255,44 @@ async fn unavailable_thread_new_and_clear_start_a_writable_session() -> Result<(
         assert!(!app.thread_unavailable(new_id), "{command}");
         session.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn argument_popup_tracks_thread_availability_before_the_next_key() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let id = ThreadId::new();
+    app.bind_thread_view(Some(id));
+    app.bind_task_root(id);
+    app.app_server_target = AppServerTarget::Remote {
+        endpoint: crate::resolve_remote_addr("ws://127.0.0.1:1")?,
+    };
+    app.configure_test_thread(id);
+    app.ensure_thread_channel(id).mark_live();
+    app.chat_widget
+        .restore_user_message_to_composer("/mcp ".into());
+    assert!(!app.chat_widget.no_modal_or_popup_active());
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let size = tui.terminal.last_known_screen_size;
+
+    app.ensure_thread_channel(id).mark_replay_only();
+    app.handle_draw_pre_render(&mut tui, size)?;
+    app.chat_widget.pre_draw_tick();
+    assert!(app.chat_widget.no_modal_or_popup_active());
+
+    app.ensure_thread_channel(id).mark_live();
+    app.handle_draw_pre_render(&mut tui, size)?;
+    app.chat_widget.pre_draw_tick();
+    assert!(!app.chat_widget.no_modal_or_popup_active());
+
+    app.reconnect.offline = true;
+    app.handle_draw_pre_render(&mut tui, size)?;
+    app.chat_widget.pre_draw_tick();
+    assert!(app.chat_widget.no_modal_or_popup_active());
+
+    app.reconnect.offline = false;
+    app.handle_draw_pre_render(&mut tui, size)?;
+    app.chat_widget.pre_draw_tick();
+    assert!(!app.chat_widget.no_modal_or_popup_active());
     Ok(())
 }

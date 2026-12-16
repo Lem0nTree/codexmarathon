@@ -4,6 +4,41 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn statusline_uses_embedded_enforcement_for_an_ambiguous_sandbox() -> Result<()> {
+    let mut app = make_test_app().await;
+    let home = tempdir()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+default_permissions = "offline"
+[permissions.offline.filesystem]
+":root" = "write"
+[permissions.offline.network]
+enabled = false
+"#,
+    )?;
+    let config = ConfigBuilder::default()
+        .codex_home(home.path().into())
+        .loader_overrides(codex_config::LoaderOverrides::without_managed_config_for_tests())
+        .build()
+        .await?;
+    let mut server = crate::start_embedded_app_server_for_picker(&config).await?;
+    let started = server.start_thread(&config).await?;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+
+    let projection = serde_json::to_value(app.chat_widget.statusline_state())?;
+    assert_eq!(projection["thread"].get("permissions"), None);
+    assert!(projection["thread"]["approval"].is_object());
+    let live = serde_json::to_value(app.chat_widget.provider_statusline_state(&server).await)?;
+    assert_eq!(live["thread"]["permissions"]["type"], "managed");
+    assert_eq!(live["thread"]["permissions"]["profile_id"], "offline");
+    assert_eq!(live["thread"]["approval"], projection["thread"]["approval"]);
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn builtin_permission_selection_adopts_server_settings() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut server = start_config_write_test_app_server(&app).await?;
@@ -65,7 +100,8 @@ proxy_url = "http://127.0.0.1:43128"
         before,
     );
     assert!(
-        app.agents_overview
+        app.threads
+            .overview
             .requested_permission_profiles
             .contains_key(&thread_id)
     );
@@ -89,7 +125,7 @@ proxy_url = "http://127.0.0.1:43128"
         ServerNotification::ThreadSettingsUpdated(settings),
     )
     .await?;
-    assert!(!app.pending_server_profiles.contains_key(&thread_id));
+    assert!(!app.threads.pending_server_profiles.contains_key(&thread_id));
     assert_eq!(
         (
             app.chat_widget
@@ -142,7 +178,7 @@ async fn matching_builtin_permission_selection_submits_pending_prompt() -> Resul
     while events.try_recv().is_ok() {}
     app.select_permission_profile(&mut server, selection).await;
     assert!(app.chat_widget.initial_user_message.is_none());
-    assert!(app.pending_server_profiles.is_empty());
+    assert!(app.threads.pending_server_profiles.is_empty());
     let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
         panic!("expected initial user turn");
     };
@@ -187,7 +223,8 @@ async fn inline_server_permission_selection_holds_queued_prompt_until_confirmati
     let mut settings_settled = false;
     for _ in 0..20 {
         if app
-            .agents_overview
+            .threads
+            .overview
             .requested_permission_profiles
             .contains_key(&thread_id)
         {
@@ -199,7 +236,8 @@ async fn inline_server_permission_selection_holds_queued_prompt_until_confirmati
         app.handle_event(&mut tui, &mut server, event).await?;
     }
     assert!(
-        app.agents_overview
+        app.threads
+            .overview
             .requested_permission_profiles
             .contains_key(&thread_id)
     );
@@ -294,10 +332,10 @@ async fn custom_permission_selection_scenario() -> Result<()> {
         before
     );
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
-    let expected = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
-        &settings.thread_settings.sandbox_policy.to_core(),
-        settings.thread_settings.cwd.as_path(),
-    );
+    let expected = settings
+        .thread_settings
+        .sandbox_policy
+        .permission_profile_for_cwd(&settings.thread_settings.cwd.clone().try_into()?)?;
     assert!(matches!(
         settings.thread_settings.sandbox_policy,
         codex_app_server_protocol::SandboxPolicy::WorkspaceWrite { .. }
@@ -351,7 +389,12 @@ async fn custom_permission_selection_scenario() -> Result<()> {
     app.select_permission_profile(&mut server, selection.clone())
         .await;
     assert!(!app.reject_pending_permission_change());
-    assert!(app.agents_overview.requested_permission_profiles.is_empty());
+    assert!(
+        app.threads
+            .overview
+            .requested_permission_profiles
+            .is_empty()
+    );
     // Another client's policy change must not leave a no-op request's old policy behind.
     server
         .thread_settings_update(ThreadSettingsUpdateParams {
@@ -377,7 +420,7 @@ async fn custom_permission_selection_scenario() -> Result<()> {
     )
     .await;
     assert_eq!(
-        app.agents_overview.requested_permission_profiles[&thread_id].approval_policy,
+        app.threads.overview.requested_permission_profiles[&thread_id].approval_policy,
         Some(AskForApproval::OnRequest)
     );
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
@@ -386,9 +429,16 @@ async fn custom_permission_selection_scenario() -> Result<()> {
         ServerNotification::ThreadSettingsUpdated(settings),
     )
     .await?;
-    assert!(app.agents_overview.requested_permission_profiles.is_empty());
+    assert!(
+        app.threads
+            .overview
+            .requested_permission_profiles
+            .is_empty()
+    );
     let confirmed = RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref());
     let confirmed_config = app.config.clone();
+    let status = serde_json::to_value(app.chat_widget.statusline_state())?;
+    assert_eq!(status["thread"]["permissions"]["profile_id"], "other");
     app.select_permission_profile(
         &mut server,
         PermissionProfileSelection {
@@ -397,14 +447,21 @@ async fn custom_permission_selection_scenario() -> Result<()> {
         },
     )
     .await;
+    let rejected = serde_json::to_value(app.chat_widget.statusline_state())?;
+    assert_eq!(
+        rejected["thread"]["permissions"],
+        status["thread"]["permissions"]
+    );
+    assert_eq!(rejected["thread"]["approval"], status["thread"]["approval"]);
     assert_eq!(
         RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref()),
         confirmed
     );
-    assert!(!app.pending_server_profiles.contains_key(&thread_id));
+    assert!(!app.threads.pending_server_profiles.contains_key(&thread_id));
     assert_eq!(app.config, confirmed_config);
     assert_eq!(
-        app.agents_overview
+        app.threads
+            .overview
             .selected_permission_profiles
             .get(&thread_id)
             .map(String::as_str),
@@ -420,8 +477,10 @@ async fn custom_permission_selection_scenario() -> Result<()> {
         server.fork_side_thread(
             &app.local_settings,
             app.config.clone(),
+            /*parent_permissions*/ None,
             thread_id,
-            app.agents_overview
+            app.threads
+                .overview
                 .requested_permission_profiles
                 .get(&thread_id),
             crate::app_server_session::SideChatStorage::Temporary,
@@ -497,7 +556,8 @@ async fn accepted_permissions_survive_directory_change_before_notification() -> 
         )
         .await;
         assert!(
-            app.agents_overview
+            app.threads
+                .overview
                 .requested_permission_profiles
                 .contains_key(&source),
             "selection must be unconfirmed"

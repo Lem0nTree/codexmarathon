@@ -21,7 +21,7 @@ async fn fork_current_session_preserves_conversation_ultra() -> Result<()> {
         )
         .expect("create source rollout"),
     )?;
-    app.chat_widget.handle_thread_session(ThreadSessionState {
+    app.configure_test_session(ThreadSessionState {
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         model: "gpt-5.4".to_string(),
@@ -43,11 +43,16 @@ async fn fork_current_session_preserves_conversation_ultra() -> Result<()> {
     assert!(matches!(control, AppRunControl::Continue));
     assert_ne!(app.chat_widget.thread_id(), Some(source_thread_id));
     assert!(
-        app.agents_overview
+        app.threads
+            .overview
             .dispatched_requests
             .contains_key(&source_thread_id)
     );
-    assert!(!app.thread_event_channels.contains_key(&source_thread_id));
+    assert!(
+        !app.threads
+            .thread_event_channels
+            .contains_key(&source_thread_id)
+    );
     assert_eq!(app.chat_widget.current_model(), "gpt-5.4");
     assert_eq!(
         app.chat_widget.current_reasoning_effort(),

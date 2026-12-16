@@ -4,6 +4,7 @@
 //! scrolling, wrapped layouts, selection, search and the live tail.
 
 use super::*;
+use crate::custom_terminal::Frame;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::is_session_history_prefix_cell;
 use crate::keymap::RuntimeKeymap;
@@ -21,15 +22,37 @@ pub(crate) struct TranscriptOverlay {
     keymap: PagerKeymap,
     pub(super) highlight_cell: Option<usize>,
     pending_highlight: Option<usize>,
-    content_area: Rect,
+    pub(crate) content_area: Rect,
+    // Keep the last painted mouse target even when the next scroll needs a fresh layout.
+    scroll_layout_current: bool,
     cursor: Option<(u16, u16)>,
     notice: Option<String>,
+    pending_notice_id: Option<u64>,
+    pub(crate) dot_panel: DotPanel,
+    pub(crate) dot_action: Option<crate::dot::MessageAction>,
+    pub(crate) pending_thread_link: Option<codex_protocol::ThreadId>,
     pub(crate) browsing_footer: Option<Line<'static>>,
     find_transcript: Vec<crate::key_hint::KeyBinding>,
     select_transcript: Vec<crate::key_hint::KeyBinding>,
     pub(super) pending_follow_close: Option<(u64, bool)>,
     pending_select_mode: bool,
     is_done: bool,
+}
+
+/// Visible regions around the reply reader in its last frame.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DotPanel {
+    pub(crate) room: Rect,
+    pub(crate) replies: Rect,
+    pub(crate) composer: Rect,
+}
+
+impl Overlay {
+    pub(crate) fn set_keymap_bindings(&mut self, keymap: &RuntimeKeymap) {
+        if let Self::Transcript(view) = self {
+            view.set_keymap_bindings(keymap);
+        }
+    }
 }
 
 impl TranscriptOverlay {
@@ -39,6 +62,8 @@ impl TranscriptOverlay {
 
     pub(crate) fn restore_bookmark(&mut self, bookmark: TranscriptBookmark) {
         self.browsing_footer = None;
+        // Following the latest reply uses the viewport height to locate its first row.
+        self.scroll_layout_current = false;
         self.set_highlight_cell(/*cell*/ None);
         self.view.restore_bookmark(bookmark);
     }
@@ -62,8 +87,13 @@ impl TranscriptOverlay {
             highlight_cell: None,
             pending_highlight: None,
             content_area: Rect::default(),
+            scroll_layout_current: false,
             cursor: None,
             notice: None,
+            pending_notice_id: None,
+            dot_panel: DotPanel::default(),
+            dot_action: None,
+            pending_thread_link: None,
             browsing_footer: None,
             find_transcript: Vec::new(),
             select_transcript: Vec::new(),
@@ -73,21 +103,30 @@ impl TranscriptOverlay {
         }
     }
 
+    pub(crate) fn render_body(&mut self, area: Rect, buf: &mut Buffer) {
+        self.content_area = area;
+        self.view.render(area, buf, &self.cells);
+    }
+
     pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer) {
         Clear.render(area, buf);
         let browsing = self.browsing_footer.is_some()
-            && !self.pending_select_mode
-            && !self.view.has_active_interaction()
+            && !self.has_active_interaction()
             && self.view.history != TranscriptHistoryState::Failed;
-        let chrome_height = if browsing { 2 } else { 5 };
-        let content_height = area.height.saturating_sub(chrome_height);
-        self.content_area = Rect::new(
-            area.x,
-            area.y.saturating_add(/*rhs*/ 1),
-            area.width,
-            content_height,
-        );
-        self.view.render(self.content_area, buf, &self.cells);
+        let mut body = area;
+        if self.is_dot_exchange() {
+            body.height = area.height.saturating_sub(self.reply_footer_height());
+        } else {
+            let header = Rect::new(area.x, area.y, area.width, area.height.min(/*other*/ 1));
+            Span::from("/ ".repeat(area.width as usize / 2))
+                .dim()
+                .render(header, buf);
+            "/ T R A N S C R I P T".dim().render(header, buf);
+            body.y = area.y.saturating_add(/*rhs*/ 1);
+            body.height = area.height.saturating_sub(if browsing { 2 } else { 5 });
+        }
+        self.scroll_layout_current = !browsing && !self.has_active_interaction();
+        self.render_body(body, buf);
         if self.pending_select_mode {
             self.pending_select_mode = false;
             if self.view.begin_select_mode(&self.cells) {
@@ -100,11 +139,6 @@ impl TranscriptOverlay {
             self.view.ensure_entry_visible(&self.cells, index);
             self.view.render(self.content_area, buf, &self.cells);
         }
-        let header = Rect::new(area.x, area.y, area.width, area.height.min(/*other*/ 1));
-        Span::from("/ ".repeat(area.width as usize / 2))
-            .dim()
-            .render(header, buf);
-        "/ T R A N S C R I P T".dim().render(header, buf);
         let status = Rect::new(
             area.x,
             self.content_area.bottom(),
@@ -112,6 +146,11 @@ impl TranscriptOverlay {
             /*height*/ 1,
         )
         .intersection(area);
+        let status = if self.is_dot_exchange() {
+            crate::bottom_pane::inset_footer_hint_area(status)
+        } else {
+            status
+        };
         self.cursor = None;
         if browsing && let Some(footer) = &self.browsing_footer {
             Widget::render(footer, status, buf);
@@ -152,7 +191,7 @@ impl TranscriptOverlay {
                     .status_line_with_navigation(
                         &format!(
                             "{} select",
-                            crate::key_hint::ctrl(KeyCode::Char(' ')).display_label()
+                            crate::keymap::START_TRANSCRIPT_SELECTION.display_label()
                         ),
                         self.motion,
                     )
@@ -162,22 +201,56 @@ impl TranscriptOverlay {
         }
     }
 
-    pub(crate) fn draw(&mut self, tui: &mut tui::Tui) -> Result<()> {
-        let mut scanning = false;
-        tui.draw(u16::MAX, |frame| {
-            self.view.prepare_width(frame.area().width);
-            scanning = self.view.advance_search(&self.cells);
-            self.render(frame.area(), frame.buffer);
-            if let Some(cursor) = self.cursor {
-                frame.set_cursor_position(cursor);
-            }
-        })?;
+    /// Paint a reader into its host's frame. Return the delay for the next animation or search tick.
+    pub(crate) fn paint(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+    ) -> Option<std::time::Duration> {
+        self.view.prepare_width(area.width);
+        let scanning = self.view.advance_search(&self.cells);
+        self.render(area, frame.buffer);
+        if let Some(cursor) = self.cursor {
+            frame.set_cursor_position(cursor);
+        }
         let loading = self.view.is_loading_history() && self.motion == MotionMode::Animated;
-        if scanning || loading {
-            tui.frame_requester()
-                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+        (scanning || loading).then_some(crate::tui::TARGET_FRAME_INTERVAL)
+    }
+
+    pub(crate) fn draw(&mut self, tui: &mut tui::Tui) -> Result<()> {
+        self.dot_panel = DotPanel::default();
+        let mut delay = None;
+        tui.draw(u16::MAX, |frame| {
+            delay = self.paint(frame, frame.area());
+            frame.image_placements.extend(self.view.image_placements());
+        })?;
+        if let Some(delay) = delay {
+            tui.frame_requester().schedule_frame_in(delay);
         }
         Ok(())
+    }
+
+    pub(crate) fn can_scroll_without_refresh(
+        &self,
+        event: &TuiEvent,
+        live_key: Option<ActiveCellTranscriptKey>,
+    ) -> bool {
+        // Page and half-page distances depend on the current footer and sticky prompt header.
+        let down = match event {
+            TuiEvent::Key(key) if self.keymap.scroll_up.is_pressed(*key) => false,
+            TuiEvent::Key(key) if self.keymap.scroll_down.is_pressed(*key) => true,
+            TuiEvent::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => false,
+            TuiEvent::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => true,
+            _ => return false,
+        };
+        self.scroll_layout_current
+            && self.browsing_footer.is_none()
+            && !self.has_active_interaction()
+            && self.pending_highlight.is_none()
+            && self.pending_follow_close.is_none()
+            && live_key.is_none_or(|key| key.cacheable)
+            && self.view.can_scroll_without_refresh(&self.cells, live_key)
+            && !(down && self.view.prompt_header_height_changed(&self.cells))
     }
 
     pub(crate) fn handle_event(
@@ -185,6 +258,22 @@ impl TranscriptOverlay {
         tui: &mut tui::Tui,
         event: TuiEvent,
     ) -> Result<Option<u64>> {
+        let completed_copy = self.prepare_event(tui, &event);
+        // Apply a queued prompt jump before navigation can move away from it.
+        if matches!(
+            event,
+            TuiEvent::Draw | TuiEvent::Resize(_) | TuiEvent::FocusGained | TuiEvent::Resume
+        ) || ((self.pending_select_mode || self.pending_highlight.is_some())
+            && (matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
+                || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != MouseEventKind::Moved)))
+        {
+            self.draw(tui)?;
+        }
+        self.handle_input(tui, event);
+        Ok(completed_copy)
+    }
+
+    pub(crate) fn prepare_event(&mut self, tui: &mut tui::Tui, event: &TuiEvent) -> Option<u64> {
         let completed_copy = if let Some(completion) = tui.clipboard.poll() {
             let id = completion.0;
             self.finish_pending_copy(completion);
@@ -196,13 +285,15 @@ impl TranscriptOverlay {
             self.view.cancel_primary();
             self.view.end_drag();
         }
-        // Apply a queued prompt jump before navigation can move away from it.
-        if (self.pending_select_mode || self.pending_highlight.is_some())
-            && (matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
-                || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != MouseEventKind::Moved))
-        {
-            self.draw(tui)?;
+        if matches!(event, TuiEvent::Draw) && self.view.tick_selection(&self.cells) {
+            tui.frame_requester()
+                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
         }
+        completed_copy
+    }
+
+    pub(crate) fn handle_input(&mut self, tui: &mut tui::Tui, event: TuiEvent) {
+        let was_following = self.view.is_following();
         let action = match event {
             TuiEvent::Key(key) => self.handle_key(key),
             TuiEvent::Mouse(mut mouse) => {
@@ -213,36 +304,39 @@ impl TranscriptOverlay {
                     mouse.column = self.content_area.x;
                     mouse.row = self.content_area.bottom().saturating_sub(1);
                 }
+                self.view.primary_selection = tui.primary_selection_available();
                 self.view.handle_mouse(mouse, &self.cells)
             }
             TuiEvent::Paste(text) => {
                 if self.view.is_select_mode() && !self.view.is_search_editing() {
-                    return Ok(completed_copy);
+                    return;
                 }
                 if self.view.is_search_editing() {
                     self.view.end_selection(&self.cells);
                 }
                 self.view.paste_search(&text).then_some(ViewAction::Changed)
             }
-            TuiEvent::Draw | TuiEvent::Resize(_) | TuiEvent::FocusGained | TuiEvent::Resume => {
-                if matches!(event, TuiEvent::Draw) && self.view.tick_selection(&self.cells) {
-                    tui.frame_requester()
-                        .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
-                }
-                self.draw(tui)?;
-                return Ok(completed_copy);
-            }
-            TuiEvent::FocusLost => None,
+            TuiEvent::Draw
+            | TuiEvent::Resize(_)
+            | TuiEvent::FocusGained
+            | TuiEvent::Resume
+            | TuiEvent::FocusLost => None,
         };
         if let Some(action) = action {
             self.apply_action(tui, action);
+            // Returning to the latest reply can add or remove the sticky prompt header.
+            if !was_following && self.view.is_following() {
+                self.scroll_layout_current = false;
+            }
             tui.frame_requester().schedule_frame();
         }
-        Ok(completed_copy)
     }
 
     pub(crate) fn is_done(&self) -> bool {
         self.is_done
+    }
+    pub(crate) fn dot_tail_is_visible(&mut self) -> bool {
+        !self.is_dot_exchange() && self.view.dot_tail_is_visible(&self.cells)
     }
 
     pub(crate) fn is_scrolled_to_bottom(&self) -> bool {
@@ -278,6 +372,9 @@ impl TranscriptOverlay {
     }
 
     pub(crate) fn has_active_interaction(&self) -> bool {
+        if self.is_dot_exchange() {
+            return true;
+        }
         self.pending_select_mode || self.view.has_active_interaction()
     }
 
@@ -302,7 +399,7 @@ impl TranscriptOverlay {
             && state == TranscriptHistoryState::Complete
         {
             if self.view.is_select_mode() {
-                self.view.complete_select_beginning(&self.cells);
+                self.view.finish_jump_to_beginning(&self.cells);
             } else {
                 self.view.jump_to_entry(&self.cells, /*index*/ 0);
             }
@@ -327,6 +424,9 @@ impl TranscriptOverlay {
     }
 
     pub(crate) fn insert_cell(&mut self, cell: Arc<dyn HistoryCell>) {
+        if self.is_dot_exchange() {
+            return;
+        }
         self.cells.push(cell);
     }
 
@@ -345,7 +445,12 @@ impl TranscriptOverlay {
     }
 
     pub(crate) fn insert_history_page(&mut self, index: usize, cells: Vec<Arc<dyn HistoryCell>>) {
+        if self.is_dot_exchange() {
+            return;
+        }
         let added = cells.len();
+        // Older history can supply a sticky prompt without changing the tail.
+        self.scroll_layout_current = false;
         self.cells.splice(index..index, cells);
         for highlight in [&mut self.highlight_cell, &mut self.pending_highlight] {
             if let Some(highlight) = highlight.as_mut().filter(|highlight| **highlight >= index) {
@@ -356,9 +461,110 @@ impl TranscriptOverlay {
         self.view.history_loaded(&self.cells, index..index + added);
     }
 
+    pub(crate) fn dot_view(&mut self) -> &mut TranscriptView {
+        &mut self.view
+    }
+
+    pub(crate) fn dot_cells(&self) -> &[Arc<dyn HistoryCell>] {
+        &self.cells
+    }
+
+    pub(crate) fn focus_dot_message_at(&mut self, position: ratatui::layout::Position) {
+        self.view.focus_dot_message_at(&self.cells, position);
+    }
+
+    pub(crate) fn dot_composer_focused(&self) -> bool {
+        self.view.reply_focus == Some(crate::dot::ReplyFocus::Composer)
+    }
+
+    pub(crate) fn is_dot_exchange(&self) -> bool {
+        self.view.reply_focus.is_some()
+    }
+
+    fn reply_footer_height(&self) -> u16 {
+        if self.view.is_search_editing() { 2 } else { 1 }
+    }
+
+    pub(crate) fn reply_panel_height(&mut self, width: u16, available: u16) -> Option<u16> {
+        // Leave room for the divider, a readable body and the footer in either half.
+        let cap = available.div_ceil(2);
+        let chrome = self.reply_footer_height() + 1;
+        if cap < chrome + 3 {
+            return None;
+        }
+        // Keep one empty row above the hints when the entire exchange fits.
+        let rows = self
+            .view
+            .dot_content_height(&self.cells, width, cap - chrome);
+        Some((chrome + rows + 1).min(cap))
+    }
+
+    pub(crate) fn replace_dot_exchange(
+        &mut self,
+        mut cells: Vec<Arc<dyn HistoryCell>>,
+        state: TranscriptHistoryState,
+        focus: Option<usize>,
+    ) {
+        use crate::dot::irc::DotMessageCell;
+
+        self.browsing_footer = Some(Line::from("Replies · Esc back"));
+        let old: std::collections::HashMap<_, _> = self
+            .cells
+            .iter()
+            .filter_map(|cell| {
+                let dot = DotMessageCell::from_cell(cell.as_ref())?;
+                Some((dot.message.id.as_str(), (dot, cell)))
+            })
+            .collect();
+        let mut initial_focus = None;
+        for (index, cell) in cells.iter_mut().enumerate() {
+            let Some(dot) = DotMessageCell::from_cell(cell.as_ref()) else {
+                continue;
+            };
+            if old.is_empty() {
+                initial_focus = Some(index);
+            } else if let Some(&(previous, retained)) = old.get(dot.message.id.as_str())
+                && previous == dot
+            {
+                *cell = Arc::clone(retained);
+            }
+        }
+        if !self.has_same_cells(&cells) {
+            self.replace_projection(cells);
+            self.view.refresh_dot_reading(&self.cells);
+        }
+        if let Some(index) = focus.or(initial_focus) {
+            self.view.focus_dot_entry(&self.cells, index);
+        }
+        if self.set_history_state(state) == TranscriptHistoryState::LoadingBeginning
+            && state == TranscriptHistoryState::Complete
+        {
+            self.pending_highlight = None;
+        }
+    }
+
+    pub(crate) fn has_same_cells(&self, cells: &[Arc<dyn HistoryCell>]) -> bool {
+        cells.len() == self.cells.len()
+            && cells
+                .iter()
+                .zip(&self.cells)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     pub(crate) fn replace_cells(&mut self, cells: Vec<Arc<dyn HistoryCell>>) {
+        if self.is_dot_exchange() {
+            return;
+        }
+        self.replace_projection(cells);
+    }
+
+    fn replace_projection(&mut self, cells: Vec<Arc<dyn HistoryCell>>) {
+        if let Some(upload) = self.view.pending_dot_anchor(&self.cells) {
+            self.view.reanchor_dot_file(&cells, Some(&upload));
+        }
+        self.view.refresh_dot_find(&self.cells, &cells);
+        self.scroll_layout_current = false;
         self.cells = cells;
-        self.view.restart_search();
         self.view.history_loaded(&self.cells, 0..0);
         self.highlight_cell = self
             .highlight_cell
@@ -367,6 +573,21 @@ impl TranscriptOverlay {
             .pending_highlight
             .filter(|index| *index < self.cells.len());
         self.view.set_highlight(self.highlight_cell);
+    }
+
+    pub(crate) fn regroup_stream(
+        &mut self,
+        start: usize,
+        ordered: &[Arc<dyn HistoryCell>],
+        fragments: usize,
+        consolidated: Arc<dyn HistoryCell>,
+    ) {
+        if fragments < ordered.len() {
+            let range = start..start + ordered.len();
+            self.view.retain_before_regroup(&self.cells, range.clone());
+            self.cells[range].clone_from_slice(ordered);
+        }
+        self.regroup_cells(start..start + fragments, consolidated);
     }
 
     /// Grouping may change compact previews; retain the reader's revision before replacing cells.
@@ -410,6 +631,7 @@ impl TranscriptOverlay {
                 }
             });
         }
+        self.scroll_layout_current = false;
         self.cells.splice(start..end, [consolidated]);
         self.view.set_highlight(self.highlight_cell);
     }
@@ -449,6 +671,11 @@ impl TranscriptOverlay {
     fn handle_key(&mut self, key: KeyEvent) -> Option<ViewAction> {
         if key.kind == KeyEventKind::Release {
             return None;
+        }
+        if self.is_dot_exchange() && key.code == KeyCode::Esc && !self.view.has_active_interaction()
+        {
+            self.is_done = true;
+            return Some(ViewAction::Changed);
         }
         if !self.view.is_search_editing()
             && !self.view.is_select_mode()
@@ -494,10 +721,14 @@ impl TranscriptOverlay {
             self.is_done = true;
             return Some(ViewAction::Changed);
         }
-        if self.view.navigate_pager(key, &self.cells, &self.keymap) {
+        if self.navigate_pager(key) {
             return Some(ViewAction::Changed);
         }
         self.view.handle_key(key, &self.cells)
+    }
+
+    pub(crate) fn navigate_pager(&mut self, key: KeyEvent) -> bool {
+        self.view.navigate_pager(key, &self.cells, &self.keymap)
     }
 
     pub(crate) fn cancel_pending_jump(&mut self) {
@@ -505,6 +736,10 @@ impl TranscriptOverlay {
     }
 
     fn finish_select_follow(&mut self, close_overlay: bool) {
+        if self.view.has_dot_focus() {
+            self.view.end_select_mode();
+            return;
+        }
         self.view.jump_to_latest();
         if close_overlay {
             self.is_done = true;
@@ -513,6 +748,7 @@ impl TranscriptOverlay {
 
     fn apply_action(&mut self, tui: &mut tui::Tui, action: ViewAction) {
         self.notice = None;
+        self.pending_notice_id = None;
         let resume_following = matches!(action, ViewAction::CopyAndFollow(_));
         let close_overlay = self.view.is_select_mode() || self.browsing_footer.is_some();
         if matches!(action, ViewAction::ExitSelectMode) {
@@ -539,15 +775,27 @@ impl TranscriptOverlay {
                     | Err(_) => {}
                 }
             }
-            self.notice = Some(match result {
-                Ok(status) => status.message("selection"),
-                Err(error) => error,
-            });
-        } else if let ViewAction::OpenLink(url) = action
-            && let Err(error) = webbrowser::open(&url)
-        {
-            self.notice = Some(format!("Could not open link: {error}"));
+            self.show_copy_notice(result);
+        } else if let ViewAction::Dot(action) = action {
+            self.dot_action = Some(action);
+        } else if let ViewAction::OpenLink(url) = action {
+            if let Some(thread_id) = crate::thread_links::thread_id(&url) {
+                self.pending_thread_link = Some(thread_id);
+            } else if let Err(error) = webbrowser::open(&url) {
+                self.notice = Some(format!("Could not open link: {error}"));
+            }
         }
+    }
+
+    pub(super) fn show_copy_notice(&mut self, result: crate::clipboard_copy::worker::CopyResult) {
+        self.pending_notice_id = match &result {
+            Ok(crate::clipboard_copy::CopyStatus::Pending(id)) => Some(*id),
+            _ => None,
+        };
+        self.notice = Some(match result {
+            Ok(status) => status.message("selection"),
+            Err(error) => error,
+        });
     }
 
     pub(super) fn finish_pending_copy(
@@ -565,17 +813,26 @@ impl TranscriptOverlay {
             }
             _ => None,
         };
-        if let Some(follow) = self
+        let follow = self
             .view
-            .finish_copy(&self.cells, completion, /*current*/ true)
-        {
-            self.notice = Some(match &completion.1 {
-                Ok(status) => status.message("selection"),
-                Err(error) => format!("Copy failed: {error}"),
-            });
-            if follow {
-                self.finish_select_follow(close_overlay.unwrap_or(false));
+            .finish_copy(&self.cells, completion, /*current*/ true);
+        // Whole-message copies have no selection ticket. Only the request that owns
+        // the displayed notice may replace it, even if the selection has moved.
+        if let Some(id) = self.pending_notice_id {
+            if id == completion.0 {
+                self.show_copy_notice(
+                    completion
+                        .1
+                        .clone()
+                        .map_err(|error| format!("Copy failed: {error}")),
+                );
+            } else if id < completion.0 {
+                self.pending_notice_id = None;
+                self.notice = None;
             }
+        }
+        if follow == Some(true) {
+            self.finish_select_follow(close_overlay.unwrap_or(false));
         }
     }
 

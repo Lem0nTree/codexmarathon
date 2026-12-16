@@ -1,11 +1,15 @@
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use codex_http_client::BuildCustomCaTransportError;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::HttpError;
 use codex_http_client::OutboundProxyPolicy;
+use codex_http_client::RouteAwareClientPoolError;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 use url::Url;
@@ -20,12 +24,39 @@ use super::ACCESS_TOKEN_TYPE;
 use super::JWT_BEARER_GRANT_TYPE;
 use super::WorkloadIdentityExchange;
 use super::WorkloadIdentityToken;
+use super::classify_exchange_request_error;
 use crate::ApiTokenMetadata;
 use crate::AssertionSource;
 use crate::ChatgptTokenMetadata;
 use crate::WorkloadIdentityConfig;
 use crate::WorkloadIdentityError;
 use crate::WorkloadIdentityMetadata;
+
+#[test]
+fn exchange_tls_failure_gives_certificate_guidance_and_remains_transient() {
+    let failure = BuildCustomCaTransportError::InvalidCaFile {
+        source_env: "CODEX_CA_CERTIFICATE",
+        path: PathBuf::from("test-ca.pem"),
+        detail: "invalid PEM".to_string(),
+    };
+    let error = classify_exchange_request_error(HttpError::Route(
+        RouteAwareClientPoolError::Build(failure.into()),
+    ));
+
+    assert!(matches!(error, WorkloadIdentityError::ExchangeTlsFailure));
+    assert_eq!(
+        error.to_string(),
+        "Could not establish a secure connection for workload identity sign-in. Check the trusted CA certificates on this host or container."
+    );
+    assert!(error.is_transient());
+
+    let timeout = classify_exchange_request_error(HttpError::Timeout);
+    assert!(matches!(
+        timeout,
+        WorkloadIdentityError::ExchangeUnavailable
+    ));
+    assert!(timeout.is_transient());
+}
 
 fn assertion_file(assertion: &str) -> (TempDir, PathBuf) {
     let temp_dir = TempDir::new().expect("tempdir");
@@ -396,6 +427,20 @@ async fn transient_proactive_refresh_failure_uses_still_valid_token() {
     assert_eq!(fallback.version(), initial.version());
     assert_eq!(exchange.resolve().await.expect("delayed retry"), fallback);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn assertion_file_permission_error_explains_read_access() {
+    let error = WorkloadIdentityError::AssertionFile {
+        path: PathBuf::from("identity.jwt"),
+        source: io::Error::from(io::ErrorKind::PermissionDenied).into(),
+    };
+
+    assert_eq!(
+        error.to_string(),
+        "Permission denied reading the workload identity token file. Check that the Codex process can read the file configured by OPENAI_IDENTITY_TOKEN_FILE. Path: identity.jwt"
+    );
+    assert!(!error.is_transient());
 }
 
 #[test]

@@ -389,17 +389,6 @@ async fn mount_remote_calendar_recommendation(
     server: &wiremock::MockServer,
     installed: Arc<AtomicBool>,
 ) {
-    let installed_for_marker = Arc::clone(&installed);
-    Mock::given(method("GET"))
-        .and(path("/ps/plugins/tooling-state/turtle"))
-        .respond_with(move |_: &wiremock::Request| {
-            let marker = installed_for_marker
-                .load(Ordering::SeqCst)
-                .then_some("1700000000000");
-            ResponseTemplate::new(200).set_body_json(json!({ "tooling_changed_at": marker }))
-        })
-        .mount(server)
-        .await;
     Mock::given(method("GET"))
         .and(path("/ps/plugins/suggested/codex"))
         .and(query_param("scope", "GLOBAL"))
@@ -1664,8 +1653,6 @@ async fn run_remote_plugin_install_refresh_case(refreshed_tools: RefreshedAppsTo
         .codex
         .refresh_runtime_config(current_config, test.config.clone())
         .await;
-    // Let the one-second marker poll window expire before the next turn.
-    tokio::time::sleep(Duration::from_secs(1)).await;
     test.submit_turn("check whether Calendar is still installed")
         .await?;
     let requests = mock.requests();
@@ -1696,6 +1683,68 @@ async fn run_remote_plugin_install_refresh_case(refreshed_tools: RefreshedAppsTo
             .is_some(),
         completed,
         "an unrelated runtime publication must retain the refreshed Apps catalog"
+    );
+    Ok(())
+}
+
+#[test_case(json!({"enabled": false, "plugins": []}); "legacy connectors")]
+#[test_case(json!({
+    "enabled": true,
+    "plugins": [{"id": "plugin_github", "name": "github", "display_name": "GitHub"}]
+}); "recommended plugins")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_omits_install_tools(recommendations: Value) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let expect_list_tool = recommendations["enabled"] == json!(false);
+    let server = start_mock_server().await;
+    let apps_server = AppsTestServer::mount(&server).await?;
+    mount_recommendations(
+        &server,
+        ResponseTemplate::new(200).set_body_json(recommendations),
+    )
+    .await;
+    let mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+            sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+        ],
+    )
+    .await;
+    let test = build_test(&server, &apps_server).await?;
+    test.submit_turn("list tools").await?;
+    test.codex
+        .set_app_server_client_info(
+            Some("codex_exec".to_string()),
+            /*app_server_client_version*/ None,
+        )
+        .await?;
+    test.submit_turn("list tools").await?;
+
+    let requests = mock.requests();
+    let original_tools = tool_names(&requests[0].body_json());
+    assert_eq!(
+        original_tools
+            .iter()
+            .any(|name| name == LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME),
+        expect_list_tool
+    );
+    assert!(
+        original_tools
+            .iter()
+            .any(|name| name == REQUEST_PLUGIN_INSTALL_TOOL_NAME)
+    );
+    let tools = tool_names(&requests[1].body_json());
+    assert!(
+        !tools
+            .iter()
+            .any(|name| name == LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME)
+    );
+    assert!(
+        !tools
+            .iter()
+            .any(|name| name == REQUEST_PLUGIN_INSTALL_TOOL_NAME)
     );
     Ok(())
 }

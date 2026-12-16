@@ -15,6 +15,7 @@ use codex_guardian_context::HistoryTruncation;
 use codex_guardian_context::PreparedElasticContext;
 use codex_guardian_context::RequestBudget;
 use codex_guardian_context::effective_input_token_limit;
+use codex_guardian_reviewer::ReviewResponseSelection;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::error::CodexErr;
@@ -213,17 +214,27 @@ pub(crate) async fn finalize(
         session.get_prompt_base_instructions().await,
         session.current_window_uses_incremental_tools(step).await,
     );
-    let request = session.services.model_client.build_responses_request(
+    let metadata = session
+        .responses_metadata(step, CodexResponsesRequestKind::Turn)
+        .await;
+    let mut request = session.services.model_client.build_responses_request(
         &prompt,
         model,
         /*effort*/ None,
         ReasoningSummary::None,
         /*service_tier*/ None,
-        &session
-            .responses_metadata(step, CodexResponsesRequestKind::Turn)
-            .await,
+        &metadata,
         /*include_internal*/ true,
     )?;
+    // The pending call is budgeted as evidence. Reserve only its replay schema here.
+    if let Some(declaration) = &metadata.guardian_replay_tool
+        && let Some(call) = pending.context.pending_tool_call()
+    {
+        request.tools = Some(crate::client::guardian_replay_tools(
+            declaration,
+            request.input.iter().chain([call]),
+        )?);
+    }
     let mut existing = super::request_budget::estimate_request_tokens(&request)
         .max(usize::try_from(session.get_total_token_usage().await).unwrap_or(usize::MAX));
     // These reminders are appended after the accepted input. Reserve their full
@@ -312,6 +323,7 @@ pub(crate) async fn finalize(
                 );
         }
     }
+    let truncated = std::mem::take(&mut context.truncated);
     let observations = std::mem::take(&mut context.truncations);
     match context.clone().into_annotated_user_inputs() {
         Ok((user_input, metadata)) => {
@@ -381,6 +393,13 @@ pub(crate) async fn finalize(
                 .collect::<CodexResult<Vec<_>>>()?;
         }
         Err(error) => return Err(CodexErr::InvalidRequest(error.to_string())),
+    }
+    if let Some(selection) = session
+        .services
+        .thread_extension_data
+        .get::<ReviewResponseSelection>()
+    {
+        selection.record_truncation(truncated);
     }
     // Match async classification accounting: one count per component/disposition
     // for this accepted input, with byte totals across all reduction stages.

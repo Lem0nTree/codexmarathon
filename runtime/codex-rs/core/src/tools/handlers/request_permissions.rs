@@ -15,8 +15,9 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::function_tool_environment;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::selected_executor;
+use crate::tools::handlers::shell_spec::PERMISSIONS_NAMESPACE;
+use crate::tools::handlers::shell_spec::REQUEST_PERMISSIONS_TOOL_NAME;
 use crate::tools::handlers::shell_spec::create_request_permissions_tool;
-use crate::tools::handlers::shell_spec::request_permissions_tool_description;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::with_updated_function_input;
@@ -25,7 +26,10 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use serde::Deserialize;
 
-pub struct RequestPermissionsHandler;
+#[derive(Default)]
+pub struct RequestPermissionsHandler {
+    pub(crate) per_environment_context: bool,
+}
 
 /// Literal paths are resolved in the selected environment. Entries such as
 /// `project_roots` stay symbolic until the grant is applied.
@@ -87,17 +91,14 @@ struct RequestPermissionsEnvironmentArgs {
 
 impl ToolExecutor<ToolInvocation> for RequestPermissionsHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("request_permissions")
+        ToolName::namespaced(PERMISSIONS_NAMESPACE, REQUEST_PERMISSIONS_TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
-        create_request_permissions_tool(request_permissions_tool_description())
+        create_request_permissions_tool(self.per_environment_context)
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -131,7 +132,7 @@ impl RequestPermissionsHandler {
         let response = session
             .request_permissions_for_environment(
                 &step_context,
-                call_id,
+                call_id.into(),
                 request,
                 cancellation_token,
             )
@@ -167,9 +168,9 @@ impl CoreToolRuntime for RequestPermissionsHandler {
 
     fn with_updated_hook_input(
         &self,
-        invocation: ToolInvocation,
+        invocation: &ToolInvocation,
         mut updated_input: Value,
-    ) -> Result<ToolInvocation, FunctionCallError> {
+    ) -> Result<ToolPayload, FunctionCallError> {
         // The public permission tool accepts either spelling of this selector.
         if let Some(args) = updated_input.as_object_mut()
             && let Some(alias) = args.remove("environmentId")

@@ -11,6 +11,19 @@ use std::collections::HashMap;
 
 use crate::AppInfo;
 
+/// The caller must also verify that the tool belongs to the host-owned Apps server.
+pub fn connector_supports_encrypted_arguments(
+    plugins: &PluginsConfigToml,
+    connector_id: Option<&str>,
+) -> bool {
+    let connectors: &[(&str, &str)] = &[];
+    connectors.iter().any(|(id, plugin)| {
+        Some(*id) == connector_id
+            && plugins.plugins.get(*plugin).and_then(|p| p.enabled) == Some(true)
+            && plugins.allows_plugin(plugin)
+    })
+}
+
 /// The effective enablement and approval policy for one app tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppToolPolicy {
@@ -102,10 +115,12 @@ impl<'a> AppToolPolicyEvaluator<'a> {
 /// App settings from plugins enabled by configuration apply connector-wide.
 /// Tables use the standard config merge, with earlier plugin names taking
 /// precedence and explicit top-level app fields applied last.
+/// Apps defined only by plugins inherit `apps._default.enabled` when `enabled` is omitted.
 pub fn apps_config_from_layer_stack(
     config_layer_stack: &ConfigLayerStack,
 ) -> Option<AppsConfigToml> {
-    let overlays = apps_config_overlays(&config_layer_stack.effective_config());
+    let effective = config_layer_stack.effective_config();
+    let overlays = apps_config_overlays(&effective);
     if overlays.is_empty() {
         return None;
     }
@@ -114,7 +129,27 @@ pub fn apps_config_from_layer_stack(
         // Merge before decoding so omitted fields do not acquire serde defaults.
         merge_toml_values(&mut apps, &overlay);
     }
-    AppsConfigToml::deserialize(apps).ok()
+    // Resolve inheritance before AppConfig defaults a present table to enabled.
+    if let Some(top_level) = effective.get("apps")
+        && top_level
+            .get("_default")
+            .and_then(|defaults| defaults.get("enabled"))
+            .and_then(TomlValue::as_bool)
+            == Some(false)
+    {
+        for (id, app) in apps.as_table_mut()? {
+            if top_level.get(id).is_none()
+                && let Some(fields) = app.as_table_mut()
+            {
+                fields.entry("enabled").or_insert(TomlValue::Boolean(false));
+            }
+        }
+    }
+    let mut apps = AppsConfigToml::deserialize(apps).ok()?;
+    if config_layer_stack.app_tool_preapproval_disabled() {
+        apps.remove_tool_preapprovals();
+    }
+    Some(apps)
 }
 
 /// Projects field origins onto the effective `apps.*` paths using Apps precedence.
@@ -246,12 +281,7 @@ fn app_tool_policy_from_apps_config(
         .connector_id
         .and_then(|connector_id| apps_config.apps.get(connector_id));
     let tools = app.and_then(|app| app.tools.as_ref());
-    let tool_config = tools.and_then(|tools| {
-        tools
-            .tools
-            .get(input.tool_name)
-            .or_else(|| input.tool_title.and_then(|title| tools.tools.get(title)))
-    });
+    let tool_config = tools.and_then(|tools| tools.for_tool(input.tool_name, input.tool_title));
     let approval = managed_approval
         .or_else(|| tool_config.and_then(|tool| tool.approval_mode))
         .or_else(|| {

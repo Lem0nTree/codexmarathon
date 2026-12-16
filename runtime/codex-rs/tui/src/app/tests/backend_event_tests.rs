@@ -18,7 +18,7 @@ async fn background_archive_and_delete_remove_only_owned_rows() -> Result<()> {
     let (server, _, proxy) =
         session_lifecycle_requests::start_recording_remote_app_server(&app.config).await?;
     let owner = server.backend_id();
-    let displayed = BackendId::new();
+    let displayed = app.selected_backend_id();
     let collision = ThreadId::new();
     assert!(app.backend_registry.observe(displayed, collision));
     let collision_row = overview_thread(
@@ -27,7 +27,8 @@ async fn background_archive_and_delete_remove_only_owned_rows() -> Result<()> {
         "other backend",
         ThreadStatus::Idle,
     );
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(collision, Some(collision_row.clone()));
 
@@ -40,7 +41,7 @@ async fn background_archive_and_delete_remove_only_owned_rows() -> Result<()> {
             "owned row",
             ThreadStatus::Idle,
         );
-        app.agents_overview.threads.insert(id, Some(row.clone()));
+        app.threads.overview.threads.insert(id, Some(row.clone()));
         let request_id = uuid::Uuid::new_v4();
         app.agents_overview.active_refresh = Some((request_id, owner));
         for target in [id, collision] {
@@ -55,8 +56,6 @@ async fn background_archive_and_delete_remove_only_owned_rows() -> Result<()> {
             };
             app.handle_polled_backend_event(
                 &server,
-                displayed,
-                &mut HashMap::new(),
                 AppServerSessionEvent {
                     backend_id: owner,
                     event: AppServerEvent::ServerNotification(Box::new(notification)),
@@ -64,8 +63,8 @@ async fn background_archive_and_delete_remove_only_owned_rows() -> Result<()> {
             )
             .await;
         }
-        assert!(!app.agents_overview.threads.contains_key(&id));
-        assert!(app.agents_overview.threads.contains_key(&collision));
+        assert!(!app.threads.overview.threads.contains_key(&id));
+        assert!(app.threads.overview.threads.contains_key(&collision));
         assert!(app.agents_overview.active_refresh.is_none());
         assert_eq!(app.agents_overview.refill_count(displayed), 0);
         assert_eq!(app.agents_overview.refill_count(owner), index + 1);
@@ -81,9 +80,9 @@ async fn background_archive_and_delete_remove_only_owned_rows() -> Result<()> {
                 pinned_thread_ids: None,
             }),
         );
-        assert!(!app.agents_overview.threads.contains_key(&id));
+        assert!(!app.threads.overview.threads.contains_key(&id));
         assert_eq!(
-            app.agents_overview.threads.get(&collision),
+            app.threads.overview.threads.get(&collision),
             Some(&Some(collision_row.clone()))
         );
         if !deleted {
@@ -92,16 +91,65 @@ async fn background_archive_and_delete_remove_only_owned_rows() -> Result<()> {
             )?);
             app.handle_polled_backend_event(
                 &server,
-                displayed,
-                &mut HashMap::new(),
                 AppServerSessionEvent {
                     backend_id: owner,
                     event: AppServerEvent::ServerNotification(Box::new(notification)),
                 },
             )
             .await;
-            assert!(!app.agents_overview.removed_threads.contains(&id));
+            assert!(!app.threads.overview.removed_threads.contains(&id));
         }
+    }
+    let owned = ThreadId::new();
+    assert!(app.backend_registry.observe(owner, owned));
+    for target in [collision, owned] {
+        let request = exec_approval_request(target, "turn", "item", /*approval_id*/ None);
+        app.threads
+            .pending_app_server_requests
+            .note_server_request(&request);
+        app.threads.overview.dispatched_requests.insert(
+            target,
+            vec![
+                super::super::app_server_requests::BufferedServerRequest::new(
+                    request.clone(),
+                    &server.request_handle(),
+                ),
+            ],
+        );
+        let channel = ThreadEventChannel::new(/*capacity*/ 4);
+        channel.store.lock().await.push_request(request.clone());
+        app.threads.thread_event_channels.insert(target, channel);
+        app.handle_polled_backend_event(
+            &server,
+            AppServerSessionEvent {
+                backend_id: owner,
+                event: AppServerEvent::ServerNotification(Box::new(
+                    ServerNotification::ServerRequestResolved(
+                        codex_app_server_protocol::ServerRequestResolvedNotification {
+                            thread_id: target.to_string(),
+                            request_id: request.id().clone(),
+                        },
+                    ),
+                )),
+            },
+        )
+        .await;
+        let remains = target == collision;
+        assert_eq!(
+            (
+                app.threads
+                    .pending_app_server_requests
+                    .contains_server_request(&request),
+                !app.threads.overview.dispatched_requests[&target].is_empty(),
+                !app.threads.thread_event_channels[&target]
+                    .store
+                    .lock()
+                    .await
+                    .pending_replay_requests()
+                    .is_empty()
+            ),
+            (remains, remains, remains),
+        );
     }
     app.backend_registry.connect(&server);
     app.agents_overview
@@ -127,10 +175,9 @@ async fn foreign_backend_events_leave_thread_cache_and_connection_untouched() ->
     let (mut server, requests, proxy) =
         session_lifecycle_requests::start_recording_remote_app_server(&app.config).await?;
     let id = ThreadId::new();
-    app.primary_thread_id = Some(id);
+    app.bind_task_root(id);
     set_test_initial_prompt(&mut app, String::new());
-    app.chat_widget
-        .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+    app.configure_test_thread(id);
     app.chat_widget
         .restore_user_message_to_composer("keep draft".into());
     app.ensure_thread_channel(id);
@@ -143,8 +190,8 @@ async fn foreign_backend_events_leave_thread_cache_and_connection_untouched() ->
     let request = exec_approval_request(id, "foreign-turn", "command", /*approval_id*/ None);
     let loss: codex_app_server_protocol::ErrorNotification =
         serde_json::from_value(serde_json::json!({
-            "threadId": id.to_string(), "turnId": "", "willRetry": false,
-            "error": { "message": "Cloud stream ended. Reopen the conversation to reconnect." }
+            "threadId": id.to_string(), "turnId": "", "willRetry": true,
+            "error": { "message": "Cloud reply stream disconnected." }
         }))?;
     for event in [
         AppServerEvent::ServerNotification(Box::new(turn_started_notification(id, "foreign-turn"))),
@@ -165,6 +212,7 @@ async fn foreign_backend_events_leave_thread_cache_and_connection_untouched() ->
         .await;
     }
     let owner = server.backend_id();
+    app.bind_test_backend(foreign);
     for event in [
         AppServerEvent::Lagged { skipped: 1 },
         AppServerEvent::Disconnected {
@@ -199,8 +247,6 @@ async fn foreign_backend_events_leave_thread_cache_and_connection_untouched() ->
         }
         app.handle_polled_backend_event(
             &server,
-            foreign,
-            &mut HashMap::new(),
             AppServerSessionEvent {
                 backend_id: server.backend_id(),
                 event,
@@ -217,14 +263,15 @@ async fn foreign_backend_events_leave_thread_cache_and_connection_untouched() ->
     assert!(!app.reconnect.offline);
     assert_eq!(app.rate_limit_hard_stop_generation, hard_stop_generation);
     assert!(
-        !app.pending_app_server_requests
+        !app.threads
+            .pending_app_server_requests
             .contains_server_request(&request)
     );
     assert_eq!(app.chat_widget.capture_thread_input_state(), input);
     assert!(requests.lock().unwrap().is_empty());
     assert!(events.try_recv().is_err());
     {
-        let store = app.thread_event_channels[&id].store.lock().await;
+        let store = app.threads.thread_event_channels[&id].store.lock().await;
         assert_eq!(store.active_turn_id(), None);
         assert!(store.pending_replay_requests().is_empty());
     }
@@ -240,7 +287,7 @@ async fn foreign_backend_events_leave_thread_cache_and_connection_untouched() ->
     )
     .await;
     assert_eq!(
-        app.thread_event_channels[&id]
+        app.threads.thread_event_channels[&id]
             .store
             .lock()
             .await
@@ -261,7 +308,8 @@ async fn foreign_backend_events_leave_thread_cache_and_connection_untouched() ->
     let history =
         super::active_reconnect::drain_history(&mut app, &mut tui, &mut server, &mut events)
             .await?;
-    insta::assert_snapshot!(history, @"■ Cloud stream ended. Reopen the conversation to reconnect.");
+    insta::assert_snapshot!(history, @"");
+    assert!(!app.chat_widget.thread_stream_disconnected);
     server.shutdown().await?;
     proxy.await??;
     Ok(())

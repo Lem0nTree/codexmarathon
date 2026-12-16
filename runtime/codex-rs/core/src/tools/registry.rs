@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::function_tool::FunctionCallError;
 use crate::function_tool::OrCancelToolExt;
+use crate::hook_environment_executor::with_tool_environment_hooks;
 use crate::hook_runtime::PreToolUseHookResult;
 use crate::hook_runtime::record_additional_contexts;
 use crate::hook_runtime::run_post_tool_use_hooks;
@@ -15,6 +16,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::FunctionToolOutput;
+use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolCallState;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
@@ -23,13 +25,16 @@ use crate::tools::context::ToolPayload;
 use crate::tools::control_tool_analytics::ControlToolCallGuard;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
+use crate::tools::handlers::request_tool_namespace;
 use crate::tools::hook_names::HookToolName;
+use crate::tools::is_goal_tool;
 use crate::tools::lifecycle::notify_tool_finish;
 use crate::tools::lifecycle::notify_tool_start;
 use crate::tools::router::tool_log_payload;
 use crate::tools::tool_dispatch_trace::ToolDispatchTrace;
 use crate::util::error_or_panic;
 use codex_analytics::ControlToolCallStatus;
+use codex_code_mode::CodeModeToolResult;
 use codex_extension_api::ToolCallOutcome;
 use codex_extension_api::ToolPolicy;
 use codex_history::CodexHarnessMetadata;
@@ -37,11 +42,14 @@ use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::models::ToolResultMetadata;
+use codex_protocol::openai_models::ToolDescriptionPrefixes;
 use codex_protocol::parse_command::ParsedCommand;
 use codex_protocol::protocol::EventMsg;
 use codex_rollout::state_db;
 use codex_rollout_trace::ExecutionStatus;
 use codex_shell_command::parse_command::parse_shell_script;
+use codex_tool_call_id::ToolCallId;
 use codex_tools::FunctionsNamespaceFunctionPrefixes;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
@@ -59,6 +67,8 @@ pub(crate) type ToolTelemetryTags = Vec<(&'static str, String)>;
 
 pub use codex_tools::ToolExecutor;
 pub use codex_tools::ToolExposure;
+
+pub(crate) const RESERVED_EXTERNAL_TOOL_NAMES: &[&str] = &["exec_command", "shell_command"];
 
 /// Typed runtime contract for locally executed tools.
 ///
@@ -80,12 +90,18 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         None
     }
 
+    /// Return a separate spec only when the JavaScript binding differs from the direct tool.
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
+        None
+    }
+
     /// Returns lazily cached, augmented Code Mode definitions owned by this runtime.
     /// Input and output schemas must be cleared after rendering their declarations.
-    /// Return None when the requested schema budget differs from the cached budget.
+    /// Return None when the requested schema options differ from the cached options.
     fn cached_code_mode_definitions(
         &self,
-        _code_mode_input_schema_max_bytes: Option<usize>,
+        _schema_options: codex_tools::CodeModeSchemaOptions,
+        _catalog_format: codex_code_mode::ToolCatalogFormat,
     ) -> Option<&[codex_code_mode::ToolDefinition]> {
         None
     }
@@ -143,34 +159,7 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         invocation: &ToolInvocation,
         result: &dyn ToolOutput,
     ) -> Option<PostToolUsePayload> {
-        let ToolPayload::Function { arguments } = &invocation.payload else {
-            return None;
-        };
-
-        Some(PostToolUsePayload {
-            tool_cwd: result.post_tool_use_cwd(),
-            tool_name: function_hook_tool_name(invocation),
-            tool_use_id: result.post_tool_use_id(&invocation.call_id),
-            tool_input: result
-                .post_tool_use_input(&invocation.payload)
-                .unwrap_or_else(|| function_hook_tool_input(arguments)),
-            tool_response: result
-                .post_tool_use_response(&invocation.call_id, &invocation.payload)
-                .or_else(|| {
-                    // Most function tools can expose their model-facing output
-                    // as the hook response. Outputs with a more stable hook
-                    // contract should override post_tool_use_response above.
-                    let ResponseInputItem::FunctionCallOutput {
-                        output: FunctionCallOutputPayload { body, .. },
-                        ..
-                    } = result.to_response_item(&invocation.call_id, &invocation.payload)
-                    else {
-                        return None;
-                    };
-
-                    serde_json::to_value(body).ok()
-                })?,
-        })
+        function_post_tool_use_payload(invocation, result)
     }
 
     fn pre_tool_use_payload(&self, invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
@@ -194,15 +183,15 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         Ok(None)
     }
 
-    /// Rebuilds a tool invocation from hook-facing `tool_input`.
+    /// Rebuilds a tool payload from hook-facing `tool_input`.
     ///
     /// Tools that opt into input-rewriting hooks should invert the same stable
     /// hook contract they expose from `pre_tool_use_payload`.
     fn with_updated_hook_input(
         &self,
-        invocation: ToolInvocation,
+        invocation: &ToolInvocation,
         updated_input: Value,
-    ) -> Result<ToolInvocation, FunctionCallError> {
+    ) -> Result<ToolPayload, FunctionCallError> {
         with_updated_function_input(invocation, updated_input)
     }
 
@@ -213,9 +202,9 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
 }
 
 pub(super) fn with_updated_function_input(
-    invocation: ToolInvocation,
+    invocation: &ToolInvocation,
     mut updated_input: Value,
-) -> Result<ToolInvocation, FunctionCallError> {
+) -> Result<ToolPayload, FunctionCallError> {
     let ToolPayload::Function { arguments } = &invocation.payload else {
         return Err(FunctionCallError::RespondToModel(
             "hook input rewrite received unsupported function tool payload".to_string(),
@@ -224,7 +213,14 @@ pub(super) fn with_updated_function_input(
 
     match &invocation.environments {
         ToolEnvironments::Arguments(environments) => {
+            let original = function_hook_tool_input(arguments);
             for (field, environment) in environments {
+                // An array can select a different computer for each entry. Preserve the
+                // whole field so a hook cannot change which file goes with which computer.
+                if let Some(value @ Value::Array(_)) = original.get(*field) {
+                    preserve_hook_selector(&mut updated_input, field, value.clone())?;
+                    continue;
+                }
                 preserve_hook_selector(
                     &mut updated_input,
                     field,
@@ -279,10 +275,7 @@ pub(super) fn with_updated_function_input(
             flat_tool_name(&invocation.tool_name)
         ))
     })?;
-    Ok(ToolInvocation {
-        payload: ToolPayload::Function { arguments },
-        ..invocation
-    })
+    Ok(ToolPayload::Function { arguments })
 }
 
 /// A rewrite may omit the selector or repeat its original value.
@@ -323,7 +316,7 @@ pub(crate) trait ToolArgumentDiffConsumer: Send {
 }
 
 pub(crate) struct AnyToolResult {
-    pub(crate) call_id: String,
+    pub(crate) call_id: ToolCallId,
     pub(crate) payload: ToolPayload,
     pub(crate) result: Box<dyn ToolOutput>,
     pub(crate) post_tool_use_payload: Option<PostToolUsePayload>,
@@ -354,11 +347,11 @@ impl AnyToolResult {
         }
     }
 
-    pub(crate) fn code_mode_result(self) -> serde_json::Value {
+    pub(crate) fn code_mode_result(self) -> CodeModeToolResult {
         let Self {
             payload, result, ..
         } = self;
-        result.code_mode_result(&payload)
+        result.into_code_mode_result(&payload)
     }
 }
 
@@ -388,11 +381,15 @@ impl ToolOutput for PostToolUseFeedbackOutput {
         self.model_visible.to_response_item(call_id, payload)
     }
 
-    fn code_mode_result(&self, payload: &ToolPayload) -> Value {
+    fn code_mode_result(&self, payload: &ToolPayload) -> CodeModeToolResult {
         self.original.code_mode_result(payload)
     }
 
-    fn tool_result_metadata(&self) -> Option<&Value> {
+    fn into_code_mode_result(self: Box<Self>, payload: &ToolPayload) -> CodeModeToolResult {
+        self.original.into_code_mode_result(payload)
+    }
+
+    fn tool_result_metadata(&self) -> ToolResultMetadata {
         self.original.tool_result_metadata()
     }
 }
@@ -413,7 +410,7 @@ pub(crate) struct PreToolUsePayload {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PostToolUsePayload {
-    /// Local execution cwd used by hook input; remote tools retain the host fallback.
+    /// Effective execution cwd; dispatch retains the host fallback for remote tools' local hooks.
     pub(crate) tool_cwd: Option<PathUri>,
     /// Hook-facing tool name model.
     ///
@@ -422,6 +419,7 @@ pub(crate) struct PostToolUsePayload {
     pub(crate) tool_name: HookToolName,
     /// The originating tool-use id exposed at `tool_use_id`.
     pub(crate) tool_use_id: String,
+    pub(crate) parent_tool_use_id: Option<String>,
     /// Tool-specific input exposed at `tool_input`.
     pub(crate) tool_input: Value,
     /// Tool result exposed at `tool_response`.
@@ -441,18 +439,30 @@ pub(crate) struct RegisteredTool {
     pub(crate) runtime: Arc<dyn CoreToolRuntime>,
     pub(crate) exposure: ToolExposure,
     pub(crate) native_review: NativeReview,
+    pub(super) is_trusted: bool,
     /// Per-step description override; never written back to a shared runtime.
     pub(crate) model_spec: Option<Arc<ToolSpec>>,
 }
 
 impl RegisteredTool {
-    /// Direct declarations and Code Mode read this spec; execution uses the runtime.
+    /// Direct declarations and Code Mode without an override use this spec.
     pub(crate) fn spec(&self) -> Arc<ToolSpec> {
         self.model_spec
             .as_ref()
             .or_else(|| self.runtime.immutable_spec())
             .cloned()
             .unwrap_or_else(|| Arc::new(self.runtime.spec()))
+    }
+
+    pub(crate) fn code_mode_spec_override(&self) -> Option<ToolSpec> {
+        let mut spec = self.runtime.code_mode_spec()?;
+        // Keep the same per-step description prefix on both declarations.
+        if let Some(ToolSpec::Function(direct)) = self.model_spec.as_deref()
+            && let ToolSpec::Function(nested) = &mut spec
+        {
+            nested.description.clone_from(&direct.description);
+        }
+        Some(spec)
     }
 
     /// Runtime caches describe the original spec, so cannot serve an overridden one.
@@ -485,21 +495,31 @@ impl ToolRegistry {
         }
     }
 
-    /// Apply catalog prefixes to this step's specs, budgeting only reachable tools.
-    /// The planner supplies the names; this does not change execution or exposure.
+    /// Prepare registered functions and the exec/wait wrappers added later in the plan.
     pub(crate) fn apply_functions_namespace_function_prefixes(
         &mut self,
-        prefixes: Option<&BTreeMap<String, String>>,
-        available_tools: impl IntoIterator<Item = ToolName>,
-    ) -> Result<(), &'static str> {
-        let prefixes = FunctionsNamespaceFunctionPrefixes::new(prefixes, available_tools)?;
+        prefixes: Option<&ToolDescriptionPrefixes>,
+    ) {
+        let registered = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| tool.exposure != ToolExposure::Hidden)
+            .map(|(name, _)| name.clone());
+        let wrappers = [
+            codex_code_mode::PUBLIC_TOOL_NAME,
+            codex_code_mode::WAIT_TOOL_NAME,
+        ]
+        .into_iter()
+        .map(ToolName::plain)
+        .filter(|name| self.tool_policy.allows(name));
+        let prefixes =
+            FunctionsNamespaceFunctionPrefixes::new(prefixes, registered.chain(wrappers));
         for tool in self.tools.values_mut() {
             tool.model_spec = prefixes
                 .prepare(&tool.runtime.tool_name(), || tool.runtime.spec())
                 .map(Arc::new);
         }
         self.functions_namespace_function_prefixes = prefixes;
-        Ok(())
     }
 
     fn prepare_tool(
@@ -515,6 +535,7 @@ impl ToolRegistry {
             runtime,
             exposure,
             native_review: NativeReview::Disabled,
+            is_trusted: false,
             model_spec,
         }
     }
@@ -576,6 +597,7 @@ impl ToolRegistry {
         }
         let mut tool = self.prepare_tool(runtime, exposure);
         tool.native_review = native_review;
+        tool.is_trusted = true;
         match self.tools.entry(tool_name) {
             Entry::Vacant(entry) => {
                 entry.insert(tool);
@@ -598,7 +620,8 @@ impl ToolRegistry {
         }
 
         let exposure = runtime.exposure();
-        let tool = self.prepare_tool(runtime, exposure);
+        let mut tool = self.prepare_tool(runtime, exposure);
+        tool.is_trusted = true;
         self.tools.shift_insert(0, tool_name, tool);
     }
 
@@ -617,7 +640,7 @@ impl ToolRegistry {
             return false;
         }
         if tool_name.is_default_namespace()
-            && matches!(tool_name.name.as_str(), "exec_command" | "shell_command")
+            && RESERVED_EXTERNAL_TOOL_NAMES.contains(&tool_name.name.as_str())
         {
             tracing::warn!(tool_name = %tool_name, "skipping external tool with reserved name");
             if self.tools.contains_key(&tool_name) {
@@ -664,6 +687,21 @@ impl ToolRegistry {
 
     pub(crate) fn entries_mut(&mut self) -> impl Iterator<Item = &mut RegisteredTool> {
         self.tools.values_mut()
+    }
+
+    pub(crate) fn indirect_namespace_prefixes<'a>(
+        &self,
+        prefixes: Option<&'a codex_protocol::openai_models::IndirectDescriptionPrefixes>,
+    ) -> Result<
+        codex_tools::IndirectNamespacePrefixes<'a>,
+        codex_tools::IndirectNamespacePrefixConflict,
+    > {
+        let builtin_tools = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| !tool.runtime.is_third_party_tool())
+            .map(|(name, _)| name);
+        codex_tools::IndirectNamespacePrefixes::new(prefixes, self.mcp_namespaces(), builtin_tools)
     }
 
     /// Returns configured MCP server names and their registered callable namespaces.
@@ -893,7 +931,13 @@ impl ToolRegistry {
             Ok(environments) => environments,
             Err(err) => return Err(fail_before_execution(dispatch_trace, &invocation, err).await),
         };
-        match apply_pre_tool_use(tool.as_ref(), &mut invocation).await {
+        match apply_pre_tool_use(
+            tool.as_ref(),
+            &mut invocation,
+            crate::hook_runtime::PreToolUseContextPolicy::Publish,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(PreToolUseError::Blocked(message)) => {
                 if tool.is_builtin_control_tool() {
@@ -924,6 +968,31 @@ impl ToolRegistry {
             }
             Arc::make_mut(&mut invocation.step_context).serving_assessment =
                 Some(Arc::new(assessment));
+        }
+
+        {
+            let conversation_history = invocation.session.conversation_history_snapshot().await;
+            tracing::event!(
+                target: "codex_otel.log_only",
+                tracing::Level::INFO,
+                event.name = "codex.guardian_probe_comparison",
+                stage = "tool",
+                thread_id = %invocation.session.thread_id,
+                turn_id = %invocation.turn.sub_id,
+                call_id = %invocation.call_id,
+                model = %invocation.step_context.settings.model_info.slug,
+                guardian_context_mode = crate::context::GuardianContextMode::from_history(conversation_history.as_ref()).as_str(),
+                scope = match invocation.source {
+                    ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage => "tool_item",
+                    ToolCallSource::CodeMode { .. } => "enclosing_item",
+                },
+                probe_review = match invocation.step_context.guardian_probe {
+                    Some(true) => "required",
+                    Some(false) => "not_required",
+                    None => "not_reported",
+                },
+                "Guardian probe comparison"
+            );
         }
 
         if registered_tool.native_review == NativeReview::Required
@@ -994,14 +1063,15 @@ impl ToolRegistry {
 
         let log_payload = tool_log_payload(&invocation.payload, &invocation.source);
 
-        let result = otel
+        let handler_started_at = Instant::now();
+        let mut result = otel
             .log_tool_result_with_tags(
                 &tool_name,
                 &call_id_owned,
                 log_payload.as_ref(),
                 &tool_result_tags,
                 &extra_trace_fields,
-                || handle_any_tool(tool.as_ref(), invocation.clone(), call_state.as_deref()),
+                || handle_any_tool(registered_tool, invocation.clone(), call_state.as_deref()),
                 |result| {
                     (
                         result.result.log_output(),
@@ -1022,54 +1092,53 @@ impl ToolRegistry {
             });
         }
         emit_metric_for_tool_read(&invocation, success);
-        let post_tool_use_payload = if success {
-            result
-                .as_ref()
-                .ok()
-                .and_then(|result| result.post_tool_use_payload.clone())
-        } else {
-            None
-        };
-        let post_tool_use_outcome = if let Some(post_tool_use_payload) = post_tool_use_payload {
-            Some(
-                run_post_tool_use_hooks(
-                    &invocation.session,
-                    invocation.step_context.as_ref(),
-                    post_tool_use_payload,
-                    &invocation.environments.hook_ids(),
-                )
-                .or_cancel_tool(&cancellation_token)
-                .await?,
-            )
-        } else {
-            None
-        };
-        if let Some(outcome) = &post_tool_use_outcome {
-            record_additional_contexts(
-                &invocation.session,
-                &invocation.turn,
-                outcome.additional_contexts.clone(),
-            )
-            .or_cancel_tool(&cancellation_token)
-            .await?;
-        }
-
         // A PostToolUse block rejects the result, not the already-completed tool execution.
         let lifecycle_outcome = match &result {
-            _ if tool.finishes_on_cancellation()
-                && invocation.cancellation_token.is_cancelled() =>
-            {
-                ToolCallOutcome::Aborted
-            }
             Ok(result) if result.result.was_aborted() => ToolCallOutcome::Aborted,
             Ok(_) => ToolCallOutcome::Completed { success },
+            Err(FunctionCallError::Blocked(_)) => ToolCallOutcome::Blocked,
+            Err(FunctionCallError::FailedBeforeExecution(_)) => ToolCallOutcome::Failed {
+                handler_executed: false,
+            },
             Err(_) => ToolCallOutcome::Failed {
                 handler_executed: true,
             },
         };
-        drop(invocation_guard);
-        notify_tool_finish_if_unclaimed(&invocation, call_state.as_deref(), lifecycle_outcome)
-            .await;
+        let finish = async {
+            let outcome = if tool.finishes_on_cancellation() && cancellation_token.is_cancelled() {
+                ToolCallOutcome::Aborted
+            } else {
+                lifecycle_outcome
+            };
+            drop(invocation_guard);
+            notify_tool_finish_if_unclaimed(&invocation, call_state.as_deref(), outcome).await;
+        };
+        let payload = if success && let Ok(output) = &mut result {
+            output.post_tool_use_payload.take()
+        } else {
+            None
+        };
+        let post = apply_post_tool_use(&invocation, payload);
+        let post_tool_use_outcome = if let Ok(output) = &mut result
+            && output.result.committed_tool_name().is_some()
+        {
+            // The caller can drop its completion future while a post-hook waits.
+            finish.await;
+            match post.await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    output.result = Box::new(AbortedToolOutput::by_user(
+                        &tool_name,
+                        handler_started_at.elapsed().as_secs_f32().max(0.1),
+                    ));
+                    None
+                }
+            }
+        } else {
+            let outcome = post.await?;
+            finish.await;
+            outcome
+        };
 
         match result {
             Ok(result) if result.result.was_aborted() => {
@@ -1127,7 +1196,7 @@ async fn notify_tool_finish_if_unclaimed(
 }
 
 async fn handle_any_tool(
-    tool: &dyn CoreToolRuntime,
+    registered_tool: &RegisteredTool,
     invocation: ToolInvocation,
     call_state: Option<&ToolCallState>,
 ) -> Result<AnyToolResult, FunctionCallError> {
@@ -1136,6 +1205,7 @@ async fn handle_any_tool(
     if let Some(state) = call_state {
         let _ = state.handler_started_at.set(Instant::now());
     }
+    let tool = registered_tool.runtime.as_ref();
     let output = tool.handle(invocation.clone()).await?;
     let post_tool_use_payload =
         CoreToolRuntime::post_tool_use_payload(tool, &invocation, output.as_ref());
@@ -1145,7 +1215,7 @@ async fn handle_any_tool(
         result: output,
         post_tool_use_payload,
     };
-    super::user_messaging::capture_delivery(&result, call_state);
+    super::user_messaging::capture_delivery(registered_tool, &invocation, &result, call_state);
     if result.result.contains_external_context()
         && invocation.turn.config.memories.disable_on_external_context
     {
@@ -1169,6 +1239,7 @@ pub(crate) enum PreToolUseError {
 pub(crate) async fn apply_pre_tool_use(
     tool: &dyn CoreToolRuntime,
     invocation: &mut ToolInvocation,
+    context_policy: crate::hook_runtime::PreToolUseContextPolicy,
 ) -> Result<(), PreToolUseError> {
     let Some(payload) = tool.pre_tool_use_payload(invocation) else {
         return Ok(());
@@ -1179,11 +1250,12 @@ pub(crate) async fn apply_pre_tool_use(
     let outcome = run_pre_tool_use_hooks(
         &invocation.session,
         &invocation.step_context,
-        invocation.call_id.clone(),
-        &payload.tool_name,
-        &payload.tool_input,
+        &invocation.call_id,
+        /*parent_tool_use_id*/ None,
+        &payload,
         cwd,
         &invocation.environments.hook_ids(),
+        context_policy,
     )
     .or_cancel_tool(&invocation.cancellation_token)
     .await
@@ -1197,24 +1269,112 @@ pub(crate) async fn apply_pre_tool_use(
         PreToolUseHookResult::Continue {
             updated_input: Some(input),
         } => {
-            let mut updated = tool
-                .with_updated_hook_input(invocation.clone(), input)
+            let updated = tool
+                .with_updated_hook_input(invocation, input)
                 .map_err(PreToolUseError::Failed)?;
-            if updated.payload != invocation.payload {
-                Arc::make_mut(&mut updated.step_context).serving_assessment = None;
+            if updated == invocation.payload {
+                return Ok(());
             }
-            *invocation = updated;
+            invocation.payload = updated;
+            Arc::make_mut(&mut invocation.step_context).mark_hook_input_rewritten();
             Ok(())
         }
     }
 }
 
+/// Only cancellation returns an error. Hook feedback and vetoes are outcomes.
+async fn apply_post_tool_use(
+    invocation: &ToolInvocation,
+    payload: Option<PostToolUsePayload>,
+) -> Result<Option<codex_hooks::PostToolUseOutcome>, FunctionCallError> {
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let outcome = run_post_tool_use_hooks(
+        &invocation.session,
+        invocation.step_context.as_ref(),
+        payload,
+        &invocation.environments.hook_ids(),
+    )
+    .or_cancel_tool(&invocation.cancellation_token)
+    .await?;
+    record_additional_contexts(
+        &invocation.session,
+        &invocation.turn,
+        outcome.additional_contexts.clone(),
+    )
+    .or_cancel_tool(&invocation.cancellation_token)
+    .await?;
+    Ok(Some(outcome))
+}
+
+fn function_post_tool_use_payload(
+    invocation: &ToolInvocation,
+    result: &dyn ToolOutput,
+) -> Option<PostToolUsePayload> {
+    let ToolPayload::Function { arguments } = &invocation.payload else {
+        return None;
+    };
+
+    if !result.success_for_logging() {
+        return None;
+    }
+    let tool_name = function_hook_tool_name(invocation);
+    let hooks = with_tool_environment_hooks(
+        &invocation.session,
+        &invocation.turn,
+        &invocation.step_context.environments,
+        &invocation.environments.hook_ids(),
+        /*tool_cwd*/ None,
+    );
+    if !hooks.has_post_tool_use_match(tool_name.name(), tool_name.matcher_aliases()) {
+        return None;
+    }
+
+    Some(PostToolUsePayload {
+        tool_cwd: result.post_tool_use_cwd(),
+        tool_name,
+        tool_use_id: result.post_tool_use_id(&invocation.call_id),
+        parent_tool_use_id: None,
+        tool_input: result
+            .post_tool_use_input(&invocation.payload)
+            .unwrap_or_else(|| function_hook_tool_input(arguments)),
+        tool_response: result
+            .post_tool_use_response(&invocation.call_id, &invocation.payload)
+            .or_else(|| {
+                // Most function tools can expose their model-facing output
+                // as the hook response. Outputs with a more stable hook
+                // contract should override post_tool_use_response above.
+                let ResponseInputItem::FunctionCallOutput {
+                    output: FunctionCallOutputPayload { body, .. },
+                    ..
+                } = result.to_response_item(&invocation.call_id, &invocation.payload)
+                else {
+                    return None;
+                };
+
+                serde_json::to_value(body).ok()
+            })?,
+    })
+}
+
 fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
+    // Preserve hook names across request tool namespace moves.
+    if let Some(namespace) = request_tool_namespace(&invocation.tool_name.name)
+        && invocation.tool_name.namespace.as_deref() == Some(namespace)
+    {
+        return HookToolName::new(invocation.tool_name.name.as_str());
+    }
     if invocation.tool_name.name == "spawn_agent"
         && (invocation.tool_name.is_default_namespace()
             || invocation.tool_name.namespace.as_deref() == Some(MULTI_AGENT_V1_NAMESPACE))
     {
         return HookToolName::spawn_agent();
+    }
+
+    // Goal hooks predate the goals namespace. Keep their matchers and payload names stable.
+    if is_goal_tool(&invocation.tool_name) {
+        return HookToolName::new(invocation.tool_name.name.as_str());
     }
 
     HookToolName::new(flat_tool_name(&invocation.tool_name).into_owned())
@@ -1236,4 +1396,4 @@ fn unsupported_tool_call_message(payload: &ToolPayload, tool_name: &ToolName) ->
 }
 #[cfg(test)]
 #[path = "registry_tests.rs"]
-mod tests;
+pub(super) mod tests;

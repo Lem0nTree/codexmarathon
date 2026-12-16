@@ -10,7 +10,7 @@ use prost::Message;
 use std::fmt;
 
 // CCA forwards the envelope through a 4 MiB boundary; reserve 256 KiB for forwarding.
-const MAX_IMAGE_MESSAGE_BYTES: usize = 4 * 1024 * 1024 - 256 * 1024;
+const MAX_ATTACHMENT_MESSAGE_BYTES: usize = 4 * 1024 * 1024 - 256 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub enum SubmissionMode {
@@ -25,6 +25,8 @@ pub struct AddUserMessageRequest {
     pub thread_id: String,
     pub client_user_message_id: String,
     pub input: Vec<UserMessageInput>,
+    /// Text files of explicitly selected skills, sent as untrusted additional context.
+    pub skill_files: Vec<String>,
     /// Optional classification supplied by the caller for this turn.
     pub turn_trigger: Option<String>,
     /// Omit both to inherit the thread settings. A model alone uses its default effort.
@@ -46,6 +48,8 @@ pub enum UserMessageInput {
         image: ImageReference,
         detail: Option<ImageDetail>,
     },
+    /// A named resource in existing conversation history.
+    Mention { name: String, path: String },
 }
 /// A placeholder span in the UTF-8 bytes of a text input part.
 #[derive(Clone, PartialEq, Eq)]
@@ -103,6 +107,8 @@ impl Admission {
 pub enum MutationError {
     #[error("invalid or oversized mutation request; nothing was sent")]
     InvalidRequest,
+    #[error("Cloud conversation {thread_id} is archived.")]
+    ThreadArchived { thread_id: String },
     #[error("mutation outcome unknown; do not automatically retry: {0}")]
     OutcomeUnknown(#[source] Error),
 }
@@ -137,6 +143,7 @@ impl Client {
             || !request.input.iter().any(|input| match input {
                 UserMessageInput::Text { text, .. } => !text.trim().is_empty(),
                 UserMessageInput::Image { .. } => true,
+                UserMessageInput::Mention { .. } => false,
             })
             || request.input.iter().any(|input| match input {
                 UserMessageInput::Text {
@@ -156,11 +163,30 @@ impl Client {
                     }
                     ImageReference::FileId(value) => value.trim().is_empty(),
                 },
+                UserMessageInput::Mention { .. } => true,
             })
         {
             return Err(MutationError::InvalidRequest);
         }
         let value = wire::AddRequest {
+            additional_context: (!request.skill_files.is_empty()).then(|| {
+                wire::AdditionalContext {
+                    values: request
+                        .skill_files
+                        .iter()
+                        .enumerate()
+                        .map(|(index, contents)| {
+                            (
+                                format!("skill_file_{index:03}"),
+                                wire::AdditionalContextEntry {
+                                    kind: Some(wire::AdditionalContextKind::Untrusted as i32),
+                                    value: Some(contents.clone()),
+                                },
+                            )
+                        })
+                        .collect(),
+                }
+            }),
             client_user_message_id: request.client_user_message_id.clone(),
             input: Some(wire::Input {
                 values: request
@@ -211,6 +237,11 @@ impl Client {
                                 };
                                 wire::Value::Image(wire::Image { value: Some(value) })
                             }
+                            UserMessageInput::Mention { .. } => {
+                                unreachable!(
+                                    "history mentions are rejected by submission validation"
+                                )
+                            }
                         }),
                     })
                     .collect(),
@@ -235,11 +266,12 @@ impl Client {
                 SubmissionMode::StartIfIdle => 3,
             }),
         };
-        if request
-            .input
-            .iter()
-            .any(|input| matches!(input, UserMessageInput::Image { .. }))
-            && value.encoded_len() > MAX_IMAGE_MESSAGE_BYTES
+        if (!request.skill_files.is_empty()
+            || request
+                .input
+                .iter()
+                .any(|input| matches!(input, UserMessageInput::Image { .. })))
+            && value.encoded_len() > MAX_ATTACHMENT_MESSAGE_BYTES
         {
             return Err(MutationError::InvalidRequest);
         }

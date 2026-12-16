@@ -26,11 +26,11 @@ async fn windows_elevated_repository_skills_enforce_cached_read_denials() -> any
     install(&mut extensions, |config: &Config| SkillsExtensionConfig {
         include_instructions: config.include_skill_instructions,
         max_context_tokens: config.skill_max_context_tokens,
+        catalog_layout: config.skill_catalog_layout,
         catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         omit_descriptions: false,
         bundled_skills_enabled: false,
         cloud_skill_enabled: false,
-        shadow_selection_enabled: false,
     });
     let configured_codex_home = dunce::canonicalize(codex_home.path())?.abs();
     let builder = test_codex()

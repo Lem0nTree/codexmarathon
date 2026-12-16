@@ -9,7 +9,6 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_metadata::FORKED_FROM_ORDINAL_EXCLUSIVE_KEY;
 use crate::responses_metadata::INSTALLATION_ID_KEY;
 use crate::responses_metadata::LEGACY_CODE_MODE_TOOL_NAMES_KEY;
-use crate::responses_metadata::MCP_ATTRIBUTION_CLIENT_METADATA_KEY;
 use crate::responses_metadata::NODE_REPL_AUTO_REVIEW_REQUIRED_KEY;
 use crate::responses_metadata::NODE_REPL_DISABLED_KEY;
 use crate::responses_metadata::PARENT_TURN_ID_KEY;
@@ -141,6 +140,7 @@ async fn create_clean_git_repo(repo_name: &str) -> (TempDir, AbsolutePathBuf) {
 }
 
 async fn wait_for_git_enrichment(state: &TurnMetadataState) -> Value {
+    state.admit_git_enrichment();
     tokio::time::timeout(Duration::from_secs(2), state.wait_for_git_enrichment())
         .await
         .expect("git enrichment should complete");
@@ -831,6 +831,28 @@ fn turn_metadata_state_marks_user_input_requested_during_turn_only_for_mcp_reque
 }
 
 #[tokio::test]
+async fn inferred_workspace_kind_stays_with_the_originating_turn() {
+    let (_, turn) = make_session_and_context().await;
+    let state = &turn.turn_metadata_state;
+    state.set_inferred_workspace_kind("project".into());
+
+    assert_eq!(state.workspace_kind().as_deref(), Some("project"));
+    let mcp = state
+        .current_meta_value_for_mcp_request(test_mcp_turn_metadata_context())
+        .expect("MCP metadata");
+    let extension = state
+        .current_meta_value_for_extension_request(test_mcp_turn_metadata_context())
+        .expect("extension metadata");
+    assert!(mcp.get(WORKSPACE_KIND_KEY).is_none());
+    assert!(extension.get(WORKSPACE_KIND_KEY).is_none());
+    assert!(
+        !state
+            .client_metadata_for_child()
+            .contains_key(WORKSPACE_KIND_KEY)
+    );
+}
+
+#[tokio::test]
 async fn child_metadata_snapshot_excludes_parent_review_and_routing_fields() {
     let (_, turn) = make_session_and_context().await;
     let state = &turn.turn_metadata_state;
@@ -957,6 +979,112 @@ fn turn_metadata_state_ignores_client_reserved_metadata_before_start() {
 }
 
 #[test]
+fn client_session_attribution_belongs_to_the_turn_submitter() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let new_turn = |turn_id: &str| {
+        TurnMetadataState::new(
+            "codex-session".to_string(),
+            "codex-thread".to_string(),
+            /*forked_from_thread_id*/ None,
+            /*parent_thread_id*/ None,
+            &SessionSource::Exec,
+            /*thread_source*/ None,
+            turn_id.to_string(),
+            temp_dir.path().abs(),
+            &PermissionProfile::read_only(),
+            WindowsSandboxLevel::Disabled,
+            /*enforce_managed_network*/ false,
+            /*auto_review_enabled*/ false,
+            &model_info_from_slug("gpt-5.4"),
+        )
+    };
+    let first_pair = r#"{"client_session_start_ts": 1760000000000, "client_session_id": "C0FAC621-ea30-4527-9E43-97AAD54EBBB0"}"#;
+    let first_pair_at_limit = format!("{first_pair:<MAX_EXTRA_METADATA_VALUE_BYTES$}");
+    // Responses is responsible for rejecting invalid values.
+    let second_value = "not JSON";
+    let first_turn = new_turn("turn-a");
+    first_turn.apply_start_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+        replacement: Some(HashMap::from([(
+            CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+            first_pair_at_limit.clone(),
+        )])),
+        patch: None,
+    });
+    first_turn.update_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+        replacement: Some(HashMap::from([(
+            CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+            second_value.to_string(),
+        )])),
+        patch: None,
+    });
+
+    let first_metadata = test_turn_responses_metadata(&first_turn, "window-a");
+    assert_eq!(
+        first_metadata.client_session.as_deref(),
+        Some(first_pair_at_limit.as_str()),
+    );
+    assert_eq!(first_metadata.session_id, "codex-session");
+    assert_eq!(first_metadata.thread_id, "codex-thread");
+    assert!(
+        !first_turn
+            .client_metadata_for_child()
+            .contains_key(CLIENT_SESSION_VIRTUAL_HEADER)
+    );
+    assert!(
+        !first_metadata
+            .turn_metadata_json()
+            .unwrap()
+            .contains("client_session")
+    );
+
+    let configured_turn = new_turn("turn-configured");
+    configured_turn.set_responses_api_metadata(BTreeMap::from([(
+        CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+        first_pair.to_string(),
+    )]));
+    let configured_metadata = test_turn_responses_metadata(&configured_turn, "window-a");
+    assert_eq!(configured_metadata.client_session, None);
+    let turn_metadata: Value = serde_json::from_str(
+        &configured_metadata
+            .turn_metadata_json()
+            .expect("turn metadata"),
+    )
+    .expect("valid turn metadata");
+    let configured_value = turn_metadata[CLIENT_SESSION_VIRTUAL_HEADER].as_str();
+    assert_eq!(configured_value, Some(first_pair));
+
+    let second_turn = new_turn("turn-b");
+    second_turn.apply_start_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+        replacement: Some(HashMap::from([(
+            CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+            second_value.to_string(),
+        )])),
+        patch: None,
+    });
+    assert_eq!(
+        test_turn_responses_metadata(&second_turn, "window-a").client_session,
+        Some(second_value.to_string()),
+    );
+
+    for (case, value) in [
+        ("missing value", None),
+        ("over size cap", Some(format!("{first_pair_at_limit} "))),
+    ] {
+        let turn = new_turn("turn-c");
+        turn.apply_start_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+            replacement: value
+                .map(|value| HashMap::from([(CLIENT_SESSION_VIRTUAL_HEADER.to_string(), value)])),
+            patch: None,
+        });
+        assert_eq!(
+            test_turn_responses_metadata(&turn, "window-a").client_session,
+            None,
+            "{case}",
+        );
+    }
+}
+
+#[test]
 fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields() {
     let temp_dir = TempDir::new().expect("temp dir");
     let cwd = temp_dir.path().abs();
@@ -1003,6 +1131,7 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
     state.set_parent_turn_id("parent-turn-a".to_string());
     state.set_root_turn_id("root-turn-a".to_string());
     state.set_turn_trigger("goal".to_string());
+    state.set_inferred_workspace_kind("project".into());
     let client_metadata = HashMap::from([
         (
             "codex_security_surface".to_string(),
@@ -1124,6 +1253,10 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
     let model_request_json: Value =
         serde_json::from_str(&model_request_header).expect("model request json");
     assert_eq!(model_request_json["request_kind"].as_str(), Some("turn"));
+    assert_eq!(
+        model_request_json["workspace_kind"].as_str(),
+        Some("projectless")
+    );
     assert_eq!(
         model_request_json[ROOT_TURN_ID_KEY].as_str(),
         Some("root-turn-a")
@@ -1363,7 +1496,6 @@ fn responses_api_metadata_rejects_reserved_keys() {
         TURN_TRIGGER_KEY,
         WINDOW_ID_KEY,
         CONTEXT_WINDOW_ID_KEY,
-        MCP_ATTRIBUTION_CLIENT_METADATA_KEY,
     ] {
         assert_eq!(
             validate_extra_metadata(
@@ -1388,6 +1520,90 @@ fn responses_api_metadata_accepts_previously_valid_reserved_keys() {
             Ok(())
         );
     }
+}
+
+#[tokio::test]
+async fn preparing_model_request_metadata_does_not_wait_for_pending_git_enrichment() {
+    let (session, turn) = make_session_and_context().await;
+    let (_updates, workspaces) = watch::channel(BTreeMap::new());
+    turn.turn_metadata_state
+        .set_git_enrichment(TurnGitEnrichment {
+            workspaces: Some(workspaces),
+            task: None,
+            admission: None,
+        });
+    let step = StepContext::for_test(Arc::new(turn));
+
+    let metadata = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.responses_metadata(&step, CodexResponsesRequestKind::Turn),
+    )
+    .await
+    .expect("generation must continue while optional Git discovery is pending");
+    assert!(metadata.workspaces.is_empty());
+}
+
+#[tokio::test]
+async fn only_turn_requests_refresh_their_initial_git_snapshot() {
+    let (_session, turn) = make_session_and_context().await;
+    let state = &turn.turn_metadata_state;
+    let workspace = TurnMetadataWorkspace {
+        latest_git_commit_hash: Some("abc123".into()),
+        ..Default::default()
+    };
+    let (sender, receiver) = watch::channel(BTreeMap::from([("/repo".into(), workspace)]));
+    state.set_git_enrichment(TurnGitEnrichment {
+        workspaces: Some(receiver),
+        ..Default::default()
+    });
+    let kinds = [
+        CodexResponsesRequestKind::Turn,
+        CodexResponsesRequestKind::Prewarm,
+        CodexResponsesRequestKind::Memory,
+        CodexResponsesRequestKind::Compaction(CompactionTurnMetadata::new(
+            CompactionTrigger::Auto,
+            CompactionReason::ContextLimit,
+            CompactionImplementation::ResponsesCompactionV2,
+            CompactionPhase::MidTurn,
+        )),
+    ];
+    let snapshots =
+        kinds.map(|kind| state.to_responses_metadata("install".into(), "window".into(), kind));
+    sender.send_modify(|workspaces| workspaces.get_mut("/repo").unwrap().has_changes = Some(false));
+    for mut metadata in snapshots {
+        let mut expected = metadata.turn_metadata_value().unwrap();
+        assert_eq!(
+            expected["workspaces"]["/repo"]["latest_git_commit_hash"],
+            "abc123"
+        );
+        if matches!(metadata.request_kind, Some(CodexResponsesRequestKind::Turn)) {
+            expected["workspaces"]["/repo"]["has_changes"] = serde_json::json!(false);
+        }
+        metadata.refresh_websocket_workspaces();
+        assert_eq!(metadata.turn_metadata_value().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn turn_git_status_waits_for_admission() {
+    let (admission, request) = oneshot::channel();
+    let started = AtomicBool::new(false);
+    let status =
+        collect_git_status_after_admission(GitCollectionAdmission::Pending(request), async {
+            started.store(true, Ordering::SeqCst);
+            None
+        });
+    tokio::pin!(status);
+    assert!(futures::poll!(status.as_mut()).is_pending());
+    assert!(!started.load(Ordering::SeqCst));
+    admission.send(()).expect("admit");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), status)
+            .await
+            .expect("Git status should finish after admission")
+            .is_none()
+    );
+    assert!(started.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -1535,9 +1751,12 @@ async fn git_enrichment_keeps_dirty_status_when_an_unborn_repo_contains_a_head_f
             .success()
     );
     std::fs::write(repo.join("HEAD"), "untracked").expect("write HEAD file");
-    let workspaces = git_workspaces(
+    let mut workspaces = BTreeMap::new();
+    collect_git_workspaces(
         &repo,
         std::future::ready(Some(repo.as_path().to_path_buf())),
+        GitCollectionAdmission::Immediate,
+        |observed| workspaces = observed,
     )
     .await;
     let workspace = workspaces
@@ -1585,8 +1804,10 @@ async fn git_enrichment_rejects_a_committed_status_when_head_is_missing() {
     assert!(latest.is_none());
 }
 
+#[test_case::test_case(false; "new HEAD is clean")]
+#[test_case::test_case(true; "new HEAD is dirty")]
 #[tokio::test]
-async fn git_enrichment_does_not_mark_an_old_head_clean() {
+async fn git_enrichment_does_not_pair_old_head_with_new_status(expected_has_changes: bool) {
     let (_temp_dir, repo) = create_clean_git_repo("repo").await;
     let head = get_head_commit_hash(&repo)
         .await
@@ -1601,10 +1822,15 @@ async fn git_enrichment_does_not_mark_an_old_head_clean() {
                 .expect("commit")
                 .success()
         );
+        if expected_has_changes {
+            std::fs::write(repo.join("untracked.txt"), "dirty\n").expect("dirty worktree");
+        }
+        let new_head = get_head_commit_hash(&repo).await.expect("read new HEAD");
         let status = get_worktree_status_in_repo(&repo, &repo)
             .await
-            .expect("read clean status for the new HEAD");
-        assert!(!status.has_changes);
+            .expect("read successful status for the new HEAD");
+        assert_eq!(status.head_commit_hash, Some(new_head));
+        assert_eq!(status.has_changes, expected_has_changes);
         Some(status)
     };
     assert_eq!(
@@ -1721,9 +1947,10 @@ async fn turn_metadata_state_coalesces_concurrent_git_enrichment() {
                 barrier.wait().await;
                 state.spawn_git_enrichment_task(git_root_discovery);
                 state
-                    .enrichment_task
+                    .git_enrichment
                     .lock()
                     .expect("enrichment task lock")
+                    .task
                     .as_ref()
                     .expect("enrichment task")
                     .abort_handle()
@@ -1770,9 +1997,10 @@ async fn dropping_turn_metadata_aborts_unused_git_enrichment() {
     let weak_state = Arc::downgrade(&state);
     state.spawn_git_enrichment_task(Arc::default());
     let task = state
-        .enrichment_task
+        .git_enrichment
         .lock()
         .expect("enrichment task lock")
+        .task
         .as_ref()
         .expect("enrichment task")
         .abort_handle();
@@ -1849,15 +2077,16 @@ async fn turn_metadata_state_git_enrichment_cancellation_is_retryable_and_errors
     state.cancel_git_enrichment_task();
     assert!(
         state
-            .enrichment_task
+            .git_enrichment
             .lock()
             .expect("enrichment task lock")
+            .task
             .is_none()
     );
     tokio::time::timeout(Duration::from_secs(2), state.wait_for_git_enrichment())
         .await
         .expect("cancelled git enrichment should unblock waiters");
-    assert!(state.current_workspaces().is_empty());
+    assert!(state.responses_metadata_template().workspaces.is_empty());
 
     state.spawn_git_enrichment_task(git_root_discovery);
     let json = wait_for_git_enrichment(&state).await;
@@ -1889,11 +2118,17 @@ async fn turn_metadata_state_git_enrichment_cancellation_is_retryable_and_errors
         &model_info_from_slug("gpt-5.4"),
     ));
     invalid_state.spawn_git_enrichment_task(Arc::default());
+    invalid_state.admit_git_enrichment();
     tokio::time::timeout(
         Duration::from_secs(2),
         invalid_state.wait_for_git_enrichment(),
     )
     .await
     .expect("failed git enrichment should complete");
-    assert!(invalid_state.current_workspaces().is_empty());
+    assert!(
+        invalid_state
+            .responses_metadata_template()
+            .workspaces
+            .is_empty()
+    );
 }

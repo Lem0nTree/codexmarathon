@@ -33,13 +33,10 @@ impl ComposedContext {
             if matches!(section.id, "intro" | "budget_omission") {
                 continue;
             }
-            let limit = |retention| {
-                allocation_section(section.id, retention)
-                    .map(|group| config.section_limits(group).max_section_entry_tokens())
-            };
             match &mut section.delivery {
                 // Sync native deliveries carry opaque payloads and stay whole.
-                SectionDelivery::Message(_) => {}
+                // Developer entries already passed their caps during async preparation.
+                SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => {}
                 SectionDelivery::UserContent(items) => {
                     if section.id == "sender_user_messages" {
                         // Stored snapshots are opaque rendered text. Keep independent
@@ -53,7 +50,8 @@ impl ComposedContext {
                     }
                     for item in items {
                         item.protected |= section.id == "permissions";
-                        let maximum = limit(item.retention)?;
+                        let group = allocation_section(section.id, item.retention)?;
+                        let maximum = config.section_limits(group).max_section_entry_tokens();
                         let original_tokens = section_content_tokens(&item.content);
                         if item.protected
                             || matches!(
@@ -70,6 +68,8 @@ impl ComposedContext {
                         }
                         let original_bytes = item.content.evidence_bytes();
                         if item.verified_answer {
+                            self.truncated
+                                .record_item(group, original_bytes, /*retained*/ 0);
                             self.truncations.push(TruncationObservation {
                                 source: item.source.clone(),
                                 component: section.id,
@@ -92,11 +92,14 @@ impl ComposedContext {
                         if let Some(source) = &mut item.source {
                             source.complete = false;
                         }
+                        let retained_bytes = item.content.evidence_bytes();
+                        self.truncated
+                            .record_item(group, original_bytes, retained_bytes);
                         self.truncations.push(TruncationObservation {
                             source: item.source.clone(),
                             component: section.id,
                             original_bytes,
-                            retained_bytes: item.content.evidence_bytes(),
+                            retained_bytes,
                         });
                     }
                 }

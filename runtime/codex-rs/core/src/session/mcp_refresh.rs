@@ -1,5 +1,7 @@
 use crate::McpRefreshReason;
+use codex_analytics::McpRuntimeRefreshEvent;
 use codex_protocol::ThreadId;
+use indexmap::IndexSet;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -8,6 +10,8 @@ use tokio::sync::AcquireError;
 use tokio::sync::Semaphore;
 use tokio::sync::SemaphorePermit;
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
+use uuid::Uuid;
 
 /// Owns MCP invalidation and the single gate used to publish runtime updates.
 pub(super) struct McpRefresh {
@@ -15,6 +19,7 @@ pub(super) struct McpRefresh {
     // Kept separate from pending so prewarm cannot claim work reserved for a real turn.
     on_next_turn: AtomicBool,
     gate: Semaphore,
+    gate_id: Uuid,
     pub(super) apps_refreshes: TaskTracker,
 }
 
@@ -26,6 +31,7 @@ impl McpRefresh {
         Self {
             pending: Mutex::default(),
             on_next_turn: AtomicBool::new(false),
+            gate_id: Uuid::new_v4(),
             gate: Semaphore::new(/*permits*/ 1),
             apps_refreshes,
         }
@@ -93,9 +99,17 @@ impl McpRefresh {
         }
     }
 
-    #[tracing::instrument(name = "mcp.runtime.refresh_wait", skip_all)]
-    pub(super) async fn acquire(&self) -> Result<SemaphorePermit<'_>, AcquireError> {
-        self.gate.acquire().await
+    pub(super) async fn acquire(
+        &self,
+        operation: &'static str,
+    ) -> Result<McpRefreshPermit<'_>, AcquireError> {
+        let wait = tracing::info_span!("mcp.runtime.refresh_wait", mcp.refresh.gate_id = %self.gate_id, mcp.refresh.operation = operation);
+        let permit = self.gate.acquire().instrument(wait).await?;
+        let hold = tracing::info_span!("mcp.runtime.refresh_hold", mcp.refresh.gate_id = %self.gate_id, mcp.refresh.operation = operation);
+        Ok(McpRefreshPermit {
+            _hold: hold,
+            _permit: permit,
+        })
     }
 
     pub(super) fn close(&self) {
@@ -103,11 +117,38 @@ impl McpRefresh {
     }
 }
 
+/// Field order closes the hold span before releasing the permit, even on cancellation.
+/// Match waits to overlapping holds by gate ID; RPCs keep their original parents.
+pub(super) struct McpRefreshPermit<'a> {
+    _hold: tracing::Span,
+    _permit: SemaphorePermit<'a>,
+}
+
 /// Restores a claimed refresh when its task is cancelled before publication.
 pub(super) struct McpRefreshInvalidationGuard<'a> {
     refresh: &'a McpRefresh,
     reasons: BTreeSet<McpRefreshReason>,
-    pub(super) published: bool,
+    published: bool,
+}
+
+impl McpRefreshInvalidationGuard<'_> {
+    pub(super) fn mark_published(&mut self) {
+        self.published = true;
+    }
+
+    pub(super) fn analytics_event(&self, thread_id: ThreadId) -> McpRuntimeRefreshEvent {
+        // Multiple plugin change IDs can map to the same exported reason.
+        let labels: IndexSet<_> = self
+            .reasons
+            .iter()
+            .map(McpRefreshReason::telemetry_label)
+            .collect();
+        McpRuntimeRefreshEvent {
+            thread_id: thread_id.to_string(),
+            reasons: labels.into_iter().map(str::to_owned).collect(),
+            occurred_at_ms: codex_analytics::now_unix_millis(),
+        }
+    }
 }
 
 impl Drop for McpRefreshInvalidationGuard<'_> {

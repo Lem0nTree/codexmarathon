@@ -1,7 +1,10 @@
+#![cfg(test)]
+
 use super::*;
 use crate::mention_codec::LinkedMention;
 use crate::mention_codec::decode_history_mentions_with_at_mentions;
 use crate::mention_codec::encode_history_mentions_at_elements;
+use codex_app_server_protocol::ByteRange;
 use codex_protocol::user_input::TextElement;
 use futures::SinkExt;
 use futures::StreamExt;
@@ -9,53 +12,57 @@ use pretty_assertions::assert_eq;
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test]
-async fn remote_task_search_cancels_without_delaying_results() {
-    for timeout in [false, true] {
-        check_remote_task_search_cancellation(timeout).await;
-    }
-}
-
-async fn check_remote_task_search_cancellation(timeout: bool) {
+async fn remote_task_search_uses_indexed_title_listing() {
     use codex_app_server_client::RemoteAppServerClient;
     use codex_app_server_client::RemoteAppServerConnectArgs;
     use codex_app_server_client::RemoteAppServerEndpoint;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let websocket_url = format!("ws://{}", listener.local_addr().unwrap());
-    let (search_started, started) = tokio::sync::oneshot::channel();
-    let (cancel_sent, cancelled) = tokio::sync::oneshot::channel();
+    let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
     let rpc = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-        let mut search_started = Some(search_started);
-        let mut search_id = None;
+        let mut filtered_count = 0;
+        let mut stalled_tx = Some(stalled_tx);
         while let Some(Ok(Message::Text(text))) = socket.next().await {
             let request: serde_json::Value = serde_json::from_str(&text).unwrap();
             let result = match request["method"].as_str() {
                 Some("initialize") => {
                     json!({"userAgent":"task-search-test", "codexHome":"/unused"})
                 }
-                Some("thread/list") => json!({
-                    "data": [{
+                Some("thread/list") => {
+                    assert_eq!(request["params"]["useStateDbOnly"], true);
+                    assert!(request["params"]["originators"].is_null());
+                    let thread = json!({
                         "id": "task-123", "sessionId": "task-123", "preview": "needle",
                         "name": "needle title", "ephemeral": false, "modelProvider": "openai",
                         "createdAt": 0, "updatedAt": 0, "status": {"type": "notLoaded"},
                         "cwd": std::env::temp_dir(), "cliVersion": "test", "source": "cli",
                         "turns": []
-                    }],
-                    "nextCursor": null
-                }),
-                Some("thread/search") => {
-                    search_id = Some(request["id"].clone());
-                    search_started.take().unwrap().send(()).unwrap();
-                    continue;
+                    });
+                    if request["params"]["searchTerm"].is_null() {
+                        json!({"data": [thread], "nextCursor": null})
+                    } else {
+                        assert_eq!(request["params"]["searchTerm"], "needle");
+                        filtered_count += 1;
+                        if filtered_count == 2 {
+                            stalled_tx.take().unwrap().send(()).unwrap();
+                            continue;
+                        }
+                        let data = (0..MAX_SEARCH_RESULTS)
+                            .map(|index| {
+                                let mut row = thread.clone();
+                                row["id"] = json!(format!("preview-{index}"));
+                                row["name"] = json!("unrelated title");
+                                row
+                            })
+                            .collect::<Vec<_>>();
+                        json!({"data": data, "nextCursor": null})
+                    }
                 }
-                Some("thread/search/cancel") => {
-                    assert_eq!(Some(&request["params"]["requestId"]), search_id.as_ref());
-                    cancel_sent.send(()).unwrap();
-                    // Leave cancellation unanswered to verify it cannot delay title results.
-                    std::future::pending::<()>().await;
-                    return;
+                Some("thread/search" | "thread/search/cancel") => {
+                    panic!("task mentions must not search conversation contents");
                 }
                 _ => continue,
             };
@@ -68,7 +75,6 @@ async fn check_remote_task_search_cancellation(timeout: bool) {
                 .await
                 .unwrap();
         }
-        panic!("remote disconnected before cancelling the search");
     });
     let remote = RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
         required_human_approval: false,
@@ -85,51 +91,108 @@ async fn check_remote_task_search_cancellation(timeout: bool) {
     })
     .await
     .unwrap();
-    let handle = AppServerRequestHandle::Remote(remote.request_handle());
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let current = ThreadId::from_u128(/*value*/ 1);
     let mut search = TaskSearch::default();
+    let handle = AppServerRequestHandle::Remote(remote.request_handle());
     search.spawn(
         handle.clone(),
         "needle".into(),
         current,
-        PathBuf::from("/tmp"),
+        std::env::temp_dir(),
         AppEventSender::new(tx.clone()),
     );
-    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), started)
+    let event = events.recv().await.unwrap();
+    let AppEvent::TaskSearchResult { query, matches, .. } = event else {
+        panic!("expected task search results");
+    };
+    assert_eq!(query, "needle");
+    assert_eq!(matches.len(), MAX_SEARCH_RESULTS as usize + 1);
+    let expected = TaskMention {
+        thread_id: "task-123".into(),
+        title: "needle title".into(),
+        label_style: ThreadLabelStyle::Plain,
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+    };
+    assert_eq!(matches.last(), Some(&expected));
+
+    search.spawn(
+        handle,
+        "needle".into(),
+        current,
+        std::env::temp_dir(),
+        AppEventSender::new(tx),
+    );
+    stalled_rx.await.unwrap();
+    // The two lookups share a deadline. The server has seen the title lookup,
+    // but the recent page can still be in flight. This round trip on the same
+    // WebSocket ensures the client has received the earlier reply.
+    let round_trip = remote.request_typed::<ThreadListResponse>(ClientRequest::ThreadList {
+        request_id: RequestId::String("after-recent-page".into()),
+        params: serde_json::from_value(json!({"useStateDbOnly": true})).unwrap(),
+    });
+    tokio::time::timeout(SEARCH_TIMEOUT, round_trip)
         .await
-        .unwrap()
+        .expect("recent page round trip timed out")
         .unwrap();
-    if timeout {
-        tokio::time::pause();
-        let deadline = tokio::time::Instant::now() + SEARCH_TIMEOUT;
-        tokio::time::advance(SEARCH_TIMEOUT).await;
-        let event = events.recv().await.unwrap();
-        assert!(
-            matches!(event, AppEvent::TaskSearchResult { query, matches, .. }
-                if query == "needle" && matches.len() == 1 && matches[0].title == "needle title")
-        );
-        assert!(tokio::time::Instant::now() < deadline + CANCEL_TIMEOUT / 2);
-        tokio::time::resume();
-    } else {
-        search.spawn(
-            handle,
-            String::new(),
-            current,
-            PathBuf::from("/tmp"),
-            AppEventSender::new(tx),
-        );
-        let event = events.recv().await.unwrap();
-        assert!(
-            matches!(event, AppEvent::TaskSearchResult { query, matches, .. } if query.is_empty() && matches.is_empty())
-        );
-    }
-    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), cancelled)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(SEARCH_TIMEOUT).await;
+    let event = events.recv().await.unwrap();
+    tokio::time::resume();
+    assert!(
+        matches!(event, AppEvent::TaskSearchResult { matches, .. } if matches == vec![expected])
+    );
     rpc.abort();
     let _ = remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn cloud_task_search_filters_the_recent_page_on_the_server() {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+    use codex_app_server_client::CloudOperation;
+
+    let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 1);
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let mut search = TaskSearch::default();
+    search.spawn(
+        AppServerClient::Cloud(client).request_handle(),
+        "needle".to_string(),
+        ThreadId::new(),
+        std::env::temp_dir(),
+        AppEventSender::new(tx),
+    );
+    let command = tokio::time::timeout(SEARCH_TIMEOUT, commands.recv())
+        .await
+        .expect("task search request timed out")
+        .expect("task search request channel closed");
+    let CloudOperation::Request(request) = command.operation else {
+        panic!("expected a Cloud request");
+    };
+    let ClientRequest::ThreadList { params, .. } = *request else {
+        panic!("expected thread/list");
+    };
+    assert_eq!(
+        (params.originators, params.search_term),
+        (
+            Some(vec![
+                "codex_cloud".to_string(),
+                "codex_work_cca".to_string()
+            ]),
+            None
+        )
+    );
+    command
+        .response
+        .send(Ok(Ok(json!({"data": [], "nextCursor": null}))))
+        .unwrap();
+    let event = tokio::time::timeout(SEARCH_TIMEOUT, events.recv())
+        .await
+        .expect("task search results timed out");
+    assert!(matches!(
+        event,
+        Some(AppEvent::TaskSearchResult { matches, .. }) if matches.is_empty()
+    ));
 }
 
 #[test]
@@ -149,6 +212,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
             ("Inspect x".len().."Inspect x@".len() + title.len()).into(),
             /*placeholder*/ None,
         )],
+        crate::mention_codec::HistoryMentionMode::Standard,
     );
     assert_eq!(
         encoded,
@@ -159,7 +223,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
     assert_eq!(decoded.text, text);
     assert_eq!(decoded.mentions, vec![mention]);
     assert!(
-        parse_task_link(
+        crate::mention_codec::parse_at_mention_link(
             &format!(
                 "[@{}](thread://task-123)",
                 "x".repeat(MAX_TASK_TITLE_CHARS + 1)
@@ -175,7 +239,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
     let malformed = "[@é](thread://task-123)";
     for end in [3, malformed.len() + 1] {
         assert_eq!(
-            decode_task_links(
+            decode_mention_links(
                 malformed,
                 vec![TextElement::new((0..end).into(), /*placeholder*/ None)],
             ),
@@ -184,7 +248,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
     }
     let literal = "[@actual](thread://task-456)";
     assert_eq!(
-        decode_task_links(
+        decode_mention_links(
             &format!("{literal} {literal}"),
             vec![
                 TextElement::new((0..literal.len()).into(), /*placeholder*/ None),

@@ -1,4 +1,5 @@
 use super::SandboxCommand;
+use super::SandboxExecutables;
 use super::SandboxManager;
 use super::SandboxNetwork;
 use super::SandboxSelection;
@@ -116,7 +117,6 @@ fn unsandboxed_transform_preserves_foreign_cwd_and_unrestricted_file_system_poli
             },
             permissions: &permissions,
             workspace_roots: None,
-            runtime_readable_paths: None,
             selection: SandboxSelection::Explicit(SandboxType::None),
             network: SandboxNetwork::new(
                 /*enforce_managed_network*/ false,
@@ -124,7 +124,7 @@ fn unsandboxed_transform_preserves_foreign_cwd_and_unrestricted_file_system_poli
                 Some("remote"),
             ),
             sandbox_policy_cwd: &cwd_uri,
-            sandbox_exe: None,
+            executables: SandboxExecutables::Launcher(None),
             use_legacy_landlock: false,
             windows_sandbox_level: WindowsSandboxLevel::Disabled,
         })
@@ -182,11 +182,10 @@ fn symlinked_workspace_reports_seatbelt_preparation_error() {
             },
             permissions: &permissions,
             workspace_roots: None,
-            runtime_readable_paths: None,
             selection: SandboxSelection::Explicit(SandboxType::MacosSeatbelt),
             network: Default::default(),
             sandbox_policy_cwd: &workspace_uri,
-            sandbox_exe: None,
+            executables: SandboxExecutables::Launcher(None),
             use_legacy_landlock: false,
             windows_sandbox_level: WindowsSandboxLevel::Disabled,
         })
@@ -237,11 +236,10 @@ fn transform_additional_permissions_enable_network_for_external_sandbox() {
             },
             permissions: &permissions,
             workspace_roots: None,
-            runtime_readable_paths: None,
             selection: SandboxSelection::Explicit(SandboxType::None),
             network: Default::default(),
             sandbox_policy_cwd: &cwd_uri,
-            sandbox_exe: None,
+            executables: SandboxExecutables::Launcher(None),
             use_legacy_landlock: false,
             windows_sandbox_level: WindowsSandboxLevel::Disabled,
         })
@@ -326,11 +324,10 @@ fn transform_additional_permissions_preserves_denied_entries() {
             },
             permissions: &permissions,
             workspace_roots: Some(roots),
-            runtime_readable_paths: Some(&[]),
             selection: SandboxSelection::Explicit(SandboxType::None),
             network: Default::default(),
             sandbox_policy_cwd: &cwd_uri,
-            sandbox_exe: None,
+            executables: SandboxExecutables::Launcher(None),
             use_legacy_landlock: false,
             windows_sandbox_level: WindowsSandboxLevel::RestrictedToken,
         };
@@ -392,8 +389,10 @@ fn managed_mitm_ca_bundle_becomes_readable_for_restricted_sandbox() {
     );
 }
 
-#[cfg(unix)]
-fn sandbox_transform_request(cwd: &PathUri, sandbox: SandboxType) -> SandboxTransformRequest<'_> {
+fn test_request<'a>(
+    cwd: &'a PathUri,
+    permissions: &'a PermissionProfile,
+) -> SandboxTransformRequest<'a> {
     SandboxTransformRequest {
         command: SandboxCommand {
             program: "true".into(),
@@ -403,16 +402,76 @@ fn sandbox_transform_request(cwd: &PathUri, sandbox: SandboxType) -> SandboxTran
             managed_network: None,
             additional_permissions: None,
         },
-        permissions: &PermissionProfile::Disabled,
+        permissions,
         workspace_roots: None,
-        runtime_readable_paths: None,
-        selection: SandboxSelection::Explicit(sandbox),
+        selection: SandboxSelection::Explicit(SandboxType::None),
         network: Default::default(),
         sandbox_policy_cwd: cwd,
-        sandbox_exe: None,
+        executables: SandboxExecutables::Launcher(None),
         use_legacy_landlock: false,
         windows_sandbox_level: WindowsSandboxLevel::Disabled,
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn helper_rebinds_temporary_directory_and_workspace_grants() -> anyhow::Result<()> {
+    use FileSystemAccessMode::Read;
+    use FileSystemAccessMode::Write;
+
+    let directory = TempDir::new()?;
+    let cwd = PathUri::from_host_native_path(directory.path().canonicalize()?)?;
+    let operation = SandboxManager::for_file_system_helpers().operation;
+    for (workspace, scratch, access) in [
+        ("a", "one", Read),
+        ("a", "two", Read),
+        ("b", "two", Read),
+        ("b", "two", Write),
+        ("a", "three", Read),
+        ("b", "three", Read),
+    ] {
+        let workspace = cwd.join(workspace)?;
+        let scratch = cwd.join(scratch)?;
+        let special =
+            |value, access| FileSystemSandboxEntry::new(FileSystemPath::Special { value }, access);
+        let profile = |entries| {
+            PermissionProfile::from_runtime_permissions(
+                &FileSystemSandboxPolicy::restricted(entries),
+                NetworkSandboxPolicy::Restricted,
+            )
+        };
+        let permissions = profile(vec![
+            special(
+                FileSystemSpecialPath::project_roots(/*subpath*/ None),
+                access,
+            ),
+            special(FileSystemSpecialPath::Tmpdir, Read),
+        ]);
+        let mut request = test_request(&cwd, &permissions);
+        request.workspace_roots = Some(std::slice::from_ref(&workspace));
+        request.selection = SandboxSelection::Explicit(SandboxType::LinuxSeccomp);
+        request
+            .command
+            .env
+            .insert("TMPDIR".into(), scratch.inferred_native_path_string());
+        let resolved =
+            super::PreparedLaunchPolicy::resolve(permissions.clone(), &request, &operation, &[])?;
+        assert_eq!(
+            resolved.permissions,
+            profile(vec![
+                FileSystemSandboxEntry::new(workspace.into(), access),
+                FileSystemSandboxEntry::new(scratch.into(), Read),
+                special(FileSystemSpecialPath::Minimal, Read),
+            ])
+        );
+    }
+    let super::SandboxOperation::FileSystemHelper(cache) = operation else {
+        unreachable!()
+    };
+    // The two read policies and the write policy survive workspace switches.
+    // Changes to TMPDIR are applied after looking up the workspace rules.
+    assert_eq!(cache.lock().expect("policy cache").len(), 3);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -423,7 +482,8 @@ fn windows_token_filesystem_helper_is_unavailable_on_unix() {
         permissions: &PermissionProfile::read_only(),
         workspace_roots: Some(std::slice::from_ref(&cwd)),
         windows_sandbox_level: WindowsSandboxLevel::RestrictedToken,
-        ..sandbox_transform_request(&cwd, SandboxType::WindowsRestrictedToken)
+        selection: SandboxSelection::Explicit(SandboxType::WindowsRestrictedToken),
+        ..test_request(&cwd, &PermissionProfile::Disabled)
     };
 
     assert!(matches!(
@@ -440,81 +500,11 @@ fn transform_linux_seccomp_request(
     let cwd = PathUri::from_abs_path(&AbsolutePathBuf::current_dir().expect("current dir"));
     manager
         .transform(SandboxTransformRequest {
-            sandbox_exe: Some(codex_linux_sandbox_exe),
-            ..sandbox_transform_request(&cwd, SandboxType::LinuxSeccomp)
+            executables: SandboxExecutables::Launcher(Some(codex_linux_sandbox_exe)),
+            selection: SandboxSelection::Explicit(SandboxType::LinuxSeccomp),
+            ..test_request(&cwd, &PermissionProfile::Disabled)
         })
         .expect("transform")
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn wsl1_rejects_linux_bubblewrap_path() {
-    let restricted_policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
-        path: FileSystemPath::Special {
-            value: FileSystemSpecialPath::Root,
-        },
-        access: FileSystemAccessMode::Read,
-        missing_path_behavior: None,
-    }]);
-
-    assert!(matches!(
-        super::ensure_linux_bubblewrap_is_supported(
-            &restricted_policy,
-            /*use_legacy_landlock*/ false,
-            /*allow_network_for_proxy*/ false,
-            /*is_wsl1*/ true,
-        ),
-        Err(super::SandboxTransformError::Wsl1UnsupportedForBubblewrap)
-    ));
-    assert!(matches!(
-        super::ensure_linux_bubblewrap_is_supported(
-            &FileSystemSandboxPolicy::unrestricted(),
-            /*use_legacy_landlock*/ false,
-            /*allow_network_for_proxy*/ true,
-            /*is_wsl1*/ true,
-        ),
-        Err(super::SandboxTransformError::Wsl1UnsupportedForBubblewrap)
-    ));
-    assert!(matches!(
-        super::ensure_linux_bubblewrap_is_supported(
-            &FileSystemSandboxPolicy::unrestricted(),
-            /*use_legacy_landlock*/ true,
-            /*allow_network_for_proxy*/ true,
-            /*is_wsl1*/ true,
-        ),
-        Err(super::SandboxTransformError::Wsl1UnsupportedForBubblewrap)
-    ));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn wsl1_allows_non_bubblewrap_linux_paths() {
-    assert!(
-        super::ensure_linux_bubblewrap_is_supported(
-            &FileSystemSandboxPolicy::unrestricted(),
-            /*use_legacy_landlock*/ false,
-            /*allow_network_for_proxy*/ false,
-            /*is_wsl1*/ true,
-        )
-        .is_ok()
-    );
-
-    let restricted_policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
-        path: FileSystemPath::Special {
-            value: FileSystemSpecialPath::Root,
-        },
-        access: FileSystemAccessMode::Read,
-        missing_path_behavior: None,
-    }]);
-    assert!(
-        super::ensure_linux_bubblewrap_is_supported(
-            &restricted_policy,
-            /*use_legacy_landlock*/ true,
-            /*allow_network_for_proxy*/ false,
-            /*is_wsl1*/ true,
-        )
-        .is_ok()
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -563,7 +553,7 @@ async fn inherited_terminal_preserves_native_linux_helper_and_uses_its_dispatch_
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir()?;
-    let alias = OsStr::new(crate::landlock::CODEX_LINUX_SANDBOX_ARG0);
+    let alias = OsStr::new(crate::linux::CODEX_LINUX_SANDBOX_ARG0);
     let alias_path = dir.path().join(alias);
     for (helper, expected_arg0) in [
         (alias_path.clone(), alias_path.as_os_str()),
@@ -613,6 +603,137 @@ async fn inherited_terminal_preserves_native_linux_helper_and_uses_its_dispatch_
     Ok(())
 }
 
+#[tokio::test]
+async fn native_launch_preserves_borrowed_proxy_credentials() -> anyhow::Result<()> {
+    use codex_network_proxy::CREDENTIAL_BROKER_ACTIVE_ENV_KEY;
+    use codex_network_proxy::ManagedProxyRouting;
+    use codex_utils_path_uri::Platform;
+
+    let proxy = test_network_proxy(
+        ManagedProxyRouting::SharedIngress,
+        /*credential_masking*/ false,
+    )
+    .await?;
+    let handle = proxy.run().await?;
+    let dir = tempfile::tempdir()?;
+    let access_key = dir.path().join("access-key");
+    let secret_key = dir.path().join("secret-key");
+    std::fs::write(&access_key, "aws-test-access-key")?;
+    std::fs::write(&secret_key, "aws-test-secret-key")?;
+    let mut config = proxy.current_cfg().await?;
+    config.set_credential_broker_enabled(/*enabled*/ true);
+    config.mitm_hooks = serde_json::from_value(serde_json::json!([{
+        "host": "s3.amazonaws.com",
+        "match": {"schemes": ["https"], "ports": [443], "methods": ["GET"], "path_prefixes": ["/"]},
+        "actions": {"aws_sigv4": {
+            "placeholder_access_key_id": "A", "region": "us-east-1", "service": "s3",
+            "access_key_id": {"file": access_key}, "secret_access_key": {"file": secret_key}
+        }}
+    }]))?;
+    proxy
+        .replace_config_state(codex_network_proxy::ConfigState::new(
+            config,
+            Default::default(),
+            Platform::native(),
+        )?)
+        .await?;
+    let cwd = PathUri::from_abs_path(&AbsolutePathBuf::current_dir()?);
+    let environment_id = Some("native");
+    let token = format!("ghp_{}", "x".repeat(36));
+    let raw = HashMap::from([
+        ("GH_HOST".into(), "github.enterprise.example".into()),
+        ("GH_ENTERPRISE_TOKEN".into(), token.clone()),
+        (CREDENTIAL_BROKER_ACTIVE_ENV_KEY.into(), "1".into()),
+        (
+            "CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS".into(),
+            "[]".into(),
+        ),
+    ]);
+    let prepared = proxy.prepare_for_optional_environment(raw.clone(), environment_id)?;
+    assert_ne!(prepared.env["GH_ENTERPRISE_TOKEN"], token);
+    assert_eq!(prepared.env["AWS_ACCESS_KEY_ID"], "A");
+
+    let mut stale = prepared.env.clone();
+    stale.insert("GH_HOST".into(), "https://bad.example/path".into());
+    stale.insert(
+        "CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS".into(),
+        "[]".into(),
+    );
+    let mut powershell = prepared.env.clone();
+    proxy.restore_and_disable_brokered_credentials(&mut powershell, &mut []);
+    assert!(!powershell.contains_key(CREDENTIAL_BROKER_ACTIVE_ENV_KEY));
+    assert_eq!(powershell["GH_ENTERPRISE_TOKEN"], token);
+    assert_eq!(powershell["AWS_ACCESS_KEY_ID"], "A");
+
+    let context = Some(prepared.sandbox_context);
+    for (env, context, expected) in [
+        (&raw, None, &prepared.env),
+        (&stale, context.clone(), &stale),
+        (&powershell, context, &powershell),
+    ] {
+        let request = SandboxManager::new()
+            .transform(SandboxTransformRequest {
+                command: SandboxCommand {
+                    program: "echo".into(),
+                    args: vec![],
+                    cwd: cwd.clone(),
+                    env: env.clone(),
+                    managed_network: context,
+                    additional_permissions: None,
+                },
+                network: SandboxNetwork::new(
+                    /*enforce_managed_network*/ false,
+                    Some(&proxy),
+                    environment_id,
+                ),
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
+                ..test_request(&cwd, &PermissionProfile::Disabled)
+            })?
+            .into_command_request()?;
+        assert!(request.network.is_some());
+        assert_eq!(request.network_environment_id.as_deref(), environment_id);
+        assert_eq!(&request.env, expected);
+    }
+    #[cfg(unix)]
+    {
+        // The proxy masks the credential embedded in TMPDIR before Linux binds its write grant.
+        let raw_tmp = std::path::Path::new("/codex-snapshot-proxy-test").join(&token);
+        let permissions = PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Tmpdir,
+                },
+                FileSystemAccessMode::Write,
+            )]),
+            NetworkSandboxPolicy::Restricted,
+        );
+        let mut request = test_request(&cwd, &permissions);
+        request.command.env = raw;
+        request.selection = SandboxSelection::Explicit(SandboxType::LinuxSeccomp);
+        request.network = SandboxNetwork::new(
+            /*enforce_managed_network*/ false,
+            Some(&proxy),
+            environment_id,
+        );
+        request.executables =
+            SandboxExecutables::Launcher(Some(std::path::Path::new("codex-linux-sandbox")));
+        request
+            .command
+            .env
+            .insert("TMPDIR".into(), raw_tmp.display().to_string());
+        let launch = SandboxManager::new()
+            .transform(request)?
+            .into_command_request()?;
+        let masked_tmp = std::path::Path::new(&launch.env["TMPDIR"]);
+        assert_ne!(masked_tmp, raw_tmp);
+        let fs = launch.permission_profile.file_system_sandbox_policy();
+        let cwd = cwd.to_abs_path()?;
+        assert!(fs.can_write_local_path_with_cwd(masked_tmp, &cwd));
+        assert!(!fs.can_write_local_path_with_cwd(&raw_tmp, &cwd));
+    }
+    handle.shutdown().await
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn linux_helper_uses_effective_managed_policy() -> anyhow::Result<()> {
@@ -623,16 +744,14 @@ async fn linux_helper_uses_effective_managed_policy() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-async fn check_linux_managed_policy(transparent_tcp: bool) -> anyhow::Result<()> {
+async fn proxy_allowing_all_unix_sockets() -> anyhow::Result<codex_network_proxy::NetworkProxy> {
     use codex_network_proxy::ConfigReloader;
     use codex_network_proxy::ConfigReloaderFuture;
     use codex_network_proxy::ConfigState;
-    use codex_network_proxy::ManagedNetworkSandboxContext;
     use codex_network_proxy::NetworkProxy;
     use codex_network_proxy::NetworkProxyConfig;
     use codex_network_proxy::NetworkProxyConstraints;
     use codex_network_proxy::NetworkProxyState;
-    use codex_network_proxy::build_config_state;
     use std::sync::Arc;
 
     struct TestConfigReloader;
@@ -650,7 +769,7 @@ async fn check_linux_managed_policy(transparent_tcp: bool) -> anyhow::Result<()>
         }
     }
 
-    let state = build_config_state(
+    let state = ConfigState::new(
         NetworkProxyConfig {
             enabled: true,
             dangerously_allow_all_unix_sockets: Some(true),
@@ -659,17 +778,93 @@ async fn check_linux_managed_policy(transparent_tcp: bool) -> anyhow::Result<()>
         NetworkProxyConstraints::default(),
         codex_utils_path_uri::Platform::native(),
     )?;
-    let network = NetworkProxy::builder()
+    NetworkProxy::builder()
         .state(Arc::new(NetworkProxyState::with_reloader(
             state,
             Arc::new(TestConfigReloader),
         )))
-        .managed_by_codex(/*managed_by_codex*/ false)
-        .build()
-        .await?;
+        .build_standalone()
+        .await
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_uses_prepared_route_over_live_proxy() -> anyhow::Result<()> {
+    use codex_network_proxy::ManagedNetworkSandboxContext;
+    use std::net::TcpListener;
+    use std::os::unix::net::UnixListener;
+
+    let proxy = proxy_allowing_all_unix_sockets().await?;
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let cwd = AbsolutePathBuf::from_absolute_path(canonicalize(dir.path())?)?;
+    let allowed = cwd.join("allowed.sock");
+    let unrelated = cwd.join("unrelated.sock");
+    let _allowed_listener = UnixListener::bind(&allowed)?;
+    let _unrelated_listener = UnixListener::bind(&unrelated)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    let route = ManagedNetworkSandboxContext {
+        loopback_ports: vec![port],
+        allow_unix_sockets: vec![allowed.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let probe = r#"
+import socket, sys
+try:
+    socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+except PermissionError:
+    pass
+else:
+    raise AssertionError("unrelated Unix socket was reachable")
+socket.socket(socket.AF_UNIX).connect(sys.argv[2])
+socket.create_connection(("127.0.0.1", int(sys.argv[3]))).close()
+"#;
+    let cwd = PathUri::from_abs_path(&cwd);
+    let launch = SandboxManager::new().transform(SandboxTransformRequest {
+        command: SandboxCommand {
+            program: "/usr/bin/python3".into(),
+            args: vec![
+                "-c".into(),
+                probe.into(),
+                unrelated.to_string_lossy().into_owned(),
+                allowed.to_string_lossy().into_owned(),
+                port.to_string(),
+            ],
+            cwd: cwd.clone(),
+            env: HashMap::new(),
+            managed_network: Some(route.into()),
+            additional_permissions: None,
+        },
+        permissions: &PermissionProfile::read_only(),
+        workspace_roots: Some(&[]),
+        selection: SandboxSelection::Explicit(SandboxType::MacosSeatbelt),
+        network: SandboxNetwork::new(
+            /*enforce_managed_network*/ true,
+            Some(&proxy),
+            /*environment_id*/ None,
+        ),
+        sandbox_policy_cwd: &cwd,
+        executables: SandboxExecutables::Launcher(None),
+        use_legacy_landlock: false,
+        windows_sandbox_level: WindowsSandboxLevel::Disabled,
+    })?;
+    let output = launch.into_direct_command()?.output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn check_linux_managed_policy(transparent_tcp: bool) -> anyhow::Result<()> {
+    use codex_network_proxy::ManagedNetworkSandboxContext;
+
+    let network = proxy_allowing_all_unix_sockets().await?;
     let prepared =
         network.prepare_for_optional_environment(HashMap::new(), /*environment_id*/ None)?;
-    let allow_all = prepared.sandbox_context;
+    let allow_all = prepared.sandbox_context.portable;
     let path_only = ManagedNetworkSandboxContext {
         allow_unix_sockets: vec!["/tmp/daemon.sock".to_string()],
         ..Default::default()
@@ -722,12 +917,11 @@ async fn check_linux_managed_policy(transparent_tcp: bool) -> anyhow::Result<()>
                 args: Vec::new(),
                 cwd: cwd_uri.clone(),
                 env: HashMap::new(),
-                managed_network: context,
+                managed_network: context.map(Into::into),
                 additional_permissions: None,
             },
             permissions: &PermissionProfile::Disabled,
             workspace_roots: None,
-            runtime_readable_paths: None,
             selection: SandboxSelection::Explicit(SandboxType::LinuxSeccomp),
             network: SandboxNetwork::new(
                 enforce_managed_network,
@@ -735,7 +929,9 @@ async fn check_linux_managed_policy(transparent_tcp: bool) -> anyhow::Result<()>
                 /*environment_id*/ None,
             ),
             sandbox_policy_cwd: &cwd_uri,
-            sandbox_exe: Some(std::path::Path::new("/tmp/codex-linux-sandbox")),
+            executables: SandboxExecutables::Launcher(Some(std::path::Path::new(
+                "/tmp/codex-linux-sandbox",
+            ))),
             use_legacy_landlock: false,
             windows_sandbox_level: WindowsSandboxLevel::Disabled,
         })?;
@@ -754,6 +950,148 @@ async fn check_linux_managed_policy(transparent_tcp: bool) -> anyhow::Result<()>
     }
 
     Ok(())
+}
+
+async fn test_network_proxy(
+    managed_proxy_routing: codex_network_proxy::ManagedProxyRouting,
+    credential_masking: bool,
+) -> anyhow::Result<codex_network_proxy::NetworkProxy> {
+    use codex_network_proxy::NetworkProxy;
+    use codex_network_proxy::NetworkProxyConfig;
+    use codex_network_proxy::NetworkProxyState;
+    use codex_network_proxy::RemoteNetworkProxyConfig;
+    use codex_network_proxy::RemoteNetworkProxyLaunchConfig;
+    use codex_utils_path_uri::Platform;
+
+    let mut config = RemoteNetworkProxyConfig::from_effective_config(&NetworkProxyConfig {
+        enabled: true,
+        enable_socks5: false,
+        ..Default::default()
+    })?;
+    if credential_masking {
+        config.enable_credential_masking(Default::default());
+    }
+    let state = NetworkProxyState::from_remote_launch_config(
+        RemoteNetworkProxyLaunchConfig::new(config),
+        Platform::native(),
+        &Default::default(),
+        &HashMap::new(),
+    )?;
+    NetworkProxy::builder()
+        .state(state.into())
+        .managed_proxy_routing(managed_proxy_routing)
+        .build()
+        .await
+}
+
+#[test]
+fn borrowed_proxy_prepares_matching_child_and_sandbox_routes() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--ignored", "borrowed_proxy_child"])
+        .env("CODEX_HOME", home.path())
+        .status()?;
+    assert!(status.success() && home.path().join("proxy").is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run with an isolated CODEX_HOME by borrowed_proxy_prepares_matching_child_and_sandbox_routes"]
+async fn borrowed_proxy_child() -> anyhow::Result<()> {
+    use codex_network_proxy::ManagedNetworkSandboxContext;
+    use codex_network_proxy::ManagedProxyRouting;
+    use codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY;
+    use std::path::Path;
+    let proxy = test_network_proxy(
+        ManagedProxyRouting::DedicatedListeners,
+        /*credential_masking*/ true,
+    )
+    .await?;
+    let owner = proxy.run().await?;
+    let scoped = proxy.for_execution(
+        "env",
+        "call",
+        "token".into(),
+        /*environment_policy*/ None,
+        /*fallback_policy_decider*/ None,
+    )?;
+    let cwd = PathUri::from_abs_path(&AbsolutePathBuf::current_dir()?);
+    let prepare = |env| scoped.prepare_for_optional_environment(env, Some("env"));
+    let active =
+        AbsolutePathBuf::from_absolute_path(&prepare(HashMap::new())?.env["CURL_CA_BUNDLE"])?;
+    let external = active.parent().unwrap().join("external");
+    std::fs::create_dir_all(&external)?;
+    let inherited = external.join(active.file_name().unwrap());
+    std::fs::copy(&active, &inherited)?;
+    let permissions = PermissionProfile::from_runtime_permissions(
+        &FileSystemSandboxPolicy::restricted(Vec::new()),
+        NetworkSandboxPolicy::Restricted,
+    );
+    let env = HashMap::from([(
+        "CODEX_CA_CERTIFICATE".into(),
+        inherited.display().to_string(),
+    )]);
+    let transform = |env, route| -> anyhow::Result<_> {
+        let mut request = test_request(&cwd, &permissions);
+        request.command.env = env;
+        request.command.managed_network = route;
+        request.selection = SandboxSelection::Explicit(SandboxType::LinuxSeccomp);
+        request.executables = SandboxExecutables::Launcher(Some(Path::new("codex-linux-sandbox")));
+        request.network = SandboxNetwork::new(
+            /*enforce_managed_network*/ true,
+            Some(&scoped),
+            Some("env"),
+        );
+        Ok(SandboxManager::new()
+            .transform(request)?
+            .into_command_request()?)
+    };
+    let request = transform(env.clone(), None)?;
+    assert_eq!(
+        request.env["CODEX_CA_CERTIFICATE"],
+        inherited.display().to_string()
+    );
+    assert_eq!(Path::new(&request.env["CURL_CA_BUNDLE"]), active.as_path());
+    let policy = request.permission_profile.file_system_sandbox_policy();
+    let roots = policy.get_readable_roots_with_cwd(&cwd.to_abs_path()?);
+    assert_eq!(roots, [active]);
+    let addr: std::net::SocketAddr = request.env["HTTP_PROXY"]
+        .strip_prefix("http://")
+        .expect("managed HTTP proxy")
+        .parse()?;
+    assert_ne!(
+        addr,
+        proxy.local_runtime().unwrap().http_addr(),
+        "must use the execution's listener"
+    );
+    assert_eq!(request.env[PROXY_ATTRIBUTION_TOKEN_ENV_KEY], "token");
+    let route = request
+        .command
+        .windows(2)
+        .find(|args| args[0] == "--managed-network")
+        .expect("sandbox must use the child's route");
+    let context: ManagedNetworkSandboxContext = serde_json::from_str(&route[1])?;
+    assert_eq!(context.loopback_ports, [addr.port()]);
+
+    let prepared = prepare(env.clone())?;
+    let mut config = proxy.current_cfg().await?;
+    config.set_credential_broker_enabled(/*enabled*/ false);
+    config.mitm = false;
+    proxy
+        .replace_config_state(codex_network_proxy::ConfigState::new(
+            config,
+            Default::default(),
+            codex_utils_path_uri::Platform::native(),
+        )?)
+        .await?;
+    let without_ca = transform(env, None)?;
+    assert_eq!(without_ca.permission_profile, permissions);
+
+    let frozen = transform(prepared.env, Some(prepared.sandbox_context))?;
+    assert_eq!(frozen.env, request.env);
+    assert_eq!(frozen.command, request.command);
+    assert_eq!(frozen.permission_profile, request.permission_profile);
+    owner.shutdown().await
 }
 
 #[cfg(target_os = "windows")]
@@ -854,16 +1192,20 @@ fn windows_file_system_wrapper_materializes_inner_helper() {
         ]),
         NetworkSandboxPolicy::Restricted,
     );
+    let request = SandboxTransformRequest {
+        workspace_roots: Some(std::slice::from_ref(&cwd_uri)),
+        ..test_request(&cwd_uri, &permissions)
+    };
     let policy = super::PreparedLaunchPolicy::resolve(
-        permissions,
-        &cwd_uri,
-        Some(std::slice::from_ref(&cwd_uri)),
+        permissions.clone(),
+        &request,
+        &SandboxManager::for_file_system_helpers().operation,
         &[],
-        &super::SandboxOperation::FileSystemHelper,
     )
     .expect("resolve helper policy");
     let mut exec_request = super::SandboxExecRequest {
         native_program: None,
+        attached_fds: Vec::new(),
         sandbox_override: super::SandboxOverride::NoOverride,
         command: vec![
             configured_helper.display().to_string(),
@@ -940,6 +1282,56 @@ fn windows_file_system_wrapper_materializes_inner_helper() {
     assert!(materialized_helper.exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn restricted_token_uses_only_the_supplied_workspace_roots() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = AbsolutePathBuf::from_absolute_path(dunce::canonicalize(temp.path())?)?;
+    let writable = base.join("writable");
+    let roots: &[PathUri] = &[PathUri::from_abs_path(&writable)];
+    let read_only = base.join("read-only-cwd");
+    let permissions = PermissionProfile::workspace_write_with(
+        &[],
+        NetworkSandboxPolicy::Restricted,
+        /*exclude_tmpdir_env_var*/ true,
+        /*exclude_slash_tmp*/ true,
+    );
+
+    let manager = SandboxManager::new()
+        .with_windows_token_session(crate::WindowsSandboxProxySettingsMode::Preserve);
+    for (cwd, roots) in [
+        (writable.join("subdir"), roots),
+        (read_only.clone(), roots),
+        (read_only, &[]),
+    ] {
+        std::fs::create_dir_all(&cwd)?;
+        let cwd_uri = PathUri::from_abs_path(&cwd);
+        let wrapped = manager.transform(SandboxTransformRequest {
+            workspace_roots: Some(roots),
+            selection: SandboxSelection::Explicit(SandboxType::WindowsRestrictedToken),
+            windows_sandbox_level: WindowsSandboxLevel::RestrictedToken,
+            ..test_request(&cwd_uri, &permissions)
+        })?;
+        let session = wrapped.windows_session.expect("restricted-token session");
+        let writable_roots = wrapped
+            .request
+            .permission_profile
+            .file_system_sandbox_policy()
+            .get_writable_roots_with_cwd(&cwd)
+            .into_iter()
+            .map(|root| root.root)
+            .collect::<Vec<_>>();
+        let expected_roots = if roots.is_empty() {
+            &[]
+        } else {
+            std::slice::from_ref(&writable)
+        };
+        assert_eq!(writable_roots, expected_roots);
+        assert_eq!(session.workspace_roots, expected_roots);
+    }
+    Ok(())
+}
+
 #[test]
 fn restricted_token_preserves_read_only_carveouts_at_a_volume_root() -> anyhow::Result<()> {
     let cwd = AbsolutePathBuf::current_dir()?;
@@ -966,5 +1358,268 @@ fn restricted_token_preserves_read_only_carveouts_at_a_volume_root() -> anyhow::
     .expect("prepare volume-root workspace")
     .expect("read-only child");
     assert_eq!(overrides.additional_deny_write_paths, [read_only]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_snapshot_environment_cannot_move_a_tmpdir_grant_or_a_home_denial() -> anyhow::Result<()> {
+    use FileSystemAccessMode::Read;
+    use FileSystemAccessMode::Write;
+    use codex_protocol::permissions::FileSystemSandboxPolicyContext;
+    use codex_protocol::permissions::ReadDenyMatcher;
+
+    let dir = tempfile::tempdir()?;
+    let home = PathUri::from_host_native_path(dir.path().canonicalize()?)?;
+    let physical = home.join("real/[project]")?;
+    let cwd = home.join("[alias]")?;
+    let original = physical.join("C:/tmp[1]")?;
+    let backslash = physical.join(r"C:\scratch")?;
+    std::fs::create_dir_all(original.to_abs_path()?)?;
+    std::os::unix::fs::symlink(physical.to_abs_path()?, cwd.to_abs_path()?)?;
+    let redirected = home.join("[project]/C:/tmp[1]")?;
+    let permissions = PermissionProfile::from_runtime_permissions(
+        &FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Root,
+                },
+                Read,
+            ),
+            FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Tmpdir,
+                },
+                Write,
+            ),
+            FileSystemSandboxEntry::new(cwd.join(".git")?.into(), Read),
+            FileSystemSandboxEntry::new(
+                FileSystemPath::GlobPattern {
+                    pattern: "~/private/*.env".into(),
+                },
+                FileSystemAccessMode::Deny,
+            ),
+        ]),
+        NetworkSandboxPolicy::Restricted,
+    );
+    let prepare = |permissions: &PermissionProfile,
+                   launch_home: &str,
+                   tmpdir: Option<&str>,
+                   use_legacy_landlock: bool| {
+        let mut env = HashMap::from([("HOME".into(), launch_home.into())]);
+        if let Some(tmpdir) = tmpdir {
+            env.insert("TMPDIR".into(), tmpdir.into());
+        }
+        let mut request = test_request(&cwd, permissions);
+        request.command.program = "sh".into();
+        request.command.args = vec!["-lc".into(), "pwd".into()];
+        request.command.env = env;
+        request.selection = SandboxSelection::Explicit(SandboxType::LinuxSeccomp);
+        request.executables =
+            SandboxExecutables::Launcher(Some(std::path::Path::new("codex-linux-sandbox")));
+        request.use_legacy_landlock = use_legacy_landlock;
+        SandboxManager::new().transform(request)
+    };
+    assert!(matches!(
+        prepare(
+            &permissions,
+            &physical.inferred_native_path_string(),
+            None,
+            /*use_legacy_landlock*/ false
+        ),
+        Err(super::SandboxTransformError::InvalidPolicy(_))
+    ));
+    let absolute = original.inferred_native_path_string();
+    let absolute_home: &str = &home.inferred_native_path_string();
+    // A symbolic tmpdir grant cannot authorize legacy workspace-write access to the cwd.
+    let cwd_tmpdir = cwd.inferred_native_path_string();
+    assert!(matches!(
+        prepare(&permissions, absolute_home, Some(&cwd_tmpdir), /*use_legacy_landlock*/ true),
+        Err(super::SandboxTransformError::InvalidPolicy(err)) if err.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    let from_parent = "../[project]/C:/tmp[1]";
+    let from_home = "~//real/[project]/C:/tmp[1]/.";
+    for (launch_home, tmpdir, target, original_access) in [
+        (absolute_home, Some(from_parent), &original, Write),
+        (absolute_home, Some("C:/tmp[1]"), &original, Write),
+        (absolute_home, Some(r"C:\scratch"), &backslash, Write),
+        (absolute_home, Some(from_home), &original, Write),
+        (absolute_home, Some(absolute.as_str()), &original, Write),
+        (absolute_home, Some(""), &original, Read),
+        (absolute_home, None, &original, Read),
+        ("..", Some("~/[project]/C:/tmp[1]"), &original, Write),
+    ] {
+        let mut wrapped = prepare(
+            &permissions,
+            launch_home,
+            tmpdir,
+            /*use_legacy_landlock*/ false,
+        )?;
+        let shell = ["sh".into(), "-lc".into(), "pwd".into()];
+        let (_, _, env) = wrapped
+            .shell_snapshot_replay_mut(&shell)
+            .expect("snapshot invocation");
+        for name in ["TMPDIR", "HOME"] {
+            env.insert(name.into(), redirected.inferred_native_path_string());
+        }
+
+        // Interpret the policy sent to the Linux helper with the *replay* environment.
+        let request = wrapped.into_command_request()?;
+        let json = request
+            .command
+            .windows(2)
+            .find(|pair| pair[0] == "--permission-profile")
+            .expect("Linux permission profile");
+        let wire: serde_json::Value = serde_json::from_str(&json[1])?;
+        assert_eq!(
+            wire.get("ambient_tmpdir"),
+            (original_access == Write)
+                .then(|| serde_json::Value::String(target.inferred_native_path_string()))
+                .as_ref(),
+        );
+        let profile: PermissionProfile = serde_json::from_value(wire)?;
+        let policy = profile.file_system_sandbox_policy();
+        let replay = |name: &str| PathUri::from_host_native_path(&request.env[name]);
+        let context = FileSystemSandboxPolicyContext {
+            cwd: &cwd,
+            workspace_roots: &[],
+            user_home_dir: Some(&replay("HOME")?),
+            temporary_directories: Some(&[replay("TMPDIR")?]),
+        };
+        assert_eq!(policy.resolve_access(&redirected, &context), Read);
+        assert_eq!(
+            policy.resolve_access(&target.join("capture-output")?, &context),
+            original_access
+        );
+        let deny = ReadDenyMatcher::from_context(&policy, &context).expect("home denial");
+        assert!(deny.is_read_denied_uri(&home.join("private/token.env")?, &context));
+        assert!(!deny.is_read_denied_uri(&redirected.join("private/token.env")?, &context));
+    }
+    let special =
+        |value, access| FileSystemSandboxEntry::new(FileSystemPath::Special { value }, access);
+    for (tmpdir, access) in [
+        ("", FileSystemAccessMode::Deny),
+        ("/", Read),
+        ("C:/tmp[1]", FileSystemAccessMode::Deny),
+    ] {
+        let permissions = PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::restricted(vec![
+                special(FileSystemSpecialPath::Root, Write),
+                special(FileSystemSpecialPath::Tmpdir, access),
+            ]),
+            NetworkSandboxPolicy::Enabled,
+        );
+        let prepared = prepare(
+            &permissions,
+            absolute_home,
+            Some(tmpdir),
+            /*use_legacy_landlock*/ false,
+        )?;
+        let argv = prepared.request.command;
+        let profile = argv
+            .windows(2)
+            .find(|pair| pair[0] == "--permission-profile")
+            .unwrap();
+        let profile: PermissionProfile = serde_json::from_str(&profile[1])?;
+        let file_system = profile.file_system_sandbox_policy();
+        assert_eq!(
+            (
+                file_system.has_full_disk_read_access(),
+                file_system.has_full_disk_write_access()
+            ),
+            (access.can_read(), false)
+        );
+    }
+    // A directory-form URI cannot round-trip through the legacy helper wire.
+    let alias = PathUri::parse(&format!("{original}/"))?;
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        special(FileSystemSpecialPath::Tmpdir, Write),
+        FileSystemSandboxEntry::new(alias.into(), Write),
+    ]);
+    let profile =
+        PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Enabled);
+    let invalid = prepare(
+        &profile,
+        absolute_home,
+        Some(&absolute),
+        /*use_legacy_landlock*/ false,
+    );
+    assert!(matches!(
+        invalid,
+        Err(super::SandboxTransformError::InvalidPolicy(_))
+    ));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn self_helper_tracks_gate_changes_after_unlink_without_switching_external_launchers()
+-> anyhow::Result<()> {
+    use std::cell::Cell;
+    use std::os::fd::AsRawFd;
+
+    let package = tempfile::tempdir()?;
+    let exe = package.path().join("codex");
+    let alias = package.path().join("codex-linux-sandbox");
+    let path = package.path().join("bwrap");
+    std::fs::write(&path, "A")?;
+    let file = std::fs::File::open(&path)?;
+    let fd = file.as_raw_fd();
+    let baseline = |path: &std::path::Path| {
+        transform_linux_seccomp_request(path, SandboxManager::new()).request
+    };
+    let alias_request = baseline(&alias);
+    let exe_request = baseline(&exe);
+    let external = package.path().join("external/codex-linux-sandbox");
+    let external_request = baseline(&external);
+    let (sealed, attempts) = std::sync::mpsc::channel();
+    let mut file = Some(file);
+    let mut attempt = 0;
+    crate::linux::register_self_helper(exe, Some(alias), move || {
+        sealed.send(()).unwrap();
+        attempt += 1;
+        if attempt == 1 {
+            return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        Ok(file.take())
+    });
+    std::fs::remove_file(&path)?;
+    std::fs::write(&path, "B")?;
+    let enabled = Cell::new(false);
+    let prepare = |original: &super::SandboxExecRequest| {
+        let mut request = original.clone();
+        crate::linux::pinned::prepare(original.command[0].as_ref(), &mut request, || enabled.get());
+        request
+    };
+    let original = prepare(&alias_request);
+    assert_eq!(original.attached_fds, Vec::<i32>::new());
+    enabled.set(true);
+    assert_eq!(
+        prepare(&external_request).command[0],
+        external.to_string_lossy()
+    );
+    assert_eq!(
+        attempts.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
+    let retry = prepare(&alias_request);
+    assert_eq!(retry.command[0], "/proc/self/exe");
+    assert_eq!(retry.attached_fds, Vec::<i32>::new());
+    for base in [&alias_request, &exe_request] {
+        let request = prepare(base);
+        assert_eq!(request.command[0], "/proc/self/exe");
+        assert_eq!(request.attached_fds, [fd]);
+    }
+    assert_eq!(attempts.try_iter().count(), 2);
+    let fd_path = format!("/proc/self/fd/{fd}");
+    assert_eq!(std::fs::read_to_string(&fd_path)?, "A");
+    assert!(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "test ! -e \"$1\"", "sh", &fd_path])
+            .status()?
+            .success()
+    );
+    enabled.set(false);
+    assert_eq!(prepare(&alias_request).command, original.command);
     Ok(())
 }

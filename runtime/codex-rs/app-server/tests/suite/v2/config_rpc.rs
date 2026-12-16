@@ -253,6 +253,28 @@ chatgpt_base_url = "https://managed.example/backend-api/"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_requirements_read_reports_effective_allow_local() -> Result<()> {
+    for (toml, expected) in [
+        ("allow_local = false", false),
+        ("allow_local = true", true),
+        ("allow_remote_control = false", true),
+    ] {
+        let codex_home = TempDir::new()?;
+        std::fs::write(codex_home.path().join("requirements.toml"), toml)?;
+        let mut server = TestAppServer::builder()
+            .with_codex_home(codex_home.path())
+            .without_auto_env()
+            .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+            .await?;
+        let id = server.send_config_requirements_read_request().await?;
+        let response: serde_json::Value =
+            timeout(DEFAULT_READ_TIMEOUT, server.read_response(id)).await??;
+        assert_eq!(response["requirements"]["allowLocal"], json!(expected));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_requirements_read_includes_remote_control_and_managed_hooks() -> Result<()> {
     let codex_home = TempDir::new()?;
     std::fs::write(
@@ -261,20 +283,26 @@ async fn config_requirements_read_includes_remote_control_and_managed_hooks() ->
 
 [hooks]
 
-[[hooks.SessionStart]]
+[[hooks.PreToolUse]]
+matcher = "config-read-fixture"
 
-[[hooks.SessionStart.hooks]]
+[[hooks.PreToolUse.hooks]]
 type = "command"
 command = "echo managed"
+includeWorkspaceRoots = true
 additionalContextLimit = 4096
+onFailure = "block"
 
-[[hooks.SessionStart.hooks]]
+[[hooks.PreToolUse.hooks]]
 type = "mcp_tool"
 server = "security"
 tool = "scan"
 input = { path = "${tool_input.file_path}", metadata = { enabled = true, retries = 2 } }
 timeout = 30
 statusMessage = "Scanning file"
+includeWorkspaceRoots = true
+additionalContextLimit = 8000
+onFailure = "continue"
 "#,
     )?;
     let mut mcp = TestAppServer::builder()
@@ -294,7 +322,10 @@ statusMessage = "Scanning file"
         requirements
             .hooks
             .expect("managed hooks should be returned")
-            .session_start[0]
+            .pre_tool_use
+            .into_iter()
+            .find(|group| group.matcher.as_deref() == Some("config-read-fixture"))
+            .expect("fixture hook group should be returned")
             .hooks,
         vec![
             ConfiguredHookHandler::Command {
@@ -303,6 +334,8 @@ statusMessage = "Scanning file"
                 timeout_sec: None,
                 r#async: false,
                 status_message: None,
+                on_failure: Some(codex_app_server_protocol::ConfiguredHookFailurePolicy::Block),
+                include_workspace_roots: true,
                 additional_context_limit: Some(4_096),
             },
             ConfiguredHookHandler::McpTool {
@@ -314,6 +347,9 @@ statusMessage = "Scanning file"
                 }))?,
                 timeout_sec: Some(30),
                 status_message: Some("Scanning file".to_string()),
+                on_failure: Some(codex_app_server_protocol::ConfiguredHookFailurePolicy::Continue),
+                include_workspace_roots: true,
+                additional_context_limit: Some(8_000),
             },
         ]
     );
@@ -1416,6 +1452,7 @@ omit_tools_from = ["deferred"]
 approvals_reviewer = "user"
 destructive_enabled = false
 default_tools_approval_mode = "prompt"
+tools.list.approvals_reviewer = "auto_review"
 
 [apps.app1.links.link_work]
 approvals_reviewer = "auto_review"
@@ -1463,6 +1500,10 @@ enabled = false
         response["config"]["apps"]["app_with_empty_links"].get("links"),
         Some(&json!({})),
     );
+    assert_eq!(
+        response["config"]["apps"]["app1"]["tools"]["list"].get("approvals_reviewer"),
+        Some(&json!("auto_review")),
+    );
     let ConfigReadResponse {
         config,
         origins,
@@ -1490,7 +1531,9 @@ enabled = false
                         open_world_enabled: None,
                         default_tools_approval_mode: Some(AppToolApproval::Prompt),
                         default_tools_enabled: None,
-                        tools: Some(serde_json::from_value(json!({"list": {"enabled": false}}))?),
+                        tools: Some(serde_json::from_value(json!({
+                            "list": {"enabled": false, "approvals_reviewer": "auto_review"}
+                        }))?),
                         links: Some(AppLinksConfig {
                             links: std::collections::HashMap::from([
                                 (
@@ -1897,14 +1940,20 @@ writable_roots = [{}]
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_value_write_replaces_value() -> Result<()> {
+async fn config_value_write_replaces_value_despite_stale_daemon_update_setting() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let codex_home = temp_dir.path().canonicalize()?;
     write_config(
         &temp_dir,
         r#"
 model = "gpt-old"
+[features]
+daemon_updates = true
 "#,
+    )?;
+    std::fs::write(
+        codex_home.join("requirements.toml"),
+        "[features]\ndaemon_updates = false\n",
     )?;
 
     let mut mcp = TestAppServer::builder()
@@ -2956,4 +3005,92 @@ fn assert_config_layers(
         }
     );
     assert!(matches!(system.name, ConfigLayerSource::System { .. }));
+}
+
+#[test_case::test_case(false, true; "stale local false")]
+#[test_case::test_case(true, true; "matching required true")]
+#[test_case::test_case(false, false; "matching required false")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_update_policy_model_write(local: bool, required: bool) -> Result<()> {
+    let home = TempDir::new()?;
+    write_config(&home, &format!("[features]\nin_app_updates = {local}\n"))?;
+    std::fs::write(
+        home.path().join("requirements.toml"),
+        format!("[features]\nin_app_updates = {required}\n"),
+    )?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    // Matches getModelConfigWriteParams without a legacy profile selector.
+    let id = server
+        .send_config_batch_write_request(ConfigBatchWriteParams {
+            edits: vec![
+                ConfigEdit {
+                    key_path: "model".to_string(),
+                    value: json!("gpt-new"),
+                    merge_strategy: MergeStrategy::Upsert,
+                },
+                ConfigEdit {
+                    key_path: "model_reasoning_effort".to_string(),
+                    value: json!("medium"),
+                    merge_strategy: MergeStrategy::Upsert,
+                },
+            ],
+            file_path: None,
+            expected_version: None,
+            reload_user_config: true,
+        })
+        .await?;
+    let written: ConfigWriteResponse =
+        timeout(DEFAULT_READ_TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(written.status, WriteStatus::Ok);
+
+    let config_path = home.path().join("config.toml");
+    let persisted_before_control = std::fs::read(&config_path)?;
+    let persisted: toml::Value = toml::from_str(std::str::from_utf8(&persisted_before_control)?)?;
+    assert_eq!(persisted["model"].as_str(), Some("gpt-new"));
+    assert_eq!(persisted["model_reasoning_effort"].as_str(), Some("medium"));
+
+    // Explicitly requesting the conflicting value must still fail, including
+    // when that same value was already present in the stale fixture.
+    let id = server
+        .send_config_value_write_request(ConfigValueWriteParams {
+            key_path: "features.in_app_updates".to_string(),
+            value: json!(!required),
+            merge_strategy: MergeStrategy::Replace,
+            file_path: None,
+            expected_version: None,
+        })
+        .await?;
+    let denied: JSONRPCError = timeout(
+        DEFAULT_READ_TIMEOUT,
+        server.read_stream_until_error_message(RequestId::Integer(id)),
+    )
+    .await??;
+    let code = denied
+        .error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("config_write_error_code"))
+        .and_then(|value| value.as_str());
+    assert!(matches!(
+        code,
+        Some("configRequirementReadonly" | "configValidationError")
+    ));
+    assert_eq!(std::fs::read(&config_path)?, persisted_before_control);
+
+    let id = server.send_config_requirements_read_request().await?;
+    let policy: ConfigRequirementsReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(
+        policy
+            .requirements
+            .and_then(|requirements| requirements.feature_requirements)
+            .and_then(|features| features.get("in_app_updates").copied()),
+        Some(required),
+    );
+    Ok(())
 }

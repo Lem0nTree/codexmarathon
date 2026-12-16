@@ -7,25 +7,52 @@
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::app_event::ThreadTitleDestination;
+use crate::backend_id::BackendId;
+use crate::backend_id::ThreadKey;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::TurnInterruptParams;
 use codex_app_server_protocol::TurnInterruptResponse;
-use codex_app_server_protocol::WarningNotification;
+use codex_utils_path_uri::PathUri;
 
 // Leave time for side-thread cleanup and unsubscribe inside the two-second exit budget.
 const REALTIME_STOP_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 1);
 
 impl App {
-    pub(super) fn displayed_conversation_backend_id(&self) -> Option<crate::backend_id::BackendId> {
-        self.current_displayed_thread_id()
-            .and_then(|thread_id| {
-                self.thread_event_channels
-                    .get(&thread_id)
-                    .and_then(|channel| channel.backend_id)
-                    .or_else(|| self.backend_registry.owner(thread_id))
-            })
-            .or(self.app_server_backend_id)
+    fn channel_backend_id(&self, thread_id: ThreadId) -> Option<BackendId> {
+        self.threads
+            .thread_event_channels
+            .get(&thread_id)
+            .and_then(|channel| channel.backend_id)
+    }
+
+    pub(super) fn thread_backend_id(&self, thread_id: ThreadId) -> Option<BackendId> {
+        self.channel_backend_id(thread_id)
+            .or_else(|| self.backend_registry.owner(thread_id))
+    }
+
+    // The registry, channel, and selected view must agree on the backend.
+    pub(super) fn check_thread_owner(&self, key: ThreadKey) -> Result<()> {
+        let matches = |owner| owner == key.backend_id;
+        let registered = self.backend_registry.owner(key.thread_id);
+        let channel = self.channel_backend_id(key.thread_id);
+        let selected = self
+            .thread_views
+            .current_key()
+            .filter(|view| view.thread_id == key.thread_id);
+        color_eyre::eyre::ensure!(
+            registered.is_none_or(matches)
+                && channel.is_none_or(matches)
+                && selected.is_none_or(|view| view.backend_id == key.backend_id),
+            crate::backend_id::FOREIGN_SESSION
+        );
+        Ok(())
+    }
+
+    pub(super) fn claim_thread_owner(&mut self, key: ThreadKey) -> Result<()> {
+        self.check_thread_owner(key)?;
+        self.backend_registry.observe(key.backend_id, key.thread_id);
+        Ok(())
     }
 
     pub(super) async fn stop_realtime_conversation(&mut self, app_server: &mut AppServerSession) {
@@ -65,11 +92,12 @@ impl App {
         app_server: &mut AppServerSession,
         root: Option<ThreadId>,
     ) -> bool {
-        if self.side_threads.is_empty() {
+        if self.threads.side_threads.is_empty() {
             return true;
         }
         let subtree = root.map(|id| self.known_thread_subtree(id));
         let ids: Vec<_> = self
+            .threads
             .side_threads
             .iter()
             .filter(|(_, side)| {
@@ -87,13 +115,14 @@ impl App {
     }
 
     pub(super) fn abort_thread_event_listener(&mut self, thread_id: ThreadId) {
-        if let Some(handle) = self.thread_event_listener_tasks.remove(&thread_id) {
+        if let Some(handle) = self.threads.thread_event_listener_tasks.remove(&thread_id) {
             handle.abort();
         }
     }
 
     pub(super) fn abort_all_thread_event_listeners(&mut self) {
         for handle in self
+            .threads
             .thread_event_listener_tasks
             .drain()
             .map(|(_, handle)| handle)
@@ -103,31 +132,39 @@ impl App {
     }
 
     pub(super) fn ensure_thread_channel(&mut self, thread_id: ThreadId) -> &mut ThreadEventChannel {
-        self.thread_event_channels
+        self.threads
+            .thread_event_channels
             .entry(thread_id)
             .or_insert_with(|| ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY))
     }
 
-    pub(super) async fn set_thread_active(&mut self, thread_id: ThreadId, active: bool) {
-        if let Some(channel) = self.thread_event_channels.get_mut(&thread_id) {
-            let mut store = channel.store.lock().await;
-            store.active = active;
-        }
+    pub(super) fn active_thread_channel(&self) -> Option<&ThreadEventChannel> {
+        self.threads
+            .thread_event_channels
+            .get(&self.active_thread_id()?)
+    }
+
+    pub(super) fn has_queued_thread_events(&self) -> bool {
+        self.active_thread_channel()
+            .is_some_and(|channel| !channel.pending_events.is_empty())
+    }
+
+    pub(super) fn pop_active_thread_event(&mut self) -> Option<ThreadBufferedEvent> {
+        let id = self.active_thread_id()?;
+        self.threads
+            .thread_event_channels
+            .get_mut(&id)?
+            .pending_events
+            .pop_front()
     }
 
     pub(super) async fn activate_thread_channel(&mut self, thread_id: ThreadId) {
-        if self.active_thread_id.is_some() {
+        if self.active_thread_id().is_some() {
             return;
         }
-        self.set_thread_active(thread_id, /*active*/ true).await;
-        let receiver = if let Some(channel) = self.thread_event_channels.get_mut(&thread_id) {
-            channel.receiver.take()
-        } else {
-            None
-        };
-        if let Some(startup_pane) = self.sidebars.remove(&None)
+        if let Some(startup_pane) = self.threads.sidebars.remove(&None)
             && let std::collections::hash_map::Entry::Vacant(entry) =
-                self.sidebars.entry(Some(thread_id))
+                self.threads.sidebars.entry(Some(thread_id))
         {
             entry.insert(startup_pane);
             if let Some(mode) = &mut self.pane_resize
@@ -136,80 +173,78 @@ impl App {
                 mode.parent = Some(thread_id);
             }
         }
-        self.active_thread_id = Some(thread_id);
-        self.active_thread_rx = receiver;
+        self.bind_thread_view(Some(thread_id));
         self.refresh_pending_thread_approvals().await;
     }
 
-    pub(super) async fn store_active_thread_receiver(&mut self) {
-        let Some(active_id) = self.active_thread_id else {
+    pub(super) async fn save_active_thread_state(&mut self) {
+        let Some(active_id) = self.active_thread_id() else {
             return;
         };
-        if let Some(pane) = self.sidebars.get_mut(&Some(active_id)) {
+        let parent = self.active_side_parent_thread_id().unwrap_or(active_id);
+        if let Some(pane) = self.threads.sidebars.get_mut(&Some(parent)) {
+            pane.cancel_scrollback_cycle();
             pane.opening = None;
             pane.cancel_hidden_document_primary(/*visible*/ false);
         }
         let input_state = self.chat_widget.capture_thread_input_state();
+        if self.threads.overview.is_unused_startup(active_id)
+            && (input_state
+                .as_ref()
+                .is_some_and(ThreadInputState::has_unsent_input)
+                || self.chat_widget.thread_name().is_some()
+                || self.backend_draft() != Some(active_id))
+        {
+            self.threads.overview.unused_startup_thread = None;
+        }
         let recap_progress = self.recap.progress();
-        if let Some(channel) = self.thread_event_channels.get_mut(&active_id) {
-            let receiver = self.active_thread_rx.take();
+        if let Some(channel) = self.threads.thread_event_channels.get_mut(&active_id) {
             let mut store = channel.store.lock().await;
-            if store.active {
-                store.replay_may_have_output = false;
-            }
-            store.active = false;
+            store.replay_may_have_output = false;
             store.input_state = input_state;
             store.merge_recap_progress(recap_progress);
-            if let Some(receiver) = receiver {
-                channel.receiver = Some(receiver);
-            }
         }
     }
 
     pub(super) fn retain_thread_subscriptions(&mut self) {
         // Keep approvals routable while leaving the current task.
         for id in self
+            .threads
             .thread_event_channels
             .keys()
             .copied()
-            .chain(self.agent_navigation.tracked_thread_ids())
+            .chain(self.agents().tracked_thread_ids())
             .chain(self.current_displayed_thread_id())
             .filter(|id| {
-                !self.side_threads.contains_key(id)
+                !self.threads.side_threads.contains_key(id)
                     && !self
                         .saved_openings
-                        .preparing(*id, self.thread_event_channels.get(id))
+                        .preparing(*id, self.threads.thread_event_channels.get(id))
             })
         {
-            self.agents_overview
+            self.threads
+                .overview
                 .dispatched_requests
                 .entry(id)
                 .or_default();
         }
     }
 
-    pub(super) async fn activate_thread_for_replay(
-        &mut self,
+    pub(super) async fn snapshot_for_replay(
+        &self,
         thread_id: ThreadId,
-    ) -> Option<(mpsc::Receiver<ThreadBufferedEvent>, ThreadEventSnapshot)> {
-        let channel = self.thread_event_channels.get_mut(&thread_id)?;
-        let receiver = channel.receiver.take()?;
-        let mut store = channel.store.lock().await;
-        store.active = true;
-        let snapshot = store.snapshot();
-        Some((receiver, snapshot))
+    ) -> Option<ThreadEventSnapshot> {
+        let channel = self.threads.thread_event_channels.get(&thread_id)?;
+        Some(channel.store.lock().await.snapshot())
     }
 
     pub(super) async fn clear_active_thread(&mut self) {
-        if let Some(active_id) = self.active_thread_id.take() {
-            self.set_thread_active(active_id, /*active*/ false).await;
-        }
-        self.active_thread_rx = None;
+        self.thread_views.detach();
         self.refresh_pending_thread_approvals().await;
     }
 
     pub(super) async fn note_thread_outbound_op(&mut self, thread_id: ThreadId, op: &AppCommand) {
-        let Some(channel) = self.thread_event_channels.get(&thread_id) else {
+        let Some(channel) = self.threads.thread_event_channels.get(&thread_id) else {
             return;
         };
         let mut store = channel.store.lock().await;
@@ -220,27 +255,27 @@ impl App {
         if !ThreadEventStore::op_can_change_pending_replay_state(op) {
             return;
         }
-        let Some(thread_id) = self.active_thread_id else {
+        let Some(thread_id) = self.active_thread_id() else {
             return;
         };
         self.note_thread_outbound_op(thread_id, op).await;
     }
 
     pub(super) async fn active_turn_id_for_thread(&self, thread_id: ThreadId) -> Option<String> {
-        let channel = self.thread_event_channels.get(&thread_id)?;
+        let channel = self.threads.thread_event_channels.get(&thread_id)?;
         let store = channel.store.lock().await;
         store.active_turn_id().map(ToOwned::to_owned)
     }
 
     pub(super) fn thread_label(&self, thread_id: ThreadId) -> String {
-        let is_primary = self.primary_thread_id == Some(thread_id);
+        let is_primary = self.root_thread_id() == Some(thread_id);
         let anonymous = |label: &str| {
             // Agents spawned together share the timestamp prefix of their UUIDv7 IDs.
             let id = thread_id.to_string();
             let suffix = id.rsplit('-').next().unwrap_or(&id);
             format!("{label} ({suffix})")
         };
-        if let Some(entry) = self.agent_navigation.get(&thread_id) {
+        if let Some(entry) = self.agents().get(&thread_id) {
             if let Some(path) = entry.agent_path.as_deref().map(str::trim)
                 && !is_primary
                 && !path.is_empty()
@@ -269,24 +304,15 @@ impl App {
         }
     }
 
-    /// Returns the thread whose transcript is currently on screen.
-    ///
-    /// `active_thread_id` is the source of truth during steady state, but the widget can briefly
-    /// lag behind thread bookkeeping during transitions. The footer label and adjacent-thread
-    /// navigation both follow what the user is actually looking at, not whichever thread most
-    /// recently began switching.
-    pub(super) fn current_displayed_thread_id(&self) -> Option<ThreadId> {
-        self.active_thread_id.or(self.chat_widget.thread_id())
-    }
-
     pub(super) fn ignore_same_thread_resume(
         &mut self,
         target_session: &crate::resume_picker::SessionTarget,
     ) -> bool {
         if self.chat_widget.has_provider_error()
             || self.chat_widget.thread_stream_disconnected
-            || self.active_thread_id != Some(target_session.thread_id)
+            || self.active_thread_id() != Some(target_session.thread_id)
             || self
+                .threads
                 .thread_event_channels
                 .get(&target_session.thread_id)
                 .is_some_and(|channel| {
@@ -315,14 +341,14 @@ impl App {
     /// not spend footer space restating that the user is already on the main conversation.
     pub(super) fn sync_active_agent_label(&mut self) {
         let label = self
-            .agent_navigation
-            .active_agent_label(self.current_displayed_thread_id(), self.primary_thread_id);
+            .agents()
+            .active_agent_label(self.current_displayed_thread_id(), self.root_thread_id());
         self.chat_widget.set_active_agent_label(label);
         self.sync_side_thread_ui();
     }
 
-    pub(super) async fn thread_cwd(&self, thread_id: ThreadId) -> Option<AbsolutePathBuf> {
-        let channel = self.thread_event_channels.get(&thread_id)?;
+    pub(super) async fn thread_cwd(&self, thread_id: ThreadId) -> Option<PathUri> {
+        let channel = self.threads.thread_event_channels.get(&thread_id)?;
         let store = channel.store.lock().await;
         store.session.as_ref().map(|session| session.cwd.clone())
     }
@@ -332,10 +358,10 @@ impl App {
         thread_id: ThreadId,
         request: &ServerRequest,
     ) -> std::io::Result<Option<ThreadInteractiveRequest>> {
-        if self
-            .saved_openings
-            .preparing(thread_id, self.thread_event_channels.get(&thread_id))
-        {
+        if self.saved_openings.preparing(
+            thread_id,
+            self.threads.thread_event_channels.get(&thread_id),
+        ) {
             return Ok(None);
         }
         let thread_label = Some(self.thread_label(thread_id));
@@ -386,6 +412,7 @@ impl App {
                     cwd: self
                         .thread_cwd(thread_id)
                         .await
+                        .and_then(|cwd| cwd.to_abs_path().ok())
                         .unwrap_or_else(|| self.config.cwd.clone()),
                     changes: self
                         .thread_file_change_changes(thread_id, &params.turn_id, &params.item_id)
@@ -416,9 +443,14 @@ impl App {
                     match &params.request {
                         codex_app_server_protocol::McpServerElicitationRequest::Form {
                             message,
+                            requested_schema,
                             ..
                         } => Some(ThreadInteractiveRequest::Approval(
                             ApprovalRequest::McpElicitation(McpElicitationApprovalRequest {
+                                has_required_fields: requested_schema
+                                    .required
+                                    .as_ref()
+                                    .is_some_and(|fields| !fields.is_empty()),
                                 thread_id,
                                 thread_label,
                                 server_name: params.server_name.clone(),
@@ -458,25 +490,13 @@ impl App {
                     }
                 }
             }
-            ServerRequest::PermissionsRequestApproval { params, .. } => {
-                // TODO(anp): Remove this native-path localization error path once core permission
-                // paths remain PathUri after crossing the app-server boundary.
-                let permissions = params.permissions.clone().try_into().map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("failed to localize requested filesystem paths: {err}"),
-                    )
-                })?;
-                Some(ThreadInteractiveRequest::Approval(
-                    ApprovalRequest::Permissions(PermissionsApprovalRequest {
-                        thread_id,
-                        thread_label,
-                        call_id: params.item_id.clone(),
-                        environment_id: params.environment_id.clone(),
-                        reason: params.reason.clone(),
-                        permissions,
-                    }),
-                ))
+            ServerRequest::PermissionsRequestApproval { request_id, params } => {
+                let request = PermissionsApprovalRequest::from_params(
+                    thread_label,
+                    request_id.clone(),
+                    params.clone(),
+                )?;
+                Some(ThreadInteractiveRequest::Approval(ApprovalRequest::Permissions(request)))
             }
             _ => None,
         })
@@ -525,6 +545,7 @@ impl App {
 
     pub(super) async fn pending_inactive_thread_requests(&self) -> Vec<(ThreadId, ServerRequest)> {
         let channels: Vec<(ThreadId, Arc<Mutex<ThreadEventStore>>)> = self
+            .threads
             .thread_event_channels
             .iter()
             .map(|(thread_id, channel)| (*thread_id, Arc::clone(&channel.store)))
@@ -532,7 +553,7 @@ impl App {
 
         let mut requests = Vec::new();
         for (thread_id, store) in channels {
-            if Some(thread_id) == self.active_thread_id {
+            if Some(thread_id) == self.active_thread_id() {
                 continue;
             }
 
@@ -574,7 +595,12 @@ impl App {
         app_server: &mut AppServerSession,
         op: AppCommand,
     ) -> Result<()> {
-        let Some(thread_id) = self.active_thread_id else {
+        let parked_voice = op.realtime_thread_id().filter(|id| {
+            self.background_voice
+                .as_ref()
+                .is_some_and(|owner| owner.thread_id() == Some(*id))
+        });
+        let Some(thread_id) = parked_voice.or_else(|| self.active_thread_id()) else {
             if let AppCommand::RealtimeConversationSpeech { delivery_id, .. } = &op {
                 self.chat_widget
                     .restore_undelivered_realtime_speech(*delivery_id);
@@ -601,28 +627,30 @@ impl App {
         thread_id: ThreadId,
         op: AppCommand,
     ) -> Result<()> {
-        if self.thread_unavailable(thread_id) {
+        let voice_thread = op.realtime_thread_id();
+        let unavailable = self.thread_unavailable(thread_id)
+            || self.threads.abandoned_side_threads.contains(&thread_id);
+        let widget = self.submission_widget(voice_thread);
+        if unavailable {
             if let AppCommand::RealtimeConversationSpeech { delivery_id, .. } = &op {
-                self.chat_widget
-                    .restore_undelivered_realtime_speech(*delivery_id);
+                widget.restore_undelivered_realtime_speech(*delivery_id);
             }
             if let AppCommand::RealtimeConversationStart { thread_id, .. }
             | AppCommand::RealtimeConversationStop { thread_id } = &op
-                && self.chat_widget.thread_id() == Some(*thread_id)
+                && widget.thread_id() == Some(*thread_id)
             {
-                self.chat_widget
+                widget
                     .record_realtime_failure(crate::chatwidget::RealtimeFailureCause::LocalRequest);
-                self.chat_widget.reset_realtime_conversation();
+                widget.reset_realtime_conversation();
             }
-            self.chat_widget.add_error_message(
+            widget.add_error_message(
                 "This conversation is read-only or unavailable; no operation was sent.".into(),
             );
             return Ok(());
         }
-        if self.chat_widget.rejects_misalignment_policy_op(&op) {
+        if widget.rejects_misalignment_policy_op(&op) {
             if let AppCommand::RealtimeConversationSpeech { delivery_id, .. } = &op {
-                self.chat_widget
-                    .restore_undelivered_realtime_speech(*delivery_id);
+                widget.restore_undelivered_realtime_speech(*delivery_id);
             }
             return Ok(());
         }
@@ -641,9 +669,10 @@ impl App {
             Err(error) => {
                 if let Some(provider_error) =
                     crate::app_server_session::model_provider_error(&error)
-                    && self.current_displayed_thread_id() == Some(thread_id)
+                    && (self.current_displayed_thread_id() == Some(thread_id)
+                        || voice_thread == Some(thread_id))
                 {
-                    self.chat_widget.show_provider_error(
+                    self.submission_widget(voice_thread).show_provider_error(
                         provider_error,
                         match &op {
                             AppCommand::UserTurn {
@@ -789,10 +818,9 @@ impl App {
                     .active_turn_id_for_thread(thread_id)
                     .await
                     .unwrap_or_default();
-                let (thread_event_tx, thread_event_store) = {
-                    let channel = self.ensure_thread_channel(thread_id);
-                    (channel.sender.clone(), Arc::clone(&channel.store))
-                };
+                let key = app_server.backend_id().thread(thread_id);
+                let thread_event_store = Arc::clone(&self.ensure_thread_channel(thread_id).store);
+                let app_event_tx = self.backend_completion_sender(key.backend_id);
                 self.reset_backtrack_state();
                 if !turn_id.is_empty() {
                     let mut store = thread_event_store.lock().await;
@@ -800,6 +828,13 @@ impl App {
                         return Ok(true);
                     }
                     store.pending_interrupt_turn_id = Some(turn_id.clone());
+                    if matches!(
+                        app_server.request_handle(),
+                        AppServerRequestHandle::Cloud(_)
+                    ) && self.chat_widget.thread_id() == Some(thread_id)
+                    {
+                        self.chat_widget.record_cloud_interrupt(&turn_id);
+                    }
                 }
                 let request_handle = app_server.request_handle();
                 let request_ids = [app_server.next_request_id(), app_server.next_request_id()];
@@ -828,25 +863,28 @@ impl App {
                                     continue;
                                 }
                                 tracing::warn!(error = %error, "turn/interrupt failed in TUI");
-                                let notification =
-                                    ServerNotification::Warning(WarningNotification {
+                                let failure = Arc::new(ThreadInterruptFailure {
+                                    key,
+                                    source: Arc::downgrade(&thread_event_store),
+                                    warning: codex_app_server_protocol::WarningNotification {
                                         thread_id: Some(thread_id.to_string()),
                                         message: format!("Failed to interrupt turn: {error}"),
-                                    });
-                                let should_send = {
-                                    let mut store = thread_event_store.lock().await;
-                                    store.push_notification_ref(&notification);
-                                    store.active
-                                };
-                                if should_send
-                                    && let Err(error) = thread_event_tx
-                                        .send(ThreadBufferedEvent::Notification(Box::new(
-                                            notification,
-                                        )))
-                                        .await
+                                    },
+                                    displayed: Default::default(),
+                                });
                                 {
-                                    tracing::warn!(error = %error, "thread event channel closed");
+                                    let mut store = thread_event_store.lock().await;
+                                    if matches!(request_handle, AppServerRequestHandle::Cloud(_))
+                                        && store.pending_interrupt_turn_id.as_ref()
+                                            == Some(&turn_id)
+                                    {
+                                        store.pending_interrupt_turn_id = None;
+                                    }
+                                    store.push_buffered_event(
+                                        ThreadBufferedEvent::InterruptFailure(Arc::clone(&failure)),
+                                    );
                                 }
+                                app_event_tx.send(AppEvent::ThreadInterruptFailed(failure));
                                 break;
                             }
                         }
@@ -854,18 +892,15 @@ impl App {
                 });
                 Ok(true)
             }
-            AppCommand::ListSkills { cwds, force_reload } => {
+            AppCommand::ListSkills { cwd, force_reload } => {
                 // A queued refresh can outlive the workspace it was requested for.
-                if !cwds
-                    .iter()
-                    .any(|cwd| cwd == self.chat_widget.config_ref().cwd.as_path())
-                {
+                if self.chat_widget.session_cwd() != cwd {
                     return Ok(true);
                 }
                 self.handle_skills_list_result(
                     app_server
                         .skills_list(codex_app_server_protocol::SkillsListParams {
-                            cwds: cwds.clone(),
+                            cwds: vec![cwd.to_path_buf()],
                             force_reload: *force_reload,
                         })
                         .await,
@@ -878,14 +913,12 @@ impl App {
                 Ok(true)
             }
             AppCommand::SetThreadName { name } => {
-                let name = name.to_string();
-                if let Err(error) = app_server.thread_set_name(thread_id, name.clone()).await {
-                    self.chat_widget
-                        .add_error_message(format!("Failed to rename thread: {error}"));
-                    return Ok(true);
-                }
-                self.chat_widget.display_thread_name(thread_id, name);
-                self.cancel_thread_title_generation(thread_id);
+                self.rename_thread(
+                    app_server,
+                    thread_id,
+                    name.clone(),
+                    super::RenameOrigin::Chat,
+                );
                 Ok(true)
             }
             AppCommand::Review { target } => {
@@ -910,26 +943,24 @@ impl App {
                 offer_sdp,
             } => {
                 let attempt_id = *attempt_id;
+                let widget = self.submission_widget(Some(*realtime_thread_id));
                 if *realtime_thread_id != thread_id
-                    || !self
-                        .chat_widget
-                        .is_starting_realtime_attempt(thread_id, attempt_id)
+                    || !widget.is_starting_realtime_attempt(thread_id, attempt_id)
                 {
                     return Ok(true);
                 }
-                let registration = self.chat_widget.begin_call_negotiation();
+                let registration = widget.begin_call_negotiation();
                 let mut server = app_server.request_view();
                 let config = self.config.clone();
-                let cwd = self.chat_widget.config_ref().cwd.clone();
                 let offer = String::from(offer_sdp.clone());
+                let call_client = Arc::clone(&self.realtime_call_client);
                 let tx = self.app_event_tx.clone();
                 tokio::spawn(async move {
                     let create = async {
-                        let voice = Self::effective_realtime_voice(&server, &cwd).await?;
                         let thread = server
                             .thread_read(thread_id, /*include_turns*/ false)
                             .await?;
-                        crate::realtime_call::create(&config, &thread, offer, voice).await
+                        call_client.create(&config, &thread, offer).await
                     };
                     if let Ok(result) = futures::future::Abortable::new(create, registration).await
                     {
@@ -946,6 +977,9 @@ impl App {
                 thread_id: realtime_thread_id,
             } => {
                 app_server.thread_realtime_stop(*realtime_thread_id).await?;
+                if let Some(owner) = self.voice_widget_for_thread(*realtime_thread_id) {
+                    owner.realtime_stop_submitted();
+                }
                 Ok(true)
             }
             AppCommand::RealtimeConversationSpeech {
@@ -955,24 +989,24 @@ impl App {
                 delivery_id,
                 text,
             } => {
-                if !self.chat_widget.has_pending_realtime_speech(*delivery_id) {
+                let widget = self.submission_widget(Some(*realtime_thread_id));
+                if !widget.has_pending_realtime_speech(*delivery_id) {
                     return Ok(true);
                 }
                 if *realtime_thread_id != thread_id
-                    || !self.chat_widget.is_current_realtime_attempt(
+                    || !widget.is_current_realtime_attempt(
                         *realtime_thread_id,
                         *attempt_id,
                         *input_generation,
                     )
                 {
-                    self.chat_widget
-                        .restore_undelivered_realtime_speech(*delivery_id);
+                    widget.restore_undelivered_realtime_speech(*delivery_id);
                     return Ok(true);
                 }
                 app_server
                     .thread_realtime_append_speech(*realtime_thread_id, text.as_str().to_owned())
                     .await?;
-                self.chat_widget.accept_realtime_speech(*delivery_id);
+                widget.accept_realtime_speech(*delivery_id);
                 Ok(true)
             }
             AppCommand::RunUserShellCommand { command } => {
@@ -1056,11 +1090,16 @@ impl App {
         op: &AppCommand,
     ) -> Result<bool> {
         let Some(resolution) = self
+            .threads
             .pending_app_server_requests
             .take_resolution_record(&thread_id.to_string(), op)
             .map_err(|err| color_eyre::eyre::eyre!(err))?
         else {
-            return Ok(false);
+            // Another client can resolve a prompt while our reply is queued.
+            return Ok(matches!(
+                op,
+                AppCommand::UserInputAnswer { .. } | AppCommand::RequestPermissionsResponse { .. }
+            ));
         };
         let Some(reply) = resolution.request.reply else {
             return Err(color_eyre::eyre::eyre!(
@@ -1069,9 +1108,19 @@ impl App {
         };
 
         if let Err(err) = reply.resolve(resolution.result).await {
-            self.chat_widget.add_error_message(format!(
-                "Failed to resolve app-server request for thread {thread_id}: {err}"
-            ));
+            tracing::warn!(%thread_id, %err, "failed to resolve app-server request");
+            if self.current_displayed_thread_id() == Some(thread_id) {
+                self.chat_widget.add_error_message(format!(
+                    "Failed to resolve app-server request for thread {thread_id}: {err}"
+                ));
+            }
+        } else if self.current_displayed_thread_id() == Some(thread_id)
+            && let Some(cell) = resolution.history
+        {
+            // Leave the tool active and keep the result with the editor that answered.
+            self.chat_widget
+                .event_sender()
+                .send(AppEvent::InsertHistoryCell(cell));
         }
         if ThreadEventStore::op_can_change_pending_replay_state(op) {
             self.note_thread_outbound_op(thread_id, op).await;
@@ -1084,14 +1133,19 @@ impl App {
     pub(super) async fn refresh_pending_thread_approvals(&mut self) {
         let side_parent_thread_id = self.active_side_parent_thread_id();
         let channels: Vec<(ThreadId, Arc<Mutex<ThreadEventStore>>)> = self
+            .threads
             .thread_event_channels
             .iter()
+            .filter(|(thread_id, _)| {
+                self.thread_view_key(**thread_id).backend_id == self.selected_backend_id()
+            })
             .map(|(thread_id, channel)| (*thread_id, Arc::clone(&channel.store)))
             .collect();
 
         let mut pending_thread_ids = HashSet::new();
         for (thread_id, store) in channels {
-            if Some(thread_id) == self.active_thread_id || Some(thread_id) == side_parent_thread_id
+            if Some(thread_id) == self.active_thread_id()
+                || Some(thread_id) == side_parent_thread_id
             {
                 continue;
             }
@@ -1103,7 +1157,7 @@ impl App {
             if pending {
                 pending_thread_ids.insert(thread_id);
                 // Approval requests can arrive before the thread's metadata.
-                if self.agent_navigation.get(&thread_id).is_none() {
+                if self.agents().get(&thread_id).is_none() {
                     self.upsert_agent_picker_thread(
                         thread_id, /*agent_nickname*/ None, /*agent_role*/ None,
                         /*is_closed*/ false,
@@ -1112,14 +1166,14 @@ impl App {
             }
         }
 
-        if self.agent_navigation.pending_approvals != pending_thread_ids {
-            self.agent_navigation.pending_approvals = pending_thread_ids;
+        if self.agents().pending_approvals != pending_thread_ids {
+            self.agents_mut().pending_approvals = pending_thread_ids;
             self.refresh_agent_picker();
         }
     }
 
     pub(super) async fn refresh_side_parent_status_from_store(&mut self, thread_id: ThreadId) {
-        let Some(channel) = self.thread_event_channels.get(&thread_id) else {
+        let Some(channel) = self.threads.thread_event_channels.get(&thread_id) else {
             return;
         };
         let status = {
@@ -1133,14 +1187,47 @@ impl App {
         }
     }
 
+    pub(super) fn report_interrupt_failure(&mut self, failure: Arc<ThreadInterruptFailure>) {
+        if let Some(store) = failure.source.upgrade() {
+            self.deliver_view_event(
+                failure.key.thread_id,
+                &store,
+                ThreadBufferedEvent::InterruptFailure(failure),
+            );
+        }
+    }
+
     pub(super) async fn enqueue_thread_notification(
         &mut self,
         thread_id: ThreadId,
-        notification: ServerNotification,
+        mut notification: ServerNotification,
     ) -> Result<()> {
+        // Ending voice can move its widget back into the registry. Its last
+        // notification has already reached it through the voice owner.
+        let retained = self.inactive_view_key(thread_id).is_some();
         self.deliver_background_voice_notification(thread_id, &notification);
-        if self.abandoned_side_threads.contains(&thread_id) {
+        if self.threads.abandoned_side_threads.contains(&thread_id) {
             return Ok(());
+        }
+        let focused = self.active_thread_id() == Some(thread_id);
+        // Cloud attaches before reading history. The live stream can repeat events
+        // from the snapshot, including a completion that would release queued input.
+        if matches!(self.app_server_target, AppServerTarget::Cloud)
+            && matches!(
+                notification,
+                ServerNotification::TurnStarted(_)
+                    | ServerNotification::TurnCompleted(_)
+                    | ServerNotification::ItemCompleted(_)
+            )
+            && (focused || retained)
+            && let Some(channel) = self.threads.thread_event_channels.get(&thread_id)
+        {
+            let store = channel.store.lock().await;
+            if (channel.recovered_cloud_history || store.preloaded)
+                && store.repeats_cloud_history(&mut notification)
+            {
+                return Ok(());
+            }
         }
         self.track_side_chat_title(thread_id, &notification);
         self.notice_sidebar_file_item(thread_id, &notification);
@@ -1176,22 +1263,27 @@ impl App {
             ServerNotification::ThreadSettingsUpdated(_)
                 | ServerNotification::ThreadArchived(_)
                 | ServerNotification::ThreadAttachmentUpdated(_)
-        ) && self.primary_thread_id.is_some()
-            && self.primary_thread_id != Some(thread_id)
-            && !self.thread_event_channels.contains_key(&thread_id)
+        ) && self.task_root.is_some()
+            && self.root_thread_id() != Some(thread_id)
+            && !self.threads.thread_event_channels.contains_key(&thread_id)
         {
             return Ok(());
         }
         archived_thread::update_archived_thread(self, thread_id, &notification);
         let mut confirmed_profile = None;
-        if let ServerNotification::ThreadSettingsUpdated(notification) = &notification {
+        if let ServerNotification::ThreadSettingsUpdated(notification) = &mut notification {
+            if focused && self.chat_widget.thread_id() == Some(thread_id) {
+                self.reconcile_model_trial(&mut notification.thread_settings);
+            }
             self.apply_thread_settings_to_cached_session(thread_id, &notification.thread_settings)
                 .await;
             if self
+                .threads
                 .pending_server_profiles
                 .get(&thread_id)
                 .or_else(|| {
-                    self.agents_overview
+                    self.threads
+                        .overview
                         .requested_permission_profiles
                         .get(&thread_id)
                 })
@@ -1209,15 +1301,20 @@ impl App {
                         })
                 })
             {
-                confirmed_profile = self.pending_server_profiles.remove(&thread_id).or_else(|| {
-                    self.agents_overview
-                        .requested_permission_profiles
-                        .remove(&thread_id)
-                });
+                confirmed_profile = self
+                    .threads
+                    .pending_server_profiles
+                    .remove(&thread_id)
+                    .or_else(|| {
+                        self.threads
+                            .overview
+                            .requested_permission_profiles
+                            .remove(&thread_id)
+                    });
             }
         }
         let inferred_session = if let ServerNotification::ThreadStarted(started) = &notification
-            && self.primary_session_configured.is_some()
+            && self.task_root.is_some()
         {
             self.upsert_agent_picker_thread(
                 thread_id,
@@ -1225,7 +1322,10 @@ impl App {
                 started.thread.agent_role.clone(),
                 /*is_closed*/ false,
             );
-            self.agent_navigation.set_agent_path(
+            if started.thread.agent_nickname.is_some() {
+                self.refresh_collab_history();
+            }
+            self.agents_mut().set_agent_path(
                 thread_id,
                 crate::app_server_session::source_agent_path(&started.thread.source),
             );
@@ -1233,7 +1333,7 @@ impl App {
 
             // Lifecycle responses already contain authoritative session state. Their rollout may
             // not exist until the first turn, so inferring it again can wait through reader retries.
-            let already_has_session = match self.thread_event_channels.get(&thread_id) {
+            let already_has_session = match self.threads.thread_event_channels.get(&thread_id) {
                 Some(channel) => {
                     let store = channel.store.lock().await;
                     store.session.is_some() || store.attachment_prefix.is_some()
@@ -1253,10 +1353,7 @@ impl App {
         let is_turn_started = matches!(notification, ServerNotification::TurnStarted(_));
         let is_thread_closed = matches!(notification, ServerNotification::ThreadClosed(_));
         let notification_status_change = SideParentStatusChange::for_notification(&notification);
-        let (sender, store) = {
-            let channel = self.ensure_thread_channel(thread_id);
-            (channel.sender.clone(), Arc::clone(&channel.store))
-        };
+        let store = Arc::clone(&self.ensure_thread_channel(thread_id).store);
         let (mut notification, previous_pending_status, pending_status, turn_stopped) = {
             let mut guard = store.lock().await;
             if guard.session.is_none()
@@ -1264,30 +1361,21 @@ impl App {
             {
                 guard.session = Some(session);
             }
+            if let ServerNotification::ThreadNameUpdated(update) = &notification
+                && let Some(session) = &mut guard.session
+            {
+                session.thread_name.clone_from(&update.thread_name);
+            }
             let previous_pending_status = guard.side_parent_pending_status();
-            let turn_stopped = match &notification {
-                ServerNotification::TurnCompleted(notification) => {
-                    guard.active_turn_id() == Some(notification.turn.id.as_str())
-                }
-                _ => false,
-            };
-            let notification = if guard.active {
-                guard.push_notification_ref(&notification);
-                Some(notification)
-            } else {
+            let was_running = guard.active_turn_id().is_some();
+            if !focused {
                 if self
                     .background_voice
                     .as_ref()
                     .is_none_or(|owner| owner.thread_id() != Some(thread_id))
                 {
-                    self.retain_inactive_realtime_transcript(thread_id, &notification);
-                }
-                if let Some(companion) = self.side_companions.get_mut(&thread_id)
-                    && companion.apply_notification(&notification, &guard, || {
-                        self.chat_widget.new_status_indicator()
-                    })
-                {
-                    self.chat_widget.request_redraw();
+                    self.threads
+                        .retain_inactive_realtime_transcript(thread_id, &notification);
                 }
                 // Status traffic alone does not change the displayed transcript.
                 guard.replay_may_have_output |= !matches!(
@@ -1311,6 +1399,11 @@ impl App {
                         | ServerNotification::RawResponseItemCompleted(_)
                         | ServerNotification::RawResponseCompleted(_)
                 );
+            }
+            let notification = if focused || retained {
+                guard.push_notification_ref(&notification);
+                Some(notification)
+            } else {
                 guard.push_notification(notification);
                 None
             };
@@ -1318,20 +1411,28 @@ impl App {
                 notification,
                 previous_pending_status,
                 guard.side_parent_pending_status(),
-                turn_stopped,
+                was_running && guard.active_turn_id().is_none(),
             )
         };
         if is_turn_started {
-            self.agent_navigation.mark_running(thread_id);
+            self.agents_mut().mark_running(thread_id);
         } else if is_thread_closed {
             self.mark_agent_picker_thread_closed(thread_id);
         } else if turn_stopped {
-            self.agent_navigation.mark_stopped(thread_id);
+            self.agents_mut().mark_stopped(thread_id);
         }
 
-        // Settings snapshots do not belong in the transcript queue: apply them in receive order.
+        // Apply metadata in receive order so a queued title cannot overwrite a later edit.
+        if let Some(ServerNotification::ThreadNameUpdated(update)) = &notification
+            && focused
+            && self.chat_widget.thread_id() == Some(thread_id)
+        {
+            self.chat_widget
+                .on_thread_name_updated(thread_id, update.thread_name.clone());
+            notification = None;
+        }
         if let Some(ServerNotification::ThreadSettingsUpdated(settings)) = notification.as_ref()
-            && self.active_thread_id == Some(thread_id)
+            && self.active_thread_id() == Some(thread_id)
             && self.chat_widget.thread_id() == Some(thread_id)
         {
             self.chat_widget
@@ -1342,7 +1443,8 @@ impl App {
                     .active_permission_profile
                     .as_ref()
                     .is_some_and(|profile| {
-                        self.agents_overview
+                        self.threads
+                            .overview
                             .selected_permission_profiles
                             .get(&thread_id)
                             == Some(&profile.id)
@@ -1351,27 +1453,27 @@ impl App {
                 // Also adopt changed custom definitions and settings from another client
                 // after a no-op re-selection that needed no pending request.
                 self.adopt_server_permissions();
+            } else if self.root_thread_id() == Some(thread_id)
+                && !self.chat_widget.is_read_only_view()
+            {
+                self.reconcile_local_permissions().await;
             }
             notification = None;
         }
-        if confirmed_profile.is_some() {
-            self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
+        if confirmed_profile.is_some()
+            && let Some(view) = self.thread_views.get(self.thread_view_key(thread_id))
+        {
+            view.chat_widget
+                .event_sender()
+                .send(AppEvent::SettingsSelectionSettled);
         }
 
         if let Some(notification) = notification {
-            match sender.try_send(ThreadBufferedEvent::Notification(Box::new(notification))) {
-                Ok(()) => {}
-                Err(TrySendError::Full(event)) => {
-                    tokio::spawn(async move {
-                        if let Err(err) = sender.send(event).await {
-                            tracing::warn!("thread {thread_id} event channel closed: {err}");
-                        }
-                    });
-                }
-                Err(TrySendError::Closed(_)) => {
-                    tracing::warn!("thread {thread_id} event channel closed");
-                }
-            }
+            self.deliver_view_event(
+                thread_id,
+                &store,
+                ThreadBufferedEvent::Notification(Box::new(notification)),
+            );
         }
         if let Some(status) = pending_status {
             self.set_side_parent_status(thread_id, Some(status));
@@ -1398,7 +1500,7 @@ impl App {
             sub_agent_activity_item(notification).and_then(sub_agent_activity_display)
         {
             let thread_id = activity.thread_id;
-            self.agent_navigation.record_sub_agent_activity(activity);
+            self.record_sub_agent_activity(activity);
             self.sync_agent_picker_thread(thread_id);
             return;
         }
@@ -1420,7 +1522,7 @@ impl App {
                 continue;
             };
 
-            if self.agent_navigation.get(&thread_id).is_some() {
+            if self.agents().get(&thread_id).is_some() {
                 continue;
             }
 
@@ -1437,10 +1539,11 @@ impl App {
         thread_id: ThreadId,
         notification: &ThreadStartedNotification,
     ) -> Option<ThreadSessionState> {
-        let mut session = self.primary_session_configured.clone()?;
+        let mut session = self.root_session().await?;
         session.read_only_history = false;
         session.thread_settings_confirmed = false;
-        session.primary_environment_cwd = crate::session_state::primary_environment_cwd(
+        session.confirmed_permissions = None;
+        session.default_environment_cwd = crate::session_state::default_environment_cwd(
             notification
                 .thread
                 .environments
@@ -1461,8 +1564,13 @@ impl App {
             .clone_from(&notification.thread.reasoning_effort);
         session.thread_name = notification.thread.name.clone();
         session.model_provider_id = notification.thread.model_provider.clone();
-        session
-            .set_cwd_retargeting_implicit_runtime_workspace_root(notification.thread.cwd.clone());
+        session.set_cwd_retargeting_implicit_runtime_workspace_root(
+            crate::app_server_session::decode_thread_cwd(
+                &notification.thread.cwd,
+                self.backend_registry.thread_path_convention(thread_id),
+            )
+            .ok()?,
+        );
         let rollout_path = notification.thread.path.clone();
         if let Some(model) = &notification.thread.model {
             session.model = model.clone();
@@ -1479,38 +1587,26 @@ impl App {
         thread_id: ThreadId,
         request: ServerRequest,
     ) -> Result<()> {
-        let inactive_interactive_request = if self.active_thread_id != Some(thread_id) {
+        let inactive_interactive_request = if self.active_thread_id() != Some(thread_id) {
             self.interactive_request_for_thread_request(thread_id, &request)
                 .await?
         } else {
             None
         };
-        let (sender, store) = {
-            let channel = self.ensure_thread_channel(thread_id);
-            (channel.sender.clone(), Arc::clone(&channel.store))
-        };
-
-        let (should_send, pending_status) = {
+        let store = Arc::clone(&self.ensure_thread_channel(thread_id).store);
+        let pending_status = {
             let mut guard = store.lock().await;
             guard.push_request(request.clone());
-            (guard.active, guard.side_parent_pending_status())
+            guard.side_parent_pending_status()
         };
         let request_status = SideParentStatus::for_request(&request);
 
-        if should_send {
-            match sender.try_send(ThreadBufferedEvent::Request(Box::new(request))) {
-                Ok(()) => {}
-                Err(TrySendError::Full(event)) => {
-                    tokio::spawn(async move {
-                        if let Err(err) = sender.send(event).await {
-                            tracing::warn!("thread {thread_id} event channel closed: {err}");
-                        }
-                    });
-                }
-                Err(TrySendError::Closed(_)) => {
-                    tracing::warn!("thread {thread_id} event channel closed");
-                }
-            }
+        if self.active_thread_id() == Some(thread_id) {
+            self.deliver_view_event(
+                thread_id,
+                &store,
+                ThreadBufferedEvent::Request(Box::new(request)),
+            );
         } else if self.active_side_parent_thread_id().is_none()
             && let Some(request) = inactive_interactive_request
         {
@@ -1528,38 +1624,24 @@ impl App {
         thread_id: ThreadId,
         event: HistoryLookupResponse,
     ) -> Result<()> {
-        let (sender, store) = {
-            let channel = self.ensure_thread_channel(thread_id);
-            (channel.sender.clone(), Arc::clone(&channel.store))
-        };
-
-        let should_send = {
+        let store = self.local_thread_event_store(thread_id);
+        {
             let mut guard = store.lock().await;
-            let should_send = guard.active;
-            // Active batch responses remain queued in the receiver across a concurrent detach, so
-            // retaining another deep copy for thread replay only accumulates already-delivered
-            // history data. Inactive responses still need the buffer because they are not sent.
-            if !should_send || !matches!(&event, HistoryLookupResponse::Batch { .. }) {
+            // A live view already owns its received history entries.
+            if (self.active_thread_id() != Some(thread_id)
+                && self
+                    .inactive_view_key_from_store(thread_id, Some(&store))
+                    .is_none())
+                || !matches!(&event, HistoryLookupResponse::Batch { .. })
+            {
                 guard.push_buffered_event(ThreadBufferedEvent::HistoryEntryResponse(event.clone()));
             }
-            should_send
-        };
-
-        if should_send {
-            match sender.try_send(ThreadBufferedEvent::HistoryEntryResponse(event)) {
-                Ok(()) => {}
-                Err(TrySendError::Full(event)) => {
-                    tokio::spawn(async move {
-                        if let Err(err) = sender.send(event).await {
-                            tracing::warn!("thread {thread_id} event channel closed: {err}");
-                        }
-                    });
-                }
-                Err(TrySendError::Closed(_)) => {
-                    tracing::warn!("thread {thread_id} event channel closed");
-                }
-            }
         }
+        self.deliver_view_event(
+            thread_id,
+            &store,
+            ThreadBufferedEvent::HistoryEntryResponse(event),
+        );
         Ok(())
     }
 
@@ -1576,51 +1658,94 @@ impl App {
         .await
     }
 
-    pub(super) async fn enqueue_primary_thread_session_with_presentation(
-        &mut self,
-        session: ThreadSessionState,
-        turns: Vec<Turn>,
-        presentation: ThreadAttachPresentation,
-    ) -> Result<()> {
-        if let Err(err) = self
-            .config
+    pub(super) fn sync_session_permissions(config: &mut Config, session: &ThreadSessionState) {
+        if let Err(err) = config
             .permissions
             .approval_policy
             .set(session.approval_policy.to_core())
         {
             tracing::warn!(%err, "failed to sync app approval policy from thread session");
         }
-        if let Err(err) = self
-            .config
+        if let Err(err) = config
             .permissions
             .set_permission_profile_from_session_snapshot(
                 PermissionProfileSnapshot::from_session_snapshot(
-                    session.permission_profile.clone(),
+                    crate::session_state::display_profile_for_roots(
+                        session.permission_profile.clone(),
+                        &session.runtime_workspace_roots,
+                    ),
                     session.active_permission_profile.clone(),
                 ),
             )
         {
             tracing::warn!(%err, "failed to sync app permissions from thread session");
         }
-        self.config.approvals_reviewer = session.approvals_reviewer;
+        config.approvals_reviewer = session.approvals_reviewer;
+    }
+
+    // A live blank skips thread/resume, and a subscribed thread may ignore its
+    // overrides. A delayed settings notification can also supersede them after attach.
+    pub(super) async fn reconcile_local_permissions(&mut self) {
+        if self.app_server_target.uses_remote_workspace() {
+            return;
+        }
+        let thread_view = self.thread_views.current_mut();
+        let config = thread_view.chat_widget.config_ref();
+        self.runtime_approval_policy_override =
+            self.runtime_approval_policy_override.filter(|policy| {
+                policy.policy().to_core() == config.permissions.approval_policy.value()
+            });
+        self.runtime_approvals_reviewer_override = self
+            .runtime_approvals_reviewer_override
+            .filter(|reviewer| *reviewer == config.approvals_reviewer);
+        // A confirmed named profile can have different metadata protections in the resumed cwd.
+        if let Some(profile) = &mut self.runtime_permission_profile_override
+            && profile.active_permission_profile.is_some()
+            && profile.active_permission_profile == config.permissions.active_permission_profile()
+            && profile.permission_profile != *config.permissions.permission_profile()
+        {
+            profile.permission_profile = config.permissions.permission_profile().clone();
+        }
+        if let Some(profile) = &self.runtime_permission_profile_override
+            && !profile.matches_config(config)
+        {
+            if profile.network == config.permissions.network {
+                thread_view
+                    .chat_widget
+                    .set_permission_network(/*network*/ None);
+            }
+            if profile.network == self.config.permissions.network {
+                self.config.permissions.network = None;
+            }
+            self.runtime_permission_profile_override = None;
+        }
+        // Keep App's own constraints when saving the next backend snapshot.
+        if let Some(session) = self.root_session().await {
+            Self::sync_session_permissions(&mut self.config, &session);
+        }
+    }
+
+    pub(super) async fn enqueue_primary_thread_session_with_presentation(
+        &mut self,
+        session: ThreadSessionState,
+        turns: Vec<Turn>,
+        presentation: ThreadAttachPresentation,
+    ) -> Result<()> {
+        Self::sync_session_permissions(&mut self.config, &session);
         if !self.app_server_target.uses_remote_workspace() {
-            self.config
-                .workspace_roots
-                .clone_from(&session.runtime_workspace_roots);
-            self.config
-                .permissions
-                .set_workspace_roots(session.runtime_workspace_roots.clone());
+            crate::session_state::sync_local_workspace_roots(
+                &mut self.config,
+                &session.runtime_workspace_roots,
+            );
         }
 
         let thread_id = session.thread_id;
-        self.pending_server_profiles.remove(&thread_id);
-        self.agents_overview
+        self.threads.pending_server_profiles.remove(&thread_id);
+        self.threads
+            .overview
             .requested_permission_profiles
             .remove(&thread_id);
-        if self.primary_thread_id != Some(thread_id) {
-            self.recap.reset_for_new_thread(Instant::now());
-        }
-        self.primary_thread_id = Some(thread_id);
+        let key = self.bind_task_root(thread_id);
         if self.local_settings.workspace_enabled(&self.config)
             && matches!(
                 presentation,
@@ -1633,23 +1758,56 @@ impl App {
                 &turns,
                 super::sidebar_subagents::OutcomeReplay::History,
             );
-            self.app_event_tx
-                .send(AppEvent::DiscoverSidebarAgents(thread_id));
+            self.queue_sidebar_agent_discovery();
         }
-        self.agents_overview.hidden_threads.remove(&thread_id);
-        self.agents_overview.threads.entry(thread_id).or_default();
-        self.primary_session_configured = Some(session.clone());
+        self.threads.overview.hidden_threads.remove(&thread_id);
+        self.threads.overview.threads.entry(thread_id).or_default();
         self.upsert_agent_picker_thread(
             thread_id, /*agent_nickname*/ None, /*agent_role*/ None,
             /*is_closed*/ false,
         );
         self.sync_agent_picker_thread(thread_id);
+        let parked = self
+            .threads
+            .parked_stores
+            .remove(&key)
+            .map(|parked| parked.store);
         let channel = self.ensure_thread_channel(thread_id);
-        {
-            let mut store = channel.store.lock().await;
-            store.set_session(session.clone(), turns.clone());
+        let mut snapshot = None;
+        let mut probe = None;
+        if let Some(parked) = parked {
+            let mut store = parked.lock().await;
+            snapshot = store.resume_parked_turn(&session);
+            if snapshot.is_some() {
+                probe = store.parked_cloud_probe.take();
+                drop(store);
+                channel.recovered_cloud_history = probe.is_some();
+                channel.store = parked;
+            }
+        }
+        if snapshot.is_none() {
+            channel.recovered_cloud_history = false;
+            channel
+                .store
+                .lock()
+                .await
+                .set_session(session.clone(), turns.clone());
         }
         self.activate_thread_channel(thread_id).await;
+        if let Some(snapshot) = snapshot {
+            let now = Instant::now();
+            self.recap.seed_from_turns(&turns, now);
+            self.schedule_recap_check(thread_id, now);
+            self.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
+            if let Some(turn) = probe
+                && let Some(handle) = self.backend_registry.request_handle(key.backend_id)
+            {
+                self.start_cloud_idle_check(key.backend_id, handle, thread_id, turn);
+            }
+            self.app_event_tx
+                .send(AppEvent::RestoreBackgroundTerminals(thread_id));
+            return self.finish_primary_session(thread_id).await;
+        }
         self.chat_widget
             .set_initial_user_message_submit_suppressed(/*suppressed*/ true);
         if !turns.is_empty() {
@@ -1678,11 +1836,14 @@ impl App {
         self.recap.seed_from_turns(&turns, now);
         self.schedule_recap_check(thread_id, now);
 
-        self.chat_widget.replay_backend_thread_turns(
-            turns,
-            ReplayKind::ResumeInitialMessages,
-            &self.app_server_target,
-        );
+        self.thread_views
+            .current_mut()
+            .chat_widget
+            .replay_backend_thread_turns(
+                turns,
+                ReplayKind::ResumeInitialMessages,
+                &self.app_server_target,
+            );
         if should_buffer_initial_replay {
             self.app_event_tx
                 .send(AppEvent::EndInitialHistoryReplayBuffer);
@@ -1694,7 +1855,12 @@ impl App {
             retained_assistant_captions,
         );
         self.restore_voice_owner_after_replay();
-        let pending = std::mem::take(&mut self.pending_primary_events);
+        self.restore_thread_rename();
+        self.finish_primary_session(thread_id).await
+    }
+
+    async fn finish_primary_session(&mut self, thread_id: ThreadId) -> Result<()> {
+        let pending = std::mem::take(&mut self.startup_events);
         for pending_event in pending {
             match pending_event {
                 ThreadBufferedEvent::Notification(notification) => {
@@ -1708,6 +1874,9 @@ impl App {
                     self.enqueue_thread_history_entry_response(thread_id, event)
                         .await?;
                 }
+                ThreadBufferedEvent::InterruptFailure(failure) => {
+                    self.report_interrupt_failure(failure)
+                }
                 ThreadBufferedEvent::FeedbackSubmission(event) => {
                     self.enqueue_thread_feedback_event(thread_id, event).await;
                 }
@@ -1719,40 +1888,17 @@ impl App {
         Ok(())
     }
 
-    pub(super) async fn enqueue_primary_thread_notification(
-        &mut self,
-        notification: ServerNotification,
-    ) -> Result<()> {
-        if let Some(thread_id) = self.primary_thread_id {
-            return self
-                .enqueue_thread_notification(thread_id, notification)
-                .await;
-        }
-        self.pending_primary_events
-            .push_back(ThreadBufferedEvent::Notification(Box::new(notification)));
-        Ok(())
-    }
-
-    pub(super) async fn enqueue_primary_thread_request(
-        &mut self,
-        request: ServerRequest,
-    ) -> Result<()> {
-        if let Some(thread_id) = self.primary_thread_id {
-            return self.enqueue_thread_request(thread_id, request).await;
-        }
-        self.pending_primary_events
-            .push_back(ThreadBufferedEvent::Request(Box::new(request)));
-        Ok(())
-    }
-
     pub(super) async fn refresh_snapshot_session_if_needed(
         &mut self,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
         is_replay_only: bool,
+        needs_history: bool,
         snapshot: &mut ThreadEventSnapshot,
     ) -> bool {
-        if !self.should_refresh_snapshot_session(thread_id, is_replay_only, snapshot) {
+        if !needs_history
+            && !self.should_refresh_snapshot_session(thread_id, is_replay_only, snapshot)
+        {
             return true;
         }
 
@@ -1788,11 +1934,11 @@ impl App {
         snapshot: &ThreadEventSnapshot,
     ) -> bool {
         !is_replay_only
-            && !self.side_threads.contains_key(&thread_id)
+            && !self.threads.side_threads.contains_key(&thread_id)
             && snapshot.session.as_ref().is_none_or(|session| {
                 session.model.trim().is_empty()
                     || session.rollout_path.is_none()
-                    || (self.primary_thread_id != Some(thread_id)
+                    || (self.root_thread_id() != Some(thread_id)
                         && session
                             .active_permission_profile
                             .as_ref()
@@ -1807,29 +1953,23 @@ impl App {
         snapshot: &mut ThreadEventSnapshot,
     ) {
         if started.blocks_direct_input {
-            self.agent_navigation.mark_parent_owned(thread_id);
+            self.agents_mut().mark_parent_owned(thread_id);
         }
         let AppServerStartedThread { session, turns, .. } = started;
-        if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+        let keep = ThreadEventStore::event_survives_session_refresh;
+        snapshot.events.retain_mut(keep);
+        if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             store.replay_may_have_output |= snapshot.turns != turns;
             store.set_session(session.clone(), turns.clone());
-            store.rebase_buffer_after_session_refresh();
+            store.rebase_buffer(keep);
             snapshot.active_reasoning_item = store.active_reasoning_item.clone();
         }
         snapshot.session = Some(session);
         snapshot.turns = turns;
-        snapshot
-            .events
-            .retain_mut(ThreadEventStore::event_survives_session_refresh);
     }
 
-    /// Opens the `/subagents` picker after refreshing cached labels for known threads.
-    ///
-    /// The picker state is derived from long-lived thread channels plus best-effort metadata
-    /// refreshes from the backend. Refresh failures are treated as "thread is only inspectable by
-    /// historical id now" and converted into closed picker entries instead of deleting them, so
-    /// the stable traversal order remains intact for review and keyboard navigation.
+    /// Apply queued events up to the next frame deadline.
     pub(super) async fn drain_active_thread_events(&mut self, tui: &mut tui::Tui) -> Result<()> {
         let frame_deadline = Instant::now() + tui::TARGET_FRAME_INTERVAL;
         self.drain_active_thread_events_until(tui, frame_deadline)
@@ -1841,32 +1981,12 @@ impl App {
         tui: &mut tui::Tui,
         frame_deadline: Instant,
     ) -> Result<()> {
-        let Some(mut rx) = self.active_thread_rx.take() else {
-            return Ok(());
-        };
-
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok(event) => {
-                    self.handle_thread_event_now_recovering_file_changes(event)
-                        .await
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
+        while let Some(event) = self.pop_active_thread_event() {
+            self.handle_thread_event_now_recovering_file_changes(event)
+                .await;
             if Instant::now() >= frame_deadline {
                 break;
             }
-        }
-
-        if !disconnected {
-            self.active_thread_rx = Some(rx);
-        } else {
-            self.clear_active_thread().await;
         }
 
         if self.backtrack_render_pending {
@@ -1875,30 +1995,21 @@ impl App {
         Ok(())
     }
 
-    /// Returns `(closed_thread_id, primary_thread_id)` when a non-primary active
-    /// thread has died and we should fail over to the primary thread.
-    ///
-    /// A user-requested shutdown (`ExitMode::ShutdownFirst`) sets
-    /// `pending_shutdown_exit_thread_id`; matching shutdown completions are ignored
-    /// here so Ctrl+C-like exits don't accidentally resurrect the main thread.
-    ///
-    /// Failover is only eligible when all of these are true:
-    /// 1. the event is `thread/closed`;
-    /// 2. the active thread differs from the primary thread;
-    /// 3. the active thread is not the pending shutdown-exit thread.
-    pub(super) fn active_non_primary_shutdown_target(
+    /// An agent closing unexpectedly returns to the task it was opened from.
+    /// A matching shutdown requested by the user must still exit the TUI.
+    pub(super) fn closed_agent_return_target(
         &self,
         notification: &ServerNotification,
     ) -> Option<(ThreadId, ThreadId)> {
         if !matches!(notification, ServerNotification::ThreadClosed(_)) {
             return None;
         }
-        let active_thread_id = self.active_thread_id?;
-        let primary_thread_id = self.primary_thread_id?;
+        let active_thread_id = self.active_thread_id()?;
+        let root_thread_id = self.root_thread_id()?;
         if self.pending_shutdown_exit_thread_id == Some(active_thread_id) {
             return None;
         }
-        (active_thread_id != primary_thread_id).then_some((active_thread_id, primary_thread_id))
+        (active_thread_id != root_thread_id).then_some((active_thread_id, root_thread_id))
     }
 
     pub(super) fn replay_thread_snapshot(
@@ -1906,7 +2017,7 @@ impl App {
         mut snapshot: ThreadEventSnapshot,
         resume_restored_queue: bool,
     ) {
-        if let Some(root) = self.primary_thread_id
+        if let Some(root) = self.root_thread_id()
             && snapshot
                 .session
                 .as_ref()
@@ -1954,12 +2065,38 @@ impl App {
             .session
             .as_ref()
             .is_some_and(|session| session.collaboration_mode.is_some());
+        let keep_composer = self.chat_widget.cloud_connection_pending();
+        let live = snapshot.events.iter().filter_map(|event| match event {
+            ThreadBufferedEvent::Notification(n) => match n.as_ref() {
+                ServerNotification::TurnStarted(n) => Some(&n.turn),
+                ServerNotification::TurnCompleted(n) => Some(&n.turn),
+                _ => None,
+            },
+            _ => None,
+        });
+        let turns = snapshot.turns.iter().chain(live);
+        if keep_composer {
+            let editor = &mut self.chat_widget;
+            let id = editor.cloud_input_turn();
+            let owner = id.and_then(|id| turns.clone().rfind(|t| t.id == id));
+            // The owner can be interrupted elsewhere, or fall outside the preload.
+            let missing_or_aborted = owner.is_none_or(|t| t.status == TurnStatus::Interrupted);
+            if let Some(id) = id.filter(|_| missing_or_aborted).map(str::to_owned) {
+                editor.record_cloud_interrupt(&id);
+            }
+            if editor.thread_stream_disconnected || editor.needs_question_answer_history() {
+                let ended = owner.is_none_or(|t| t.status != TurnStatus::InProgress);
+                editor.recover_questions(&snapshot.turns, ended);
+            }
+        }
         if let Some(session) = snapshot.session {
             if session.reasoning_effort != Some(ReasoningEffortConfig::Ultra) {
-                self.chat_widget
+                self.thread_views
+                    .current_mut()
+                    .chat_widget
                     .set_plan_mode_reasoning_effort(self.config.plan_mode_reasoning_effort.clone());
             }
-            if self.side_threads.contains_key(&session.thread_id) {
+            if self.threads.side_threads.contains_key(&session.thread_id) {
                 self.chat_widget.handle_side_thread_session(session);
             } else if suppress_replay_notices {
                 self.chat_widget.handle_thread_session_quiet(session);
@@ -1985,18 +2122,26 @@ impl App {
             })
             .then(|| snapshot.input_state.take())
             .flatten();
-        self.chat_widget.restore_thread_input_state(
-            snapshot.input_state,
-            ThreadInputStateRestoreMode {
+        if keep_composer {
+            let editor = &mut self.chat_widget;
+            editor.reconcile_cloud_input(&confirmed_message_ids);
+            editor.restore_interrupted_cloud_queue(turns);
+        } else {
+            let mode = ThreadInputStateRestoreMode {
                 preserve_in_flight_turn: true,
-            },
-        );
-        if !snapshot.turns.is_empty() {
-            self.chat_widget.replay_backend_thread_turns(
-                snapshot.turns,
-                ReplayKind::ThreadSnapshot,
-                &self.app_server_target,
-            );
+            };
+            self.chat_widget
+                .restore_thread_input_state(snapshot.input_state, mode);
+        }
+        if keep_composer || !snapshot.turns.is_empty() {
+            self.thread_views
+                .current_mut()
+                .chat_widget
+                .replay_backend_thread_turns(
+                    snapshot.turns,
+                    ReplayKind::ThreadSnapshot,
+                    &self.app_server_target,
+                );
         }
         for (event, changes) in snapshot.events.into_iter().zip(request_changes) {
             reasoning_replay.before_event(&event, &mut self.chat_widget);
@@ -2012,7 +2157,7 @@ impl App {
             self.app_event_tx
                 .send(AppEvent::EndInitialHistoryReplayBuffer);
         }
-        let recovered = recovered_input.is_some();
+        let recovered = !keep_composer && recovered_input.is_some();
         if recovered {
             let mode = has_resumed_collaboration_mode
                 .then(|| self.chat_widget.effective_collaboration_mode());
@@ -2027,6 +2172,7 @@ impl App {
             retained_assistant_captions,
         );
         self.restore_voice_owner_after_replay();
+        self.restore_thread_rename();
         self.chat_widget
             .set_queue_autosend_suppressed(/*suppressed*/ false);
         self.chat_widget
@@ -2057,22 +2203,21 @@ impl App {
 
     pub(super) fn should_handle_active_thread_events(
         waiting_for_initial_session_configured: bool,
-        has_active_thread_receiver: bool,
+        has_queued_events: bool,
     ) -> bool {
-        has_active_thread_receiver && !waiting_for_initial_session_configured
+        has_queued_events && !waiting_for_initial_session_configured
     }
 
     pub(super) fn should_stop_waiting_for_initial_session(
         waiting_for_initial_session_configured: bool,
-        primary_thread_id: Option<ThreadId>,
+        root_thread_id: Option<ThreadId>,
     ) -> bool {
-        waiting_for_initial_session_configured && primary_thread_id.is_some()
+        waiting_for_initial_session_configured && root_thread_id.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_skills_list_response(&mut self, response: SkillsListResponse) {
-        let cwd = self.chat_widget.config_ref().cwd.clone();
-        let errors = errors_for_cwd(&cwd, &response);
+        let errors = self.chat_widget.set_skills_from_response(response);
         let errors = self.skill_load_warnings.newly_active_errors(&errors);
         let warnings = skill_load_warning_messages(&errors);
         if self.skill_load_warnings.startup_complete {
@@ -2080,14 +2225,16 @@ impl App {
                 self.chat_widget.add_warning_message(warning);
             }
         } else {
-            self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
+            self.skill_load_warnings.startup_complete = true;
+            let widget_event_tx = self.chat_widget.event_sender();
+            widget_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                 // The per-file diagnostics already identify every affected skill.
                 history_cell::StartupWarningsCell::new(
                     warnings.into_iter().skip(/*n*/ 1).collect(),
                 ),
             )));
         }
-        self.chat_widget.handle_skills_list_response(response);
+        self.chat_widget.refresh_plugin_mentions();
     }
 
     fn startup_request_may_open_protected_view(&self, request: &ServerRequest) -> bool {
@@ -2124,7 +2271,7 @@ impl App {
             && let ThreadBufferedEvent::Notification(notification) = &event
             && let ServerNotification::TurnStarted(started) = notification.as_ref()
             && self
-                .active_thread_id
+                .active_thread_id()
                 .is_some_and(|id| id.to_string() == started.thread_id)
             && self.chat_widget.last_turn_id() != Some(started.turn.id.as_str())
         {
@@ -2147,7 +2294,10 @@ impl App {
         match event {
             ThreadBufferedEvent::Notification(notification) => {
                 self.cache_collab_receiver_threads_for_notification(notification.as_ref());
-                let tip_ready = self.turn_tips.observe(&notification, Instant::now());
+                let tip_ready = self
+                    .threads
+                    .turn_tips
+                    .observe(&notification, Instant::now());
                 self.chat_widget
                     .handle_server_notification(*notification, /*replay_kind*/ None);
                 // History cells queued by completion must be applied before anchoring its tip.
@@ -2157,6 +2307,7 @@ impl App {
             }
             ThreadBufferedEvent::Request(request) => {
                 if self
+                    .threads
                     .pending_app_server_requests
                     .contains_server_request(request.as_ref())
                 {
@@ -2175,6 +2326,9 @@ impl App {
             ThreadBufferedEvent::HistoryEntryResponse(event) => {
                 self.chat_widget.handle_history_entry_response(event);
             }
+            ThreadBufferedEvent::InterruptFailure(failure) => {
+                failure.display(&mut self.chat_widget, /*replay*/ None)
+            }
             ThreadBufferedEvent::FeedbackSubmission(event) => {
                 self.handle_feedback_thread_event(event);
             }
@@ -2185,7 +2339,7 @@ impl App {
     }
 
     pub(super) fn handle_thread_event_replay(&mut self, event: ThreadBufferedEvent) {
-        self.turn_tips.dismiss();
+        self.threads.turn_tips.dismiss();
         match event {
             ThreadBufferedEvent::Notification(notification) => self
                 .chat_widget
@@ -2205,17 +2359,15 @@ impl App {
             ThreadBufferedEvent::HistoryEntryResponse(event) => {
                 self.chat_widget.handle_history_entry_response(event)
             }
+            ThreadBufferedEvent::InterruptFailure(failure) => {
+                failure.display(&mut self.chat_widget, Some(ReplayKind::ThreadSnapshot))
+            }
             ThreadBufferedEvent::FeedbackSubmission(event) => {
                 self.handle_feedback_thread_event(event);
             }
         }
     }
 
-    /// Handles an event emitted by the currently active thread.
-    ///
-    /// This function enforces shutdown intent routing: unexpected non-primary
-    /// thread shutdowns fail over to the primary thread, while user-requested
-    /// app exits consume only the tracked shutdown completion and then proceed.
     pub(super) async fn handle_active_thread_event(
         &mut self,
         tui: &mut tui::Tui,
@@ -2229,27 +2381,19 @@ impl App {
             ThreadBufferedEvent::Notification(notification)
                 if matches!(notification.as_ref(), ServerNotification::ThreadClosed(_))
         ) && self.pending_shutdown_exit_thread_id
-            == self.active_thread_id;
+            == self.active_thread_id();
 
-        // Processing order matters:
-        //
-        // 1. handle unexpected non-primary shutdown failover first;
-        // 2. clear pending exit marker for matching shutdown;
-        // 3. forward the event through normal handling.
-        //
-        // This preserves the mental model that user-requested exits do not trigger
-        // failover, while true sub-agent deaths still do.
         if let ThreadBufferedEvent::Notification(notification) = &event
-            && let Some((closed_thread_id, primary_thread_id)) =
-                self.active_non_primary_shutdown_target(notification.as_ref())
+            && let Some((closed_thread_id, root_thread_id)) =
+                self.closed_agent_return_target(notification.as_ref())
         {
             self.mark_agent_picker_thread_closed(closed_thread_id);
-            if self.side_threads.contains_key(&closed_thread_id) {
+            if self.threads.side_threads.contains_key(&closed_thread_id) {
                 self.discard_closed_side_thread(closed_thread_id).await;
             }
-            self.select_agent_thread(tui, app_server, primary_thread_id)
+            self.select_agent_thread(tui, app_server, root_thread_id)
                 .await?;
-            if self.active_thread_id == Some(primary_thread_id) {
+            if self.active_thread_id() == Some(root_thread_id) {
                 self.chat_widget.add_info_message(
                     format!(
                         "Agent thread {closed_thread_id} closed. Switched back to main thread."
@@ -2259,7 +2403,7 @@ impl App {
             } else {
                 self.clear_active_thread().await;
                 self.chat_widget.add_error_message(format!(
-                    "Agent thread {closed_thread_id} closed. Failed to switch back to main thread {primary_thread_id}.",
+                    "Agent thread {closed_thread_id} closed. Failed to switch back to main thread {root_thread_id}.",
                 ));
             }
             return Ok(());
@@ -2270,8 +2414,15 @@ impl App {
             // thread, so unrelated shutdowns cannot consume this marker.
             self.pending_shutdown_exit_thread_id = None;
         }
-        // Sidebar chats use their first prompt until they receive an explicit name.
+        // Attached side chats generate a title from their first direct submission.
+        let attached_side_chat = self
+            .active_thread_id()
+            .and_then(|id| self.threads.side_threads.get(&id))
+            .is_some_and(|side| {
+                side.storage == crate::app_server_session::SideChatStorage::Attached
+            });
         let automatic_title_user_message = if self.chat_widget.thread_name().is_none()
+            && !attached_side_chat
             && !(self.side_retention_enabled(tui) && self.active_side_parent_thread_id().is_some())
             && let ThreadBufferedEvent::Notification(notification) = &event
             && let ServerNotification::ItemCompleted(notification) = notification.as_ref()
@@ -2285,7 +2436,7 @@ impl App {
         self.handle_thread_event_now_recovering_file_changes(event)
             .await;
         if let Some(user_message) = automatic_title_user_message
-            && let Some(thread_id) = self.active_thread_id
+            && let Some(thread_id) = self.active_thread_id()
         {
             self.generate_thread_title(
                 app_server,

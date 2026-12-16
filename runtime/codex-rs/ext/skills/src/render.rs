@@ -43,20 +43,24 @@ enum SkillCatalogRenderStyle {
 pub(crate) struct SkillCatalogRenderPolicy {
     style: SkillCatalogRenderStyle,
     omit_descriptions: bool,
+    compress_host_paths: bool,
+    pathless_host_skills: bool,
 }
 
 impl SkillCatalogRenderPolicy {
     pub(crate) const CORE_COMPATIBLE: Self = Self {
         style: SkillCatalogRenderStyle::CoreCompatible,
         omit_descriptions: false,
+        compress_host_paths: false,
+        pathless_host_skills: false,
     };
     pub(crate) const EXTENSION_COMPATIBLE: Self = Self {
         style: SkillCatalogRenderStyle::ExtensionCompatible,
-        omit_descriptions: false,
+        ..Self::CORE_COMPATIBLE
     };
     pub(crate) const DISCOVERY_V2: Self = Self {
         style: SkillCatalogRenderStyle::DiscoveryV2,
-        omit_descriptions: false,
+        ..Self::CORE_COMPATIBLE
     };
 
     pub(crate) fn with_omitted_descriptions(self, omit_descriptions: bool) -> Self {
@@ -66,9 +70,24 @@ impl SkillCatalogRenderPolicy {
         }
     }
 
+    pub(crate) fn with_host_path_compression(self, compress_host_paths: bool) -> Self {
+        Self {
+            compress_host_paths,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_pathless_host_skills(self, pathless_host_skills: bool) -> Self {
+        Self {
+            pathless_host_skills,
+            ..self
+        }
+    }
+
     fn prompt(self, kind: SkillPromptKind) -> SkillPrompt {
         SkillPrompt {
             kind,
+            pathless_host_skills: self.pathless_host_skills,
             omit_descriptions: self.omit_descriptions,
         }
     }
@@ -216,7 +235,7 @@ impl SkillMetadataBudget {
         }
     }
 
-    fn cost_from_counts(self, chars: usize, bytes: usize) -> usize {
+    pub(crate) fn cost_from_counts(self, chars: usize, bytes: usize) -> usize {
         match self {
             Self::Tokens(_) => {
                 bytes.saturating_add(APPROX_BYTES_PER_TOKEN.saturating_sub(1))
@@ -234,12 +253,18 @@ impl SkillMetadataBudget {
     }
 }
 
+enum SkillLineFormat {
+    Locator(&'static str),
+    HostRoot,
+    HostName,
+}
+
 struct SkillLine<'a> {
     entry: &'a SkillCatalogEntry,
     name: &'a str,
     description: Cow<'a, str>,
     locator: String,
-    locator_kind: &'static str,
+    format: SkillLineFormat,
 }
 
 impl<'a> SkillLine<'a> {
@@ -251,20 +276,34 @@ impl<'a> SkillLine<'a> {
     fn with_locator(
         entry: &'a SkillCatalogEntry,
         policy: SkillCatalogRenderPolicy,
-        locator: String,
+        mut locator: String,
     ) -> Self {
         let description = policy.description(entry);
+        let format = match &entry.authority.kind {
+            SkillSourceKind::Host if policy.pathless_host_skills => {
+                locator.clear();
+                SkillLineFormat::HostName
+            }
+            SkillSourceKind::Host
+                if policy.compress_host_paths
+                    && locator != entry.unaliased_locator()
+                    && let Some(root) =
+                        crate::host_aliases::compact_root(&entry.name, &locator) =>
+            {
+                locator.truncate(root.len());
+                SkillLineFormat::HostRoot
+            }
+            SkillSourceKind::Host => SkillLineFormat::Locator("file"),
+            SkillSourceKind::Executor => SkillLineFormat::Locator("executor package"),
+            SkillSourceKind::Cloud => SkillLineFormat::Locator("cloud package"),
+            SkillSourceKind::Custom(_) => SkillLineFormat::Locator("custom resource"),
+        };
         Self {
             entry,
-            name: entry.name.as_str(),
+            name: entry.prompt_name.as_deref().unwrap_or(&entry.name),
             description: truncate_catalog_skill_description(description),
             locator,
-            locator_kind: match &entry.authority.kind {
-                SkillSourceKind::Host => "file",
-                SkillSourceKind::Executor => "executor package",
-                SkillSourceKind::Cloud => "cloud package",
-                SkillSourceKind::Custom(_) => "custom resource",
-            },
+            format,
         }
     }
 
@@ -309,11 +348,17 @@ impl<'a> SkillLine<'a> {
     fn render_with_description(&self, description: &str) -> String {
         let name = self.name;
         let locator = self.locator.as_str();
-        let locator_kind = self.locator_kind;
-        if description.is_empty() {
-            format!("- {name}: ({locator_kind}: {locator})")
-        } else {
-            format!("- {name}: {description} ({locator_kind}: {locator})")
+        match self.format {
+            SkillLineFormat::HostName if description.is_empty() => format!("- {name}"),
+            SkillLineFormat::HostName => format!("- {name}: {description}"),
+            SkillLineFormat::HostRoot if description.is_empty() => format!("- {name} [{locator}]"),
+            SkillLineFormat::HostRoot => format!("- {name} [{locator}]: {description}"),
+            SkillLineFormat::Locator(kind) if description.is_empty() => {
+                format!("- {name}: ({kind}: {locator})")
+            }
+            SkillLineFormat::Locator(kind) => {
+                format!("- {name}: {description} ({kind}: {locator})")
+            }
         }
     }
 }
@@ -345,11 +390,20 @@ impl DescriptionBudgetLine {
 
         let mut prefix_chars = 0usize;
         let mut prefix_bytes = 0usize;
+        // A root-only or name-only row gains ": " before its description. Other rows already have the colon.
+        let separator = match line.format {
+            SkillLineFormat::HostRoot | SkillLineFormat::HostName => 2,
+            SkillLineFormat::Locator(_) => 1,
+        };
         for ch in line.description.chars() {
             prefix_chars = prefix_chars.saturating_add(1);
             prefix_bytes = prefix_bytes.saturating_add(ch.len_utf8());
-            let rendered_chars = minimum_chars.saturating_add(prefix_chars).saturating_add(1);
-            let rendered_bytes = minimum_bytes.saturating_add(prefix_bytes).saturating_add(1);
+            let rendered_chars = minimum_chars
+                .saturating_add(prefix_chars)
+                .saturating_add(separator);
+            let rendered_bytes = minimum_bytes
+                .saturating_add(prefix_bytes)
+                .saturating_add(separator);
             let cost = budget
                 .cost_from_counts(rendered_chars, rendered_bytes)
                 .saturating_sub(minimum_cost);
@@ -670,6 +724,18 @@ pub(crate) fn render_prepared_skill_catalogs(
         }
     }
 
+    if let Some(paths) = host.with_host_paths()
+        && let Some(baseline) = render_prepared_skill_catalogs(
+            executor,
+            cloud,
+            &paths,
+            budget,
+            include_skills_usage_instructions,
+        )
+        .host
+    {
+        selected.host.prompt.kind = baseline.prompt.kind;
+    }
     RenderedSkillCatalogs {
         executor: Some(selected.executor),
         cloud: Some(selected.cloud),
@@ -720,14 +786,19 @@ impl<'a> CatalogLines<'a> {
                     render_skill_locator_with_aliases(entry, plan, &mut used_roots),
                 )
             })
-            .collect();
+            .collect::<Vec<_>>();
         Self {
             prompt: policy.prompt(
                 entries
                     .first()
                     .map(|entry| {
                         let kind = SkillPromptKind::for_aliased_source(&entry.authority.kind);
-                        if policy.style == SkillCatalogRenderStyle::DiscoveryV2
+                        if skills
+                            .iter()
+                            .any(|line| matches!(line.format, SkillLineFormat::HostRoot))
+                        {
+                            SkillPromptKind::CompactHostAliases
+                        } else if policy.style == SkillCatalogRenderStyle::DiscoveryV2
                             && kind == SkillPromptKind::ResourceAliases
                         {
                             SkillPromptKind::ResourceAliasesV2

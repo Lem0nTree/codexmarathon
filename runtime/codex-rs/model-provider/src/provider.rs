@@ -16,6 +16,7 @@ use codex_login::AuthManagerInitializationError;
 use codex_login::CodexAuth;
 use codex_login::WorkspaceRoutingRequest;
 use codex_login::default_client::ClientRedirectPolicy;
+use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::cache::ModelsCache;
 use codex_models_manager::manager::ModelCatalogSettings;
@@ -259,7 +260,14 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
     ) -> ModelProviderFuture<'a, codex_protocol::error::Result<ResolvedResponsesProvider>> {
         Box::pin(async move {
             let mut redirect_policy = ClientRedirectPolicy::Default;
+            // Workspace routing can choose a different server. Keep forwarded credentials at the gateway.
             if provider_uses_first_party_auth_path(self.info())
+                && self
+                    .info()
+                    .gateway_oauth
+                    .as_ref()
+                    .and_then(GatewayOAuthConfig::openai_delivery)
+                    .is_none()
                 && self.info().supports_codex_backend_routes()
                 && let Some(auth) = auth.filter(|auth| auth.is_chatgpt_auth())
                 && let Some(auth_manager) = self.auth_manager()
@@ -505,9 +513,26 @@ impl ConfiguredModelProvider {
         let auth_manager = auth_manager_for_provider(auth_manager, &info);
         let runtime_for_destination = |destination: Option<&str>| {
             runtime_auth.clone().filter(|_| {
-                destination.is_none_or(|url| {
-                    codex_http_client::classify_openai_api_url(url)
-                        != codex_http_client::OpenAiDestination::Other
+                destination.is_none_or(|destination| {
+                    match codex_http_client::classify_openai_api_url(destination) {
+                        codex_http_client::OpenAiDestination::Supported => true,
+                        codex_http_client::OpenAiDestination::Other => false,
+                        codex_http_client::OpenAiDestination::Unsupported => {
+                            // Configured gateways use their own authentication in either runtime
+                            // mode. Other unsupported OpenAI origins still reach URL validation.
+                            !(gateway_auth_manager.as_ref().is_some_and(Result::is_ok)
+                                && codex_http_client::validate_https_endpoint_url(
+                                    destination,
+                                    "model provider destination",
+                                )
+                                .is_ok_and(|url| {
+                                    url.port_or_known_default() == Some(443)
+                                        && url.host_str().is_some_and(|host| {
+                                            host.split('.').all(|label| !label.is_empty())
+                                        })
+                                }))
+                        }
+                    }
                 })
             })
         };
@@ -545,6 +570,21 @@ impl ConfiguredModelProvider {
 }
 
 impl ModelProvider for ConfiguredModelProvider {
+    fn map_api_error(&self, error: ApiError) -> CodexErr {
+        // Retrying a local request build error cannot fix a credential forwarding conflict.
+        if self
+            .info
+            .gateway_oauth
+            .as_ref()
+            .and_then(GatewayOAuthConfig::openai_delivery)
+            .is_some()
+            && let ApiError::Transport(TransportError::Build(message)) = error
+        {
+            return CodexErr::InvalidRequest(message);
+        }
+        codex_api::map_api_error(error)
+    }
+
     fn is_recoverable_auth_error(&self, error: &TransportError) -> bool {
         let TransportError::Http { status, body, .. } = error else {
             return false;
@@ -789,3 +829,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gateway_runtime_tests.rs"]
+mod gateway_runtime_tests;

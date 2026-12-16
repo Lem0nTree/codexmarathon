@@ -5,7 +5,8 @@
 //! Permits bound preparation and sampling through full response completion.
 //! Policy caches isolate history and generations while sharing admission and action progress.
 //! Thread stop retires every retained policy backend.
-//! Oversized retained requests rebuild from fresh evidence before the model's hard limit.
+//! A large fresh request can grow within a fixed allowance before the next soft reset.
+//! Every request still passes hard admission before reuse.
 //! Preparation exposes the complete input without starting model execution.
 //! Each request owns its fork; failed or cancelled requests leave committed history intact.
 //! Host-only instruction delivery metadata is committed with its completed input messages.
@@ -15,8 +16,6 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use codex_context_fragments::RenderedFragment;
@@ -24,12 +23,13 @@ use codex_core::CodexThread;
 use codex_core::config::Config;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionMetrics;
+use codex_guardian_context::ContextProfile;
 use codex_guardian_reviewer::ConversationState;
-use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ResponseItem;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use super::authorization::ScoreAuthorization;
 use super::request::PreparedRequest;
@@ -37,6 +37,7 @@ use super::sampler::ConversationSample;
 use super::sampler::LunaSampler;
 use super::sampler::LunaSamplerError;
 use super::sampler::LunaSamplingRequest;
+use super::sampler::RetainedHistory;
 use super::sampler::SampledScore;
 use super::score::GuardianV2ScoreProgress;
 use super::score::PendingScore;
@@ -51,13 +52,15 @@ pub(super) struct ConversationBackend {
     sampler: Arc<LunaSampler>,
     capacity: Arc<Mutex<Arc<Semaphore>>>,
     generation: Arc<()>,
-    active: Arc<AtomicBool>,
+    active: watch::Sender<bool>,
 }
 
 struct CompletedConversation {
     index: usize,
     key: ReuseKey,
-    state: ConversationState<Vec<ResponseItemEnvelope>>,
+    /// Reported usage of the first completed request anchors the growth allowance.
+    fresh_tokens: Option<usize>,
+    state: ConversationState<RetainedHistory>,
 }
 
 pub(super) struct Reservation {
@@ -66,12 +69,13 @@ pub(super) struct Reservation {
     sampler: Arc<LunaSampler>,
     _permit: OwnedSemaphorePermit,
     pub(super) generation: Weak<()>,
-    pub(super) active: Arc<AtomicBool>,
+    pub(super) active: watch::Sender<bool>,
 }
 
 pub(super) struct ConversationRequest {
     pub(super) evidence: CollectedTranscript,
     pub(super) sampling: LunaSamplingRequest,
+    pub(super) max_input_tokens: usize,
     pub(super) reset_token_limit: usize,
     pub(super) authorization: ScoreAuthorization,
     pub(super) thread: Arc<CodexThread>,
@@ -87,7 +91,8 @@ pub(super) struct PreparedConversation {
     pub(super) request: PreparedRequest,
     sampling: LunaSamplingRequest,
     key: ReuseKey,
-    state: ConversationState<Vec<ResponseItemEnvelope>>,
+    fresh_tokens: Option<usize>,
+    state: ConversationState<RetainedHistory>,
     thread: Arc<CodexThread>,
     ready: oneshot::Sender<Result<SampledScore, LunaSamplerError>>,
     metrics: Option<Arc<dyn ExtensionMetrics>>,
@@ -95,10 +100,11 @@ pub(super) struct PreparedConversation {
     sampled_at: SystemTime,
 }
 
-// Authorization covers model settings; local config changes replace the backend.
 #[derive(PartialEq)]
 struct ReuseKey {
     authorization: ScoreAuthorization,
+    // A catalog refresh can change which entries the cursor counts without changing the parent model.
+    profile: ContextProfile,
     instructions: RenderedFragment,
     parent_compaction: Option<ResponseItem>,
 }
@@ -116,22 +122,30 @@ impl ConversationBackend {
             sampler,
             capacity: Arc::new(Mutex::new(Arc::new(Semaphore::new(MAX_OUTSTANDING)))),
             generation: Arc::new(()),
-            active: Arc::new(AtomicBool::new(/*v*/ true)),
+            active: watch::Sender::new(/*init*/ true),
         }
     }
 
     pub(super) fn install(thread: &ExtensionData, backend: Self) {
-        Self::stop(thread);
+        Self::retire(thread);
         thread.insert(Mutex::new(Arc::new(backend)));
     }
 
-    pub(super) fn stop(thread: &ExtensionData) {
-        if let Some(owner) = thread.remove::<Mutex<Arc<Self>>>() {
-            owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .active
-                .store(/*val*/ false, Ordering::Release);
+    fn retire(thread: &ExtensionData) -> Option<watch::Sender<bool>> {
+        let owner = thread.remove::<Mutex<Arc<Self>>>()?;
+        let active = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .clone();
+        active.send_replace(/*value*/ false);
+        Some(active)
+    }
+
+    pub(super) async fn stop(thread: &ExtensionData) {
+        if let Some(active) = Self::retire(thread) {
+            // Each classifier keeps a receiver through its final usage write.
+            active.closed().await;
         }
     }
 
@@ -188,12 +202,12 @@ impl ConversationBackend {
             sampler: Arc::clone(&self.sampler),
             capacity: Arc::clone(&self.capacity),
             generation: Arc::new(()),
-            active: Arc::clone(&self.active),
+            active: self.active.clone(),
         }
     }
 
     fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        *self.active.borrow()
     }
 
     pub(super) fn reserve(
@@ -216,7 +230,7 @@ impl ConversationBackend {
                 sampler: Arc::clone(&self.sampler),
                 _permit: permit,
                 generation: Arc::downgrade(&self.generation),
-                active: Arc::clone(&self.active),
+                active: self.active.clone(),
             })
         })();
         (index, reservation)
@@ -224,21 +238,46 @@ impl ConversationBackend {
 }
 
 impl Reservation {
+    async fn validate_authorization(
+        &self,
+        authorization: &ScoreAuthorization,
+        thread: &CodexThread,
+        pending: &PendingScore,
+    ) -> Result<(), LunaSamplerError> {
+        let active = || *self.active.borrow() && self.generation.strong_count() > 0;
+        if !active() {
+            return Err(LunaSamplerError::Superseded);
+        }
+        let current = authorization.is_current(thread).await;
+        if !active() || pending.is_expired() {
+            return Err(LunaSamplerError::Superseded);
+        }
+        match current {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(LunaSamplerError::Superseded),
+            Err(_) => Err(LunaSamplerError::RootEvidenceUnavailable),
+        }
+    }
+
     pub(super) async fn prepare(
         self,
         mut request: ConversationRequest,
     ) -> Option<PreparedConversation> {
         request.sampling.pending_score = Some(request.pending_score.clone());
-        if !self.active.load(Ordering::Acquire)
-            || self.generation.strong_count() == 0
-            || !request.authorization.is_current(&request.thread).await
-            || request.pending_score.is_expired()
+        if let Err(error) = self
+            .validate_authorization(
+                &request.authorization,
+                &request.thread,
+                &request.pending_score,
+            )
+            .await
         {
-            let _ = request.ready.send(Err(LunaSamplerError::Superseded));
+            let _ = request.ready.send(Err(error));
             return None;
         }
         let key = ReuseKey {
             authorization: request.authorization,
+            profile: request.evidence.profile.clone(),
             instructions: request.sampling.instructions.clone(),
             parent_compaction: request.sampling.parent_compaction.clone(),
         };
@@ -247,23 +286,26 @@ impl Reservation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut state = previous
+        let previous = previous
             // Delayed preparation must never import a later action's evidence.
-            .filter(|previous| previous.index < self.index && previous.key == key)
+            .filter(|previous| previous.index < self.index && previous.key == key);
+        let fresh_tokens = previous.as_ref().and_then(|previous| previous.fresh_tokens);
+        let mut state = previous
             .and_then(|previous| previous.state.snapshot().cloned())
             .map(ConversationState::from)
             .unwrap_or_default();
-        let had_history = state.snapshot().is_some();
+        let snapshot = state.snapshot();
+        let had_history = snapshot.is_some();
+        let reported_prefix = snapshot.and_then(|snapshot| snapshot.history().reported_tokens);
         let review_request = request
             .sampling
-            .prepare_retained(
-                &request.evidence,
-                &mut state,
-                self.sampler.max_input_tokens(),
-            )
+            .prepare_retained(&request.evidence, &mut state, request.max_input_tokens)
             .filter(|review_request| {
-                review_request.existing_context_tokens == 0
-                    || review_request.input_tokens <= request.reset_token_limit
+                review_request.fits_reset_limit(
+                    request.reset_token_limit,
+                    reported_prefix,
+                    fresh_tokens,
+                )
             })
             .or_else(|| {
                 if !had_history {
@@ -273,7 +315,7 @@ impl Reservation {
                 request.sampling.prepare_retained(
                     &request.evidence,
                     &mut state,
-                    self.sampler.max_input_tokens(),
+                    request.max_input_tokens,
                 )
             });
         let Some(review_request) = review_request else {
@@ -289,12 +331,12 @@ impl Reservation {
             review_request.existing_context_tokens,
             review_request.input_tokens,
         );
-        drop(request.evidence);
         Some(PreparedConversation {
             reservation: self,
             request: review_request,
             sampling: request.sampling,
             key,
+            fresh_tokens,
             state,
             thread: request.thread,
             ready: request.ready,
@@ -308,8 +350,12 @@ impl Reservation {
 impl PreparedConversation {
     /// Publishes the first score, then drains and commits only valid completed history.
     pub(super) async fn run(mut self) {
+        let mut active = self.reservation.active.subscribe();
         // A caller can retain prepared input while authorization or admission expires.
-        let authorization_is_current = self.key.authorization.is_current(&self.thread).await;
+        let authorization = self
+            .reservation
+            .validate_authorization(&self.key.authorization, &self.thread, &self.pending_score)
+            .await;
         let history_superseded = self
             .reservation
             .history
@@ -318,40 +364,52 @@ impl PreparedConversation {
             .as_ref()
             .is_some_and(|history| history.index > self.reservation.index);
         // Keep requests that can still contribute either a score or retained history.
-        if !authorization_is_current
-            || !self.reservation.active.load(Ordering::Acquire)
-            || self.reservation.generation.strong_count() == 0
-            || self.pending_score.is_expired()
-            || (history_superseded
-                && self
-                    .pending_score
-                    .progress
-                    .inspect(/*call_id*/ None)
-                    .sampled_at
-                    .is_some_and(|sampled_at| sampled_at > self.sampled_at))
+        if history_superseded
+            && self
+                .pending_score
+                .progress
+                .inspect(/*call_id*/ None)
+                .sampled_at
+                .is_some_and(|sampled_at| sampled_at > self.sampled_at)
         {
             let _ = self.ready.send(Err(LunaSamplerError::Superseded));
             return;
         }
+        if let Err(error) = authorization {
+            let _ = self.ready.send(Err(error));
+            return;
+        }
         let cursor = self.request.cursor;
         let pending_truncations = std::mem::take(&mut self.request.truncations);
+        self.sampling.usage = Some(Arc::new(super::sampler::ClassifierUsage {
+            thread: Arc::clone(&self.thread),
+            parent_turn_id: self.sampling.parent_turn_id.clone(),
+            _active: active.clone(),
+        }));
         let sample = ConversationSample {
             input: self.request,
             sampling: self.sampling,
         };
         let history = tokio::select! {
             biased;
+            _ = active.changed() => None,
             () = self.pending_score.expired() => None,
             history = self.reservation.sampler.sample_retained(sample, self.ready) => history,
         };
+        drop(active);
         if let Some(history) = history
-            && self.key.authorization.is_current(&self.thread).await
-            && self.reservation.active.load(Ordering::Acquire)
+            && let Ok(true) = self.key.authorization.is_current(&self.thread).await
+            && *self.reservation.active.borrow()
             && self.reservation.generation.strong_count() > 0
         {
             let mut truncations = super::truncation::ClassificationTruncations::default();
             truncations.extend(pending_truncations);
             truncations.emit(self.metrics.as_deref());
+            let fresh_tokens = if self.state.completed_review_count() == 0 {
+                history.reported_tokens
+            } else {
+                self.fresh_tokens
+            };
             self.state.complete_review(cursor);
             self.state.commit_snapshot(history);
             let mut latest = self
@@ -366,6 +424,7 @@ impl PreparedConversation {
                 *latest = Some(Arc::new(CompletedConversation {
                     index: self.reservation.index,
                     key: self.key,
+                    fresh_tokens,
                     state: self.state,
                 }));
             }

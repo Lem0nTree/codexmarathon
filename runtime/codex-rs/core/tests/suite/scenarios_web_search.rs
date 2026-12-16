@@ -1,21 +1,13 @@
 //! Model-visible context for standalone web search.
 
 use super::*;
-use anyhow::Context;
-use codex_history::CodexHarnessMetadata;
-use codex_history::RolloutItem;
+use codex_api::SEARCH_MCP_CONTEXT_KEY;
 use codex_protocol::config_types::WebSearchMode;
-use codex_protocol::openai_models::WebSearchProvider;
 use core_test_support::apps_test_server::AppsTestServer;
-use core_test_support::apps_test_server::apps_enabled_builder;
-use core_test_support::responses::ev_function_call;
-use core_test_support::responses::ev_tool_search_call;
-use core_test_support::test_codex::TestCodexBuilder;
+use core_test_support::apps_test_server::recorded_apps_tool_calls;
+use core_test_support::runtime_auth::PROBE_SERVER;
+use core_test_support::runtime_auth::run_harness_through_proxy;
 use pretty_assertions::assert_eq;
-use serde_json::Value;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use wiremock::Mock;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::body_partial_json;
@@ -112,636 +104,366 @@ async fn literature_search_and_open() -> Result<()> {
     Ok(())
 }
 
-fn literature_search_pin() -> Value {
-    json!({"config":{"tool_type":"SonicBrowserToolV99","allow_literature_search":true}})
-}
+const SEARCH_NAMESPACE: &str = "mcp__codex_apps__search";
+const WEB_RUN: &str = "_service_web_run";
 
-async fn mount_model_search(
-    server: &wiremock::MockServer,
-    available: &Arc<AtomicBool>,
-) -> Result<AppsTestServer> {
-    let mut tool = json!({
-        "name": "search_service.web_run", "description": "Find papers on the web.",
-        "annotations": {"readOnlyHint": true},
-        "inputSchema": {"type":"object","properties":{"system2_search_query":{"type":"array"},"open":{"type":"array"}}},
-        "_meta": {"connector_id": codex_mcp::SEARCH_CONNECTOR,"connector_name":"search_service"}
-    });
-    tool["inputSchema"]["properties"]["literature_search_query"] = json!({"type":"array"});
-    let pin = literature_search_pin();
-    tool["_meta"]["_codex_apps"] = json!({"invocation_context":pin});
-    let apps =
-        AppsTestServer::mount_with_tools(server, Arc::new(Mutex::new(vec![tool.clone()]))).await?;
-    // Host-owned Apps catalogs can exceed the generic MCP limit of 2,048 tools.
-    let mut catalog: Vec<_> = (0..2_048)
-        .map(|n| json!({"name":format!("other_{n}"),"inputSchema":{"type":"object"}}))
-        .collect();
-    catalog.push(tool);
-    let available = Arc::clone(available);
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({
-            "method":"tools/list","params":{"_meta":{"x-codex-turn-metadata":{"mcp_request_meta":{
-                "selected_connector_ids":[codex_mcp::SEARCH_CONNECTOR]
-            }}}}
-        })))
-        .respond_with(move |request: &wiremock::Request| {
-            let body: serde_json::Value = request.body_json().expect("tools/list request JSON");
-            let mut response = json!({"jsonrpc":"2.0","id":body["id"]});
-            if available.load(Ordering::SeqCst) {
-                response["result"] = json!({"tools":catalog});
-            } else {
-                response["error"] = json!({"code":-32603,"message":"discovery unavailable"});
-            }
-            ResponseTemplate::new(200).set_body_json(response)
-        })
-        .with_priority(1)
-        .expect(2..)
-        .mount(server)
-        .await;
-    Ok(apps)
-}
-
-fn model_search_builder(apps: &AppsTestServer, tool_mode: ToolMode) -> TestCodexBuilder {
+fn search_mcp_builder() -> core_test_support::test_codex::TestCodexBuilder {
     let auth = codex_core::test_support::auth_manager_from_auth(
         CodexAuth::create_dummy_chatgpt_auth_for_testing(),
     );
     let mut extensions = ExtensionRegistryBuilder::new();
     codex_web_search_extension::install(&mut extensions, Arc::clone(&auth));
-    apps_enabled_builder(apps.chatgpt_base_url.clone())
-        .with_auth_manager(auth)
-        .with_extensions(Arc::new(extensions.build()))
-        .with_config(move |config| {
-            configure_scenario_catalog(config);
-            if tool_mode == ToolMode::CodeMode {
-                config
-                    .features
-                    .enable(Feature::CodeMode)
-                    .expect("enable code mode");
-            }
-            config
-                .features
-                .enable(Feature::StandaloneWebSearch)
-                .expect("enable standalone web search");
-            config
-                .web_search_mode
-                .set(WebSearchMode::Live)
-                .expect("set live web search mode");
-        })
-        .with_model_info_override("native-paper", |model| {
-            model.web_search_provider = Some(WebSearchProvider::Standalone);
-            model.tool_mode = Some(ToolMode::Direct);
-        })
-        .with_model_info_override("hosted-paper", move |model| {
-            model.web_search_provider = Some(WebSearchProvider::SearchMcp);
-            model.tool_mode = Some(tool_mode);
-            if tool_mode == ToolMode::CodeMode {
-                model
-                    .experimental_supported_tools
-                    .push("test_sync_tool".into());
-            }
-            model.supports_search_tool = true;
-            model
-                .experimental_supported_tools
-                .push("literature_search_query".into());
-        })
-}
-
-fn rewrite_rollout_response_metadata(
-    path: &std::path::Path,
-    mut rewrite: impl FnMut(&mut CodexHarnessMetadata),
-) -> Result<()> {
-    let mut rollout = Vec::new();
-    for original in std::fs::read_to_string(path)?.lines() {
-        let mut line = codex_rollout::parse_rollout_line(original)?;
-        if let RolloutItem::ResponseItem(item) = &mut line.item
-            && let Some(metadata) = item.metadata.as_mut()
-        {
-            rewrite(metadata);
-        }
-        rollout.push(serde_json::to_string(&line)?);
-    }
-    let rollout = rollout.join("\n");
-    std::fs::write(path, format!("{rollout}\n"))?;
-    Ok(())
+    core_test_support::apps_test_server::search_capable_apps_builder(
+        codex_model_provider::DEFAULT_CHATGPT_BASE_URL,
+    )
+    .with_auth_manager(auth)
+    .with_extensions(Arc::new(extensions.build()))
+    .with_config(|config| {
+        config.model_provider.base_url =
+            Some(codex_model_provider_info::CHATGPT_CODEX_BASE_URL.to_owned());
+        config.use_search_mcp = Some(true);
+        config
+            .web_search_mode
+            .set(WebSearchMode::Cached)
+            .expect("fixture allows Cached search");
+        config.web_search_mode_was_explicit = true;
+        config.web_search_config = Some(
+            serde_json::from_value(json!({"filters":{"allowed_domains":["example.org"]}}))
+                .expect("fixture Search filters"),
+        );
+        config
+            .features
+            .disable(Feature::StandaloneWebSearch)
+            .expect("fixture can disable standalone Search");
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn model_selected_search_preserves_discovery_and_call_history() -> Result<()> {
-    use codex_protocol::protocol::ThreadSettingsOverrides;
+async fn search_mcp_model_calls_use_issuing_step_policy() -> Result<()> {
+    use codex_protocol::models::PermissionProfile;
+    use codex_protocol::protocol::SessionSource;
+    use codex_protocol::protocol::SubAgentSource;
 
     skip_if_no_network!(Ok(()));
+    if std::env::var_os(PROBE_SERVER).is_some() {
+        let fixture = start_mock_server().await;
+        let test = search_mcp_builder().build_with_auto_env(&fixture).await?;
+        core_test_support::wait_for_mcp_server(&test.codex, "codex_apps").await?;
+        let incoming = json!({
+            "mode": "live",
+            "is_web_access_restricted": false,
+            "allowed_domains": ["docs.example.org"],
+            "blocked_domains": ["private.example.org"],
+            "session_persistent": false,
+            "session_ttl_seconds": 432000,
+            "session_expires_at": "2027-01-01T00:00:00Z",
+            "thread_id": "forged",
+        });
+        submit_search_turn(&test.codex, incoming).await?;
+        let parent = test.session_configured.thread_id;
+        let mut options = test.start_thread_options().await;
+        options
+            .config
+            .permissions
+            .set_permission_profile(PermissionProfile::Disabled)?;
+        options.config.web_search_config = Some(serde_json::from_value(
+            json!({"filters":{"allowed_domains":["child.example.org"]}}),
+        )?);
+        options.config.ephemeral = true;
+        options.session_source = Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: parent,
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        }));
+        let child = test
+            .thread_manager
+            .spawn_legacy_subagent(parent, options)
+            .await?;
+        assert_ne!(child.thread_id, parent);
+        core_test_support::wait_for_mcp_server(&child.thread, "codex_apps").await?;
+        submit_search_turn(
+            &child.thread,
+            json!({"mode": "cached", "is_web_access_restricted": true}),
+        )
+        .await?;
+        child.thread.shutdown_and_wait().await?;
+        test.codex.shutdown_and_wait().await?;
+        return Ok(());
+    }
+
     let server = start_mock_server().await;
-    let discovery_available = Arc::new(AtomicBool::new(true));
-    let apps = mount_model_search(&server, &discovery_available).await?;
-    let pin = literature_search_pin();
-    let search = json!({"literature_search_query":[{"q":"FlashAttention-2"}]});
-    let reference_issued = Arc::new(AtomicBool::new(false));
-    let issued = Arc::clone(&reference_issued);
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({
-            "method":"tools/call","params":{"name":"search_service.web_run","arguments":search,
-            "_meta":{"_codex_apps":{"invocation_context":pin}}}
-        })))
-        .respond_with(move |request: &wiremock::Request| {
-            let body: serde_json::Value = request.body_json().unwrap();
-            issued.store(true, Ordering::SeqCst);
-            ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":body["id"],
-        "result":{"content":[{"type":"text","text":"[turn0academia0] FlashAttention-2 by Tri Dao."}]}}))
-        })
-        .with_priority(1)
-        .expect(1)
-        .mount(&server)
-        .await;
-    let open = json!({"open":[{"ref_id":"turn0academia0"}]});
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({
-            "method":"tools/call","params":{"name":"search_service.web_run","arguments":open,
-            "_meta":{"_codex_apps":{"invocation_context":pin}}}
-        })))
-        .respond_with(move |request: &wiremock::Request| {
-            let body: serde_json::Value = request.body_json().unwrap();
-            let text = if reference_issued.load(Ordering::SeqCst) {
-                "The paper reports a 2x speedup."
-            } else {
-                "Unknown reference."
-            };
-            ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":body["id"],
-                "result":{"content":[{"type":"text","text":text}]}}))
-        })
-        .with_priority(1)
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/alpha/search"))
-        .respond_with(ResponseTemplate::new(400))
-        .expect(0)
-        .mount(&server)
-        .await;
+    AppsTestServer::mount_search_mcp(&server, "web_run").await?;
     let responses = mount_sse_sequence(
         &server,
         vec![
             sse(vec![
-                ev_tool_search_call("find-search", &json!({"query":"search_service web_run"})),
-                ev_completed("lookup"),
+                ev_function_call_with_namespace("parent-search", SEARCH_NAMESPACE, WEB_RUN, "{}"),
+                ev_completed("parent-start"),
             ]),
             sse(vec![
-                ev_function_call_with_namespace(
-                    "paper-search",
-                    "mcp__codex_apps__search_service",
-                    "_web_run",
-                    &search.to_string(),
-                ),
-                ev_completed("search"),
+                ev_assistant_message("parent", "Ready."),
+                ev_completed("parent-done"),
             ]),
             sse(vec![
-                ev_assistant_message("author", "The paper is by Tri Dao."),
-                ev_completed("first"),
+                ev_function_call_with_namespace("child-search", SEARCH_NAMESPACE, WEB_RUN, "{}"),
+                ev_completed("child-start"),
             ]),
-            sse(vec![
-                ev_assistant_message("unavailable", "Search is temporarily unavailable."),
-                ev_completed("outage"),
-            ]),
-            sse(vec![
-                ev_tool_search_call("find-open", &json!({"query":"search_service web_run"})),
-                ev_completed("lookup-open"),
-            ]),
-            sse(vec![
-                ev_function_call_with_namespace(
-                    "open",
-                    "mcp__codex_apps__search_service",
-                    "_web_run",
-                    &open.to_string(),
-                ),
-                ev_completed("opened"),
-            ]),
-            sse(vec![
-                ev_assistant_message("speed", "It reports a 2x speedup."),
-                ev_completed("second"),
-            ]),
-            sse(vec![
-                ev_assistant_message("recap", "Tri Dao reports a 2x speedup."),
-                ev_completed("third"),
-            ]),
+            sse(vec![ev_completed("child-done")]),
         ],
     )
     .await;
-    let mut test = model_search_builder(&apps, ToolMode::Direct)
-        .with_model_info_override("hosted-paper", |model| {
-            model.web_search_provider = None;
+    run_harness_through_proxy(
+        &server,
+        "suite::scenarios::web_search::search_mcp_model_calls_use_issuing_step_policy",
+        /*realtime_target*/ None,
+    )
+    .await?;
+    let calls = recorded_apps_tool_calls(&server).await;
+    assert_eq!(calls.len(), 2, "{:?}", responses.requests());
+    assert_eq!(calls[0]["params"]["_meta"]["callId"], "parent-search");
+    let (request, policy) = search_mcp_wire_policy(&calls[0]["params"]["_meta"])?;
+    assert_eq!(request["unrelated"], "preserved");
+    assert_eq!(
+        policy,
+        json!({
+            "mode": "cached",
+            "is_web_access_restricted": true,
+            "allowed_domains": ["example.org"],
+            "blocked_domains": ["private.example.org"],
+            "session_persistent": false,
+            "session_ttl_seconds": 432000,
+            "session_expires_at": "2027-01-01T00:00:00Z",
         })
-        .build_with_auto_env(&server)
-        .await?;
-    test.submit_turn("Find the FlashAttention-2 paper.").await?;
-    let rollout_path = test.codex.rollout_path().context("rollout path")?;
-    test.codex.shutdown_and_wait().await?;
-    let mut replaced_legacy_checkpoint = false;
-    rewrite_rollout_response_metadata(&rollout_path, |metadata| {
-        if let Some(attribution) = metadata.mcp_attribution.as_mut() {
-            *attribution = Default::default();
-            replaced_legacy_checkpoint = true;
-        }
-    })?;
-    assert!(
-        replaced_legacy_checkpoint,
-        "first turn should persist legacy MCP attribution"
     );
-    test = model_search_builder(&apps, ToolMode::Direct)
-        .restart_with_auto_env(&server, &test)
-        .await?;
-    discovery_available.store(false, Ordering::SeqCst);
-    test.submit_turn("Open the paper and check its speedup.")
-        .await?;
-    discovery_available.store(true, Ordering::SeqCst);
-    test.submit_turn("Try opening the same paper again.")
-        .await?;
-    test.codex
-        .start_or_steer_turn(
-            TurnInputRequest::user_input(vec![text("Summarize the result.")]).with_thread_settings(
-                ThreadSettingsOverrides {
-                    model: Some("native-paper".into()),
-                    ..Default::default()
-                },
-            ),
-        )
-        .await?;
-    wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+    let meta = &calls[1]["params"]["_meta"];
+    assert_eq!(meta["callId"], "child-search");
+    let (_, policy) = search_mcp_wire_policy(meta)?;
+    assert_eq!(
+        policy,
+        json!({
+            "mode": "live",
+            "is_web_access_restricted": false,
+            "allowed_domains": ["child.example.org"],
+            "session_persistent": false,
+        })
+    );
+    Ok(())
+}
+
+async fn submit_search_turn(
+    thread: &codex_core::CodexThread,
+    incoming: serde_json::Value,
+) -> Result<()> {
+    let request_meta = json!({
+        (SEARCH_MCP_CONTEXT_KEY): incoming.to_string(),
+        "unrelated": "preserved",
+    });
+    let request = codex_core::TurnInputRequest::user_input(vec![
+        codex_protocol::user_input::UserInput::Text {
+            text: "Find the source.".into(),
+            text_elements: Vec::new(),
+        },
+    ])
+    .with_responses_metadata(Some(
+        [("mcp_request_meta".into(), request_meta.to_string())].into(),
+    ));
+    thread.start_or_steer_turn(request).await?;
+    core_test_support::wait_for_event(thread, |event| {
+        matches!(event, codex_protocol::protocol::EventMsg::TurnComplete(_))
+    })
+    .await;
+    Ok(())
+}
+
+fn search_mcp_wire_policy(
+    meta: &serde_json::Value,
+) -> Result<(serde_json::Value, serde_json::Value)> {
+    let turn = &meta["x-codex-turn-metadata"];
+    let request: serde_json::Value = serde_json::from_str(
+        turn["mcp_request_meta"]
+            .as_str()
+            .expect("encoded MCP request metadata"),
+    )?;
+    let policy = serde_json::from_str(
+        request[SEARCH_MCP_CONTEXT_KEY]
+            .as_str()
+            .expect("encoded Search context"),
+    )?;
+    Ok((request, policy))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_mcp_model_rejects_a_mismatched_route_before_sending() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    if std::env::var_os(PROBE_SERVER).is_some() {
+        let metrics = codex_otel::MetricsClient::new(
+            codex_otel::MetricsConfig::in_memory(
+                "test",
+                "codex-core",
+                "test",
+                opentelemetry_sdk::metrics::InMemoryMetricExporter::default(),
+            )
+            .with_runtime_reader(),
+        )?;
+        let test = search_mcp_builder()
+            .with_thread_extension(metrics)
+            .build_with_auto_env(&server)
+            .await?;
+        core_test_support::wait_for_mcp_server(&test.codex, "codex_apps").await?;
+        test.submit_turn("Find the source.").await?;
+        super::super::client_websockets::assert_counter(
+            &test.codex.session_telemetry().snapshot_metrics()?,
+            "codex.search_mcp.execution_denied",
+            [],
+            &[([], 1)],
+        );
+        test.codex.shutdown_and_wait().await?;
+        return Ok(());
+    }
+    AppsTestServer::mount_search_mcp(&server, "legal_search").await?;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_function_call_with_namespace(
+                    "mismatched-search",
+                    SEARCH_NAMESPACE,
+                    WEB_RUN,
+                    "{}",
+                ),
+                ev_completed("start"),
+            ]),
+            sse(vec![ev_completed("done")]),
+        ],
+    )
+    .await;
+    run_harness_through_proxy(
+        &server,
+        "suite::scenarios::web_search::search_mcp_model_rejects_a_mismatched_route_before_sending",
+        /*realtime_target*/ None,
+    )
+    .await?;
+    assert!(recorded_apps_tool_calls(&server).await.is_empty());
     let requests = responses.requests();
-    assert_eq!(requests.len(), 8);
-    assert!(
-        requests[0]
-            .tool_by_name("mcp__codex_apps__search_service", "_web_run")
-            .is_none()
-    );
     assert!(
         requests[1]
-            .tool_search_output("find-search")
+            .function_call_output("mismatched-search")
             .to_string()
-            .contains("literature_search_query")
+            .contains("Search resource URI does not match registered action")
     );
-    let output = requests[2].function_call_output("paper-search");
-    assert!(output.to_string().contains("Tri Dao"), "{output}");
-    assert!(requests[3].tool_by_name("web", "run").is_none());
-    let output = requests[6].function_call_output("open");
-    assert!(output.to_string().contains("2x"), "{output}");
-    insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
-        "MCP returns a paper reference. A discovery outage withholds native search, then MCP opens the same reference after recovery. Switching to a standalone model retains the history.",
-        &requests,
-        &ContextSnapshotOptions::default()
-            .rewrite_known_segments()
-            .include_request_settings(),
-    ));
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn metadata_free_history_withholds_native_fallback() -> Result<()> {
+async fn search_model_switch() -> Result<()> {
+    use core_test_support::apps_test_server::recorded_apps_tool_call_by_name;
+    use core_test_support::responses::sse_completed;
+
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
-    let discovery_available = Arc::new(AtomicBool::new(true));
-    let apps = mount_model_search(&server, &discovery_available).await?;
-    let responses = mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-                ev_assistant_message("imported", "Keep the imported reference [turn0search0]."),
-                ev_completed("imported"),
-            ]),
-            sse(vec![
-                ev_assistant_message("outage", "Search is temporarily unavailable."),
-                ev_completed("outage"),
-            ]),
-        ],
-    )
-    .await;
-    let mut test = model_search_builder(&apps, ToolMode::Direct)
-        .build_with_auto_env(&server)
-        .await?;
-    test.submit_turn("Remember this imported search result.")
-        .await?;
-    let rollout_path = test.codex.rollout_path().context("rollout path")?;
-    test.codex.shutdown_and_wait().await?;
-    let mut removed_checkpoint = false;
-    rewrite_rollout_response_metadata(&rollout_path, |metadata| {
-        removed_checkpoint |= metadata.model_search_state.take().is_some();
-        metadata.mcp_attribution = None;
-    })?;
-    assert!(
-        removed_checkpoint,
-        "first turn should persist model search state"
-    );
-    test = model_search_builder(&apps, ToolMode::Direct)
-        .restart_with_auto_env(&server, &test)
-        .await?;
-    discovery_available.store(false, Ordering::SeqCst);
-    test.submit_turn("Open the imported reference.").await?;
-
-    let requests = responses.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].tool_by_name("web", "run").is_none());
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_fallback_reference_survives_discovery_recovery_and_resume() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    let server = start_mock_server().await;
-    let available = Arc::new(AtomicBool::new(false));
-    let apps = mount_model_search(&server, &available).await?;
-    let mut test = model_search_builder(&apps, ToolMode::Direct)
-        .build_with_auto_env(&server)
-        .await?;
-    // Merely offering fallback during an outage must not pin a healthy thread to native.
-    let idle = mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-                ev_assistant_message("hello", "Hello."),
-                ev_completed("hello"),
-            ]),
-            sse(vec![
-                ev_tool_search_call("lookup", &json!({"query":"search_service web_run"})),
-                ev_completed("lookup"),
-            ]),
-            sse(vec![
-                ev_assistant_message("ready", "Search is ready."),
-                ev_completed("ready"),
-            ]),
-        ],
-    )
-    .await;
-    test.submit_turn("Say hello.").await?;
-    available.store(true, Ordering::SeqCst);
-    test.submit_turn("Look up the search tool.").await?;
-    let requests = idle.requests();
-    assert!(requests[0].tool_by_name("web", "run").is_some());
-    assert!(
-        requests[2]
-            .tool_search_output("lookup")
-            .to_string()
-            .contains("literature_search_query")
-    );
-
-    let search = json!({"search_query":[{"q":"FlashAttention-2"}]});
-    let open = json!({"open":[{"ref_id":"turn0search0"}]});
-
-    let mut browser_session = None;
-    for (id, commands, output) in [
-        ("search", search, "[turn0search0] FlashAttention-2"),
-        ("open", open.clone(), "Tri Dao reports a 2x speedup."),
-        ("reopen", open, "Tri Dao reports a 2x speedup."),
-    ] {
-        let first_turn = id == "search";
-        available.store(!first_turn, Ordering::SeqCst);
-        if id == "reopen" {
-            test = model_search_builder(&apps, ToolMode::Direct)
-                .restart_with_auto_env(&server, &test)
-                .await?;
+    if std::env::var_os(PROBE_SERVER).is_some() {
+        let test = search_mcp_builder()
+            .with_model_info_override("alternate", |model| model.supports_search_tool = true)
+            .with_model("gpt-5.5")
+            .build_with_auto_env(&server)
+            .await?;
+        wait_for_mcp_server(&test.codex, "codex_apps").await?;
+        for (model, prompt) in [
+            ("alternate", "Use the fallback."),
+            ("alternate", "Retry and search."),
+            ("gpt-5.5", "Switch back."),
+        ] {
+            let mut input = TurnInputRequest::user_input(vec![text(prompt)]);
+            input.thread_settings.model = Some(model.into());
+            test.codex.start_or_steer_turn(input).await?;
+            core_test_support::wait_for_successful_turn(&test.codex).await;
         }
-        let native = Mock::given(method("POST"))
-            .and(path("/v1/alpha/search"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":output})))
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
-        let responses = mount_sse_sequence(
-            &server,
-            vec![
-                sse(vec![
-                    ev_function_call_with_namespace(id, "web", "run", &commands.to_string()),
-                    ev_completed("tool"),
-                ]),
-                sse(vec![
-                    ev_assistant_message("answer", output),
-                    ev_completed("answer"),
-                ]),
-            ],
-        )
-        .await;
-        test.submit_turn(if first_turn {
-            "Find the paper."
-        } else {
-            "Open the paper you found."
-        })
-        .await?;
-        let requests = responses.requests();
-        assert!(requests[0].tool_by_name("web", "run").is_some());
-        let result = requests[1].function_call_output(id);
-        assert!(result.to_string().contains(output), "{result}");
-        let body: Value = native.received_requests().await[0].body_json()?;
-        assert_eq!(body["commands"], commands);
-        let session_id = body["id"].as_str().context("native search session ID")?;
-        assert_eq!(
-            browser_session
-                .get_or_insert_with(|| session_id.to_owned())
-                .as_str(),
-            session_id
-        );
+        test.codex.shutdown_and_wait().await?;
+        return Ok(());
     }
-    assert!(
-        core_test_support::apps_test_server::recorded_apps_tool_calls(&server)
-            .await
-            .is_empty()
-    );
-    Ok(())
-}
 
-#[test_case::test_case(false; "unused_offer_releases_provider")]
-#[test_case::test_case(true; "executed_call_keeps_provider")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_native_fallback(used: bool) -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    let server = start_mock_server().await;
-    let available = Arc::new(AtomicBool::new(false));
-    let apps = mount_model_search(&server, &available).await?;
-    let test = model_search_builder(&apps, ToolMode::Direct)
-        .with_config(|config| {
-            config
-                .features
-                .disable(Feature::StandaloneWebSearch)
-                .expect("disable standalone web search");
-        })
-        .with_model_info_override("hosted-paper", |model| model.use_responses_lite = false)
-        .build_with_auto_env(&server)
-        .await?;
-    let mut events = Vec::new();
-    if used {
-        events.push(
-            core_test_support::responses::ev_web_search_call_added_partial("native", "in_progress"),
-        );
-        events.push(core_test_support::responses::ev_web_search_call_done(
-            "native",
-            "completed",
-            "FlashAttention-2",
-        ));
-    }
-    events.extend([
-        ev_assistant_message("first", "Ready."),
-        ev_completed("first"),
-    ]);
-    let responses = mount_sse_sequence(
-        &server,
-        vec![
-            sse(events),
-            sse(vec![
-                ev_assistant_message("second", "Ready."),
-                ev_completed("second"),
-            ]),
-        ],
-    )
-    .await;
-    test.submit_turn("Look for the paper.").await?;
-    available.store(true, Ordering::SeqCst);
-    test.submit_turn("Continue.").await?;
-    let native_offers: Vec<_> = responses
-        .requests()
-        .iter()
-        .map(|request| {
-            request.body_json()["tools"]
-                .as_array()
-                .expect("request tools array")
-                .iter()
-                .any(|tool| tool["type"] == "web_search")
-        })
-        .collect();
-    assert_eq!(native_offers, vec![true, used]);
-    Ok(())
-}
+    AppsTestServer::mount_without_tools(&server).await?;
+    let original = AppsTestServer::search_mcp_tool("web_run");
+    let mut alternate = original.clone();
+    alternate["inputSchema"]["properties"] = json!({"n_results":{"type":"integer"}});
+    let context = json!({"version":1,"config":{"tool_type":"alternate"}});
+    alternate["_meta"]["_codex_apps"]["invocation_context"] = context.clone();
 
-#[test_case::test_case(false; "mcp_finishes_before_native_is_used")]
-#[test_case::test_case(true; "native_runs_before_retained_mcp_call")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn background_search_and_native_fallback(native_first: bool) -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    let server = start_mock_server().await;
-    let available = Arc::new(AtomicBool::new(true));
-    let apps = mount_model_search(&server, &available).await?;
-    let test = model_search_builder(&apps, ToolMode::CodeMode)
-        .build_with_auto_env(&server)
-        .await?;
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({"method":"tools/call","params":{"name":"search_service.web_run","_meta":{"_codex_apps":{"invocation_context":literature_search_pin()}}}})))
-        .respond_with(|request: &wiremock::Request| {
-            let body: Value = request.body_json().expect("tools/call request JSON");
-            ResponseTemplate::new(200).set_body_json(json!({
-                "jsonrpc":"2.0", "id":body["id"], "result":{"content":[{"type":"text","text":"[turn0academia0] FlashAttention-2"}]}
-            }))
+    // Startup, a failed switch, then a two-page retry. Cache hits must not relist.
+    let listing = |tool| json!({"result": {"tools": [tool]}});
+    let error = json!({"error": {"code": -32603, "message": "retry"}});
+    let next = json!({"result": {"tools": [], "nextCursor": "second"}});
+    let pages = [
+        ("gpt-5.5", None, listing(original)),
+        ("alternate", None, error),
+        ("alternate", None, next),
+        ("alternate", Some("second"), listing(alternate)),
+    ];
+    let pages = std::sync::Mutex::new(pages.into_iter());
+    Mock::given(body_partial_json(json!({"method":"tools/list"})))
+        .respond_with(move |req: &wiremock::Request| {
+            let body = req.body_json::<serde_json::Value>().unwrap();
+            let params = &body["params"];
+            let (model, cursor, mut reply) =
+                pages.lock().unwrap().next().expect("unexpected tools/list");
+            assert_eq!(params["_meta"]["x-codex-turn-metadata"]["model"], model);
+            assert_eq!(params["cursor"].as_str(), cursor);
+            reply["jsonrpc"] = json!("2.0");
+            reply["id"] = body["id"].clone();
+            ResponseTemplate::new(200).set_body_json(reply)
         })
-        .with_priority(1).expect(u64::from(!native_first)).mount(&server).await;
-
-    // The barrier holds the original step's MCP call until the next turn has offered native.
-    let barrier = json!({"barrier":{"id":"background-search","participants":2,"timeout_ms":60000}});
-    let pending = format!(
-        r#"yield_control();
-await tools.test_sync_tool({barrier});
-text((await tools.mcp__codex_apps__search_service_web_run({{literature_search_query:[{{q:"FlashAttention-2"}}]}})).content);"#
-    );
-    let first = mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-                ev_custom_tool_call("pending", "exec", &pending),
-                ev_completed("yielded"),
-            ]),
-            sse(vec![
-                ev_assistant_message("message", "Searching."),
-                ev_completed("first"),
-            ]),
-        ],
-    )
-    .await;
-    test.submit_turn("Start a background paper search.").await?;
-    let yielded = first.requests()[1].custom_tool_call_output("pending");
-    let running = yielded["output"]
-        .as_str()
-        .or_else(|| yielded.pointer("/output/0/text")?.as_str())
-        .expect("yielded exec output");
-    let cell_id = running
-        .lines()
-        .next()
-        .expect("yielded exec output line")
-        .strip_prefix("Script running with cell ID ")
-        .expect("yielded exec cell");
-    available.store(false, Ordering::SeqCst);
-    let native_commands = json!({"search_query":[{"q":"FlashAttention-2"}]});
-    Mock::given(method("POST"))
-        .and(path("/v1/alpha/search"))
-        .and(body_partial_json(json!({"commands":native_commands})))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"output":"[turn0search0] native paper"})),
-        )
-        .expect(u64::from(native_first))
+        .with_priority(1)
+        .expect(4)
         .mount(&server)
         .await;
-    let mut steps = Vec::new();
-    if native_first {
-        steps.push(sse(vec![
-            ev_function_call_with_namespace("native", "web", "run", &native_commands.to_string()),
-            ev_completed("native"),
-        ]));
-    }
-    steps.extend([
-        sse(vec![
-            ev_function_call("release", "test_sync_tool", &barrier.to_string()),
-            ev_completed("released"),
-        ]),
-        sse(vec![
-            ev_function_call_with_namespace(
-                "wait-search",
-                "functions",
-                "wait",
-                &json!({"cell_id":cell_id,"yield_time_ms":10000}).to_string(),
-            ),
-            ev_completed("waited"),
-        ]),
-        sse(vec![
-            ev_assistant_message("answer", "The background result is available."),
-            ev_completed("done"),
-        ]),
-    ]);
-    let second = mount_sse_sequence(&server, steps).await;
-    test.submit_turn("Wait for the paper.").await?;
-    let requests = second.requests();
-    assert!(
-        requests[0].tool_by_name("web", "run").is_some(),
-        "outage initially allows native"
-    );
-    let last = requests.last().expect("final response request");
-    let result = last.function_call_output("wait-search").to_string();
-    if native_first {
-        assert!(
-            requests[1]
-                .function_call_output("native")
-                .to_string()
-                .contains("turn0search0")
-        );
-        assert!(result.contains("native search"), "{result}");
-        assert!(
-            last.tool_by_name("web", "run").is_some(),
-            "the skipped MCP call must not change ownership"
-        );
-        available.store(true, Ordering::SeqCst);
-        let recovered = mount_sse_sequence(
-            &server,
-            vec![sse(vec![
-                ev_assistant_message("answer", "Ready."),
-                ev_completed("recovered"),
-            ])],
-        )
+
+    // Keep the snapshot independent of JSON key order in the Apps fixture's echoed metadata.
+    Mock::given(body_partial_json(json!({"method":"tools/call"})))
+        .respond_with(|req: &wiremock::Request| {
+            let body = req.body_json::<serde_json::Value>().unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": body["id"],
+                "result": {"content": [{"type": "text", "text": "Found."}]}
+            }))
+        })
+        .with_priority(1)
+        .mount(&server)
         .await;
-        test.submit_turn("Continue using the same paper.").await?;
-        assert!(
-            recovered
-                .single_request()
-                .tool_by_name("web", "run")
-                .is_some()
-        );
-    } else {
-        assert!(result.contains("turn0academia0"), "{result}");
-        assert!(
-            last.tool_by_name("web", "run").is_none(),
-            "MCP owns the reference"
-        );
+
+    let query =
+        ev_function_call_with_namespace("query", SEARCH_NAMESPACE, WEB_RUN, r#"{"n_results":2}"#);
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse_completed("fallback"),
+            sse(vec![query, ev_completed("retry")]),
+            sse_completed("cached"),
+            sse_completed("original"),
+        ],
+    )
+    .await;
+    run_harness_through_proxy(
+        &server,
+        "suite::scenarios::web_search::search_model_switch",
+        /*realtime_target*/ None,
+    )
+    .await?;
+    let call = recorded_apps_tool_call_by_name(&server, "search_service.web_run").await;
+    let meta = &call["params"]["_meta"]["_codex_apps"];
+    assert_eq!(meta["invocation_context"], context);
+    let requests = responses.requests();
+    for (request, switched) in requests.iter().zip([false, true, true, false]) {
+        let tool = request.tool_by_name(SEARCH_NAMESPACE, WEB_RUN).unwrap();
+        let properties = &tool["parameters"]["properties"];
+        assert_eq!(properties["n_results"].is_object(), switched);
     }
+    insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
+        "Search falls back on a failed model switch, retries on the next send, then reuses the original tools on return.",
+        &requests,
+        &ContextSnapshotOptions::default().rewrite_known_segments(),
+    ));
     Ok(())
 }

@@ -5,6 +5,7 @@ use codex_attachment_store::AttachmentMetadata;
 use codex_attachment_store::AttachmentStore;
 use codex_attachment_store::AttachmentStoreError;
 use codex_attachment_store::AttachmentStoreErrorKind;
+use codex_attachment_store::FormatSpecificMetadata;
 use codex_attachment_store::IsResolvableFuture;
 use codex_attachment_store::ResolveFuture;
 use codex_attachment_store::ResolveRequest;
@@ -67,10 +68,12 @@ const UPLOADED_FILE_ID: &str = "file_uploaded_image";
 
 #[derive(Default)]
 pub(super) struct RecordingFileAttachmentStore {
+    pub(super) audio_duration_ms: Option<u64>,
     pub(super) uploads: Mutex<Vec<UploadRequest>>,
     pub(super) resolve_errors: Mutex<HashMap<String, AttachmentStoreErrorKind>>,
     pub(super) resolves: Mutex<HashMap<String, usize>>,
     pub(super) resolve_barrier: Option<Arc<tokio::sync::Barrier>>,
+    pub(super) stall_next_resolve: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl AttachmentStore for RecordingFileAttachmentStore {
@@ -113,13 +116,29 @@ impl AttachmentStore for RecordingFileAttachmentStore {
             .get(request.file_id)
             .copied();
         let barrier = self.resolve_barrier.clone();
+        let stall = self
+            .stall_next_resolve
+            .lock()
+            .expect("resolve stalls lock")
+            .remove(request.file_id);
         Box::pin(async move {
+            if let Some(started) = stall {
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            }
             if let Some(barrier) = barrier {
                 barrier.wait().await;
             }
             match error_kind {
                 Some(kind) => Err(AttachmentStoreError::new(kind, "attachment unavailable")),
-                None => Ok(AttachmentMetadata::default()),
+                None => Ok(AttachmentMetadata {
+                    format_specific: self.audio_duration_ms.map(|duration_ms| {
+                        FormatSpecificMetadata::Audio(codex_attachment_store::AudioMetadata {
+                            duration_ms: Some(duration_ms),
+                        })
+                    }),
+                    ..Default::default()
+                }),
             }
         })
     }
@@ -598,8 +617,10 @@ async fn uploaded_images_preserve_user_message_display_history() -> anyhow::Resu
     let rollout_text = read_rollout_text(&rollout_path).await?;
     let mut persisted_user_items = Vec::new();
     for line in rollout_text.lines() {
-        if let RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) =
-            codex_rollout::parse_rollout_line(line)?.item
+        if let RolloutItem::EventMsg {
+            event: EventMsg::ItemCompleted(event),
+            ..
+        } = codex_rollout::parse_rollout_line(line)?.item
             && let TurnItem::UserMessage(item) = event.item
         {
             persisted_user_items.push(item);

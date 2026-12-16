@@ -89,6 +89,19 @@ impl UserVerificationRequests {
         })
     }
 
+    pub(super) fn contains(
+        &self,
+        thread_id: &str,
+        server_name: &str,
+        request_id: &RequestId,
+    ) -> bool {
+        self.pending.contains_key(&(
+            thread_id.to_string(),
+            server_name.to_string(),
+            request_id.clone(),
+        ))
+    }
+
     pub(super) fn is_pending(
         &self,
         thread_id: &str,
@@ -127,8 +140,8 @@ impl UserVerificationRequests {
         discarded
     }
 
-    pub(super) fn clear(&mut self) {
-        self.pending.clear();
+    pub(super) fn retain_threads(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.pending.retain(|(thread, _, _), _| keep(thread));
     }
 }
 

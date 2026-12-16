@@ -1,12 +1,19 @@
 use super::*;
+use crate::sandboxing::ExecOptions;
 use crate::tools::handlers::unified_exec::preparation::ExecCommandLifetime;
 use crate::tools::handlers::unified_exec::preparation::ParsedExecCommand;
 use crate::unified_exec::clamp_yield_time;
+use crate::unified_exec::process_tests::Cleanup;
+use crate::unified_exec::process_tests::remote_process_with_cleanup;
 use codex_exec_server::ExecOutputStream;
 use codex_network_proxy::ManagedNetworkSandboxContext;
 use codex_network_proxy::NetworkProxyConfig;
 use codex_network_proxy::RemoteNetworkProxyConfig;
 use codex_network_proxy::RemoteNetworkProxyLaunchConfig;
+use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::sandbox::SandboxOverride;
+use codex_sandboxing::SandboxExecRequest;
+use codex_sandboxing::SandboxType;
 use core_test_support::assert_regex_match;
 use pretty_assertions::assert_eq;
 use tokio::sync::Notify;
@@ -175,12 +182,10 @@ fn exec_env_policy_excludes_non_inheritable_and_runtime_variables() {
     );
 }
 
-#[test]
-fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
-    let cwd: codex_utils_absolute_path::AbsolutePathBuf = std::env::current_dir()
-        .expect("current dir")
-        .try_into()
-        .expect("absolute path");
+#[tokio::test]
+async fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
+    let policy_cwd = PathUri::parse("file:///workspace").expect("policy cwd");
+    let command_cwd = PathUri::parse("file:///workspace/subdir").expect("command cwd");
     let permission_profile = codex_protocol::models::PermissionProfile::Disabled;
     let managed_network = ManagedNetworkSandboxContext {
         loopback_ports: vec![43123],
@@ -188,10 +193,12 @@ fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
         transparent_tcp: true,
         ..Default::default()
     };
-    let mut request = ExecRequest {
-        native_program: None,
+    let launch = SandboxExecRequest {
         command: vec!["bash".to_string(), "-lc".to_string(), "true".to_string()],
-        cwd: cwd.clone().into(),
+        native_program: None,
+        attached_fds: Vec::new(),
+        cwd: command_cwd.clone(),
+        sandbox_policy_cwd: policy_cwd.clone(),
         env: HashMap::from([
             ("HOME".to_string(), "/client-home".to_string()),
             ("PATH".to_string(), "/sandbox-path".to_string()),
@@ -206,46 +213,48 @@ fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
                 "/client/custom-ca.pem".to_string(),
             ),
         ]),
-        exec_server_env_config: Some(ExecServerEnvConfig {
-            policy: codex_exec_server::ExecEnvPolicy {
-                inherit: codex_protocol::config_types::ShellEnvironmentPolicyInherit::Core,
-                ignore_default_excludes: false,
-                exclude: Vec::new(),
-                r#set: HashMap::new(),
-                include_only: Vec::new(),
-            },
-            local_policy_env: HashMap::from([
-                ("HOME".to_string(), "/client-home".to_string()),
-                ("PATH".to_string(), "/client-path".to_string()),
-                (
-                    "HTTP_PROXY".to_string(),
-                    "http://127.0.0.1:43123".to_string(),
-                ),
-                ("CODEX_NETWORK_PROXY_ACTIVE".to_string(), "1".to_string()),
-                (
-                    "SSL_CERT_FILE".to_string(),
-                    "/client/custom-ca.pem".to_string(),
-                ),
-            ]),
-        }),
-        exec_server_shell_snapshot: None,
         network: None,
         network_environment_id: None,
-        expiration: crate::exec::ExecExpiration::DefaultTimeout,
-        capture_policy: crate::exec::ExecCapturePolicy::ShellTool,
-        sandbox: codex_sandboxing::SandboxType::None,
-        windows_sandbox_policy_cwd: cwd.clone().into(),
-        windows_sandbox_workspace_roots: vec![cwd],
-        windows_sandbox_level: codex_protocol::config_types::WindowsSandboxLevel::Disabled,
+        sandbox: SandboxType::None,
+        sandbox_override: SandboxOverride::NoOverride,
+        windows_sandbox_level: WindowsSandboxLevel::Disabled,
         permission_profile: permission_profile.clone(),
-        windows_sandbox_filesystem_overrides: None,
         arg0: None,
-        exec_server_sandbox: None,
-        exec_server_enforce_managed_network: true,
-        exec_server_managed_network: Some(managed_network.clone()),
-        exec_server_network_proxy: None,
     };
-
+    let mut request = ExecRequest::from_sandbox_exec_request(
+        launch,
+        ExecOptions {
+            expiration: crate::exec::ExecExpiration::DefaultTimeout,
+            capture_policy: crate::exec::ExecCapturePolicy::ShellTool,
+        },
+        &[],
+    )
+    .await
+    .expect("exec request");
+    request.exec_server_env_config = Some(ExecServerEnvConfig {
+        policy: codex_exec_server::ExecEnvPolicy {
+            inherit: codex_protocol::config_types::ShellEnvironmentPolicyInherit::Core,
+            ignore_default_excludes: false,
+            exclude: Vec::new(),
+            r#set: HashMap::new(),
+            include_only: Vec::new(),
+        },
+        local_policy_env: HashMap::from([
+            ("HOME".to_string(), "/client-home".to_string()),
+            ("PATH".to_string(), "/client-path".to_string()),
+            (
+                "HTTP_PROXY".to_string(),
+                "http://127.0.0.1:43123".to_string(),
+            ),
+            ("CODEX_NETWORK_PROXY_ACTIVE".to_string(), "1".to_string()),
+            (
+                "SSL_CERT_FILE".to_string(),
+                "/client/custom-ca.pem".to_string(),
+            ),
+        ]),
+    });
+    request.exec_server_enforce_managed_network = true;
+    request.exec_server_managed_network = Some(managed_network.clone());
     let proxy_settings_mode = codex_sandboxing::WindowsSandboxProxySettingsMode::Preserve;
     let params_for_request = |request: &ExecRequest| {
         exec_server_params_for_request(
@@ -264,7 +273,6 @@ fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
     );
     assert_ne!(params.process_id, params_for_request(&request).process_id);
     assert_eq!(params.metadata, None);
-    assert_eq!(params.cwd, request.cwd);
     assert!(params.enforce_managed_network);
     assert_eq!(
         params.managed_network,
@@ -299,11 +307,16 @@ fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
     request.exec_server_sandbox = Some(
         codex_exec_server::FileSystemSandboxContext::from_permission_profile(
             permission_profile,
-            request.cwd.clone(),
+            request.sandbox_policy_cwd().clone(),
         ),
     );
     let first = params_for_request(&request);
     let second = params_for_request(&request);
+    assert_eq!(first.cwd, command_cwd);
+    assert_eq!(
+        first.sandbox.as_ref().map(|sandbox| &sandbox.cwd),
+        Some(&policy_cwd)
+    );
     assert_eq!(first.requests_transparent_tcp(), cfg!(target_os = "linux"));
     assert_eq!(
         first
@@ -367,61 +380,49 @@ fn initial_exec_yield_time_has_no_platform_floor() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn output_collection_stays_bounded_across_repeated_drains() {
-    let chunks: [&[u8]; 4] = [b"01234567", b"89ABCDEF", b"ghijklmnopq", b"rs"];
-    let output_buffer = Arc::new(tokio::sync::Mutex::new(OutputBuffers::<10>::default()));
-    let output_notify = Arc::new(Notify::new());
-    let output_closed = Arc::new(AtomicBool::new(false));
-    let output_closed_notify = Arc::new(Notify::new());
-    let cancellation_token = CancellationToken::new();
     let output = OutputHandles {
-        output_buffer: Arc::clone(&output_buffer),
-        output_notify: Arc::clone(&output_notify),
-        output_closed: Arc::clone(&output_closed),
-        output_closed_notify: Arc::clone(&output_closed_notify),
-        cancellation_token: cancellation_token.clone(),
+        output_buffer: Arc::new(tokio::sync::Mutex::new(OutputBuffers::<10>::default())),
+        output_notify: Arc::new(Notify::new()),
+        output_closed: CancellationToken::new(),
+        cancellation_token: CancellationToken::new(),
         collection_finished: CancellationToken::new(),
         drain_policy: OutputDrainPolicy::BoundedAfterExit,
     };
-
     let collect = UnifiedExecProcessManager::collect_output_until_deadline(
         &output,
         /*pause_state*/ None,
         Instant::now() + Duration::from_secs(5),
     );
-    let produce = async {
-        for chunk in chunks {
-            output_buffer
-                .lock()
-                .await
-                .push_chunk(ExecOutputStream::Stdout, chunk);
-            output_notify.notify_one();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    if output_buffer.lock().await.pending.retained_bytes() == 0 {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("collector should drain each chunk");
-        }
+    tokio::pin!(collect);
 
-        output_closed.store(true, Ordering::Release);
-        cancellation_token.cancel();
-        output_closed_notify.notify_waiters();
-        output_notify.notify_waiters();
-    };
-
-    let (collected, ()) = tokio::join!(collect, produce);
-    let mut expected = HeadTailBuffer::<10>::default();
+    let chunks: [&[u8]; 3] = [b"01234567", b"89ABCDEF", b"ghijklmnopq"];
     for chunk in chunks {
-        expected.push_chunk(chunk);
+        output
+            .output_buffer
+            .lock()
+            .await
+            .push_chunk(ExecOutputStream::Stdout, chunk);
+        output.output_notify.notify_waiters();
+        assert!(futures::poll!(collect.as_mut()).is_pending());
+        assert_eq!(output.output_buffer.lock().await.pending.total_bytes(), 0);
     }
-    assert_eq!(collected, expected);
-    assert_eq!(output_buffer.lock().await.transcript, expected);
+
+    // Closure alone must wake the post-exit wait and drain the last bytes.
+    output.cancellation_token.cancel();
+    assert!(futures::poll!(collect.as_mut()).is_pending());
+    output
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"rs");
+    output.output_closed.cancel();
+
+    let mut expected = HeadTailBuffer::<10>::default();
+    expected.push_chunk(b"0123456789ABCDEFghijklmnopqrs");
+    assert_eq!(collect.await, expected);
+    assert_eq!(output.output_buffer.lock().await.transcript, expected);
 }
 
 #[tokio::test]
@@ -434,20 +435,17 @@ async fn output_collection_preserves_omissions_from_drained_buffer() {
     expected.push_chunk(b"overflow");
     let output_buffer = Arc::new(tokio::sync::Mutex::new(buffered_output));
     let output_notify = Arc::new(Notify::new());
-    let output_closed = Arc::new(AtomicBool::new(true));
-    let output_closed_notify = Arc::new(Notify::new());
-    let cancellation_token = CancellationToken::new();
-    cancellation_token.cancel();
     let output = OutputHandles {
         output_buffer,
         output_notify,
-        output_closed,
-        output_closed_notify,
-        cancellation_token,
+        output_closed: CancellationToken::new(),
+        cancellation_token: CancellationToken::new(),
         collection_finished: CancellationToken::new(),
         drain_policy: OutputDrainPolicy::BoundedAfterExit,
     };
 
+    output.output_closed.cancel();
+    output.cancellation_token.cancel();
     let collected = UnifiedExecProcessManager::collect_output_until_deadline(
         &output,
         /*pause_state*/ None,
@@ -460,7 +458,7 @@ async fn output_collection_preserves_omissions_from_drained_buffer() {
 
 #[tokio::test]
 async fn network_denial_fallback_message_names_sandbox_network_proxy() {
-    let message = network_denial_message_for_session(/*session*/ None, /*deferred*/ None).await;
+    let message = network_denial_message(/*deferred*/ None);
 
     assert_eq!(
         message,
@@ -479,7 +477,7 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
     use crate::tools::network_approval::build_blocked_request_observer;
     use codex_network_proxy::BlockedRequest;
     use codex_network_proxy::BlockedRequestArgs;
-    use codex_network_proxy::EnvironmentNetworkPolicy;
+    use codex_network_proxy::environment_policy_from_config;
     use codex_tools::ToolName;
 
     let (session, mut turn) = crate::session::tests::make_session_and_context().await;
@@ -487,8 +485,8 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
     Arc::make_mut(&mut turn.config).permissions.network = None;
     let mut remote = turn
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let remote_id = codex_exec_server::REMOTE_ENVIRONMENT_ID;
     let (attachment, _guard, _) = EnvironmentAttachment::new(
@@ -503,7 +501,7 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
         codex_protocol::models::PermissionProfileSnapshot::legacy(
             codex_protocol::models::PermissionProfile::workspace_write(),
         );
-    remote.config_mut().network_policy = Some(EnvironmentNetworkPolicy::from_config(
+    remote.config_mut().network_policy = Some(environment_policy_from_config(
         &codex_network_proxy::NetworkProxyConfig {
             enabled: true,
             ..Default::default()
@@ -513,7 +511,9 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
     let environments = TurnEnvironmentSnapshot {
         environments: vec![TurnEnvironmentState::Ready(remote)],
     };
-    let remote = environments.primary().expect("remote environment");
+    let remote = environments
+        .resolve_env(/*target*/ None)
+        .expect("remote environment");
 
     for register_shared_listener in [false, true] {
         let approval = begin_network_approval(
@@ -540,17 +540,14 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
                 network_policy: remote.config().network_policy.clone(),
             }),
         )
-        .await
         .expect("build network proxy")
         .expect("network approval");
         let callback = approval
             .execution_proxy()
             .remote_policy_decider(/*allow_local_binding*/ true)
             .expect("remote policy callback");
-        let finish = finish_deferred_network_approval_after_process_exit_for_session(
-            Some(&session),
-            approval.into_deferred(),
-        );
+        let finish =
+            finish_deferred_network_approval_after_process_exit(Some(approval.into_deferred()));
         tokio::pin!(finish);
         assert!(futures::poll!(&mut finish).is_pending());
 
@@ -585,6 +582,160 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
     Ok(())
 }
 
+async fn remote_terminal(
+    write_status: codex_exec_server::WriteStatus,
+    tty: bool,
+) -> (
+    UnifiedExecContext,
+    TerminalSession,
+    tokio::sync::mpsc::UnboundedReceiver<Cleanup>,
+) {
+    let (session, turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;
+    let manager = &session.services.unified_exec_manager;
+    let context = UnifiedExecContext::new(
+        Arc::clone(&session),
+        crate::session::step_context::StepContext::for_test(Arc::clone(&turn)),
+        CancellationToken::new(),
+        "call".to_string(),
+    );
+    let environment = turn
+        .initial_environments
+        .resolve_env(/*target*/ None)
+        .expect("default environment");
+    let (process, observed) = remote_process_with_cleanup(
+        write_status,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    )
+    .await;
+    let process = Arc::new(process);
+    let process_id = manager.allocate_process_id().await;
+    start_streaming_output(&process, &context);
+    UnifiedExecProcessManager::handoff_to_exit_watcher(
+        Some(manager.process_store.lock().await),
+        /*pending_begin*/ None::<std::future::Ready<()>>,
+        Arc::clone(&process),
+        &context,
+        &["command".to_string()],
+        "command".to_string(),
+        environment.cwd().clone(),
+        environment.selection.environment_id.clone(),
+        super::super::TerminalPermissions::for_launch(
+            environment,
+            &turn,
+            super::super::TerminalSandboxSource::Native,
+            crate::sandboxing::SandboxPermissions::UseDefault,
+            /*additional_permissions*/ None,
+            /*internal_permissions*/ None,
+        ),
+        /*plugin_attribution*/ None,
+        Instant::now(),
+        process_id,
+        tty,
+        /*network_approval*/ None,
+        /*network_denial_monitor*/ None,
+        /*publication*/ None,
+        /*metrics_sidecar*/ None,
+        Arc::clone(&process.output_handles().output_buffer),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let terminal = manager.resolve_terminal(process_id).await.unwrap();
+    (context, terminal, observed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_terminal_input_starts_the_output_window_immediately() {
+    let (context, terminal, _cleanup) =
+        remote_terminal(codex_exec_server::WriteStatus::Accepted, /*tty*/ true).await;
+    let manager = &context.session.services.unified_exec_manager;
+    let mut write = Box::pin(
+        manager.write_stdin(
+            &context,
+            WriteStdinRequest {
+                terminal: &terminal,
+                input: "hello\n",
+                yield_time_ms: MIN_YIELD_TIME_MS,
+                max_output_tokens: None,
+                truncation_policy: context
+                    .step_context
+                    .turn
+                    .model_info()
+                    .truncation_policy
+                    .into(),
+                interaction_event: None,
+            },
+        ),
+    );
+    // The mock acknowledges immediately. Output can arrive anywhere in the yield window.
+    let started = Instant::now();
+    assert!(futures::poll!(&mut write).is_pending());
+    let output = terminal.process.output_handles();
+    output
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"reply");
+    output.output_notify.notify_waiters();
+    assert!(futures::poll!(&mut write).is_pending());
+    let response = write.await.unwrap();
+    assert_eq!(started.elapsed(), response.wall_time);
+    assert_eq!(response.raw_output, CapturedStream::from("reply"));
+    assert_eq!(response.process_id, Some(terminal.process_id));
+    manager.release_process_id(terminal.process_id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup() {
+    let (context, terminal, mut observed) = remote_terminal(
+        codex_exec_server::WriteStatus::StdinClosed,
+        /*tty*/ false,
+    )
+    .await;
+    let manager = &context.session.services.unified_exec_manager;
+    let process_id = terminal.process_id;
+    let process = &terminal.process;
+
+    // A rejected write ends collection without an exit report from the executor.
+    assert!(matches!(
+        process.write(b"input").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process
+        .output_handles()
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"final output");
+
+    // A surviving Code Mode call still has a live call token after its turn is cancelled.
+    let request = |input| WriteStdinRequest {
+        terminal: &terminal,
+        input,
+        yield_time_ms: MIN_YIELD_TIME_MS,
+        max_output_tokens: None,
+        truncation_policy: context
+            .step_context
+            .turn
+            .model_info()
+            .truncation_policy
+            .into(),
+        interaction_event: None,
+    };
+    context.step_context.turn_cancellation.cancel();
+    let write = manager.write_stdin(&context, request("stale")).await;
+    assert!(
+        matches!(write, Err(UnifiedExecError::Cancelled)),
+        "{write:?}"
+    );
+    let poll = manager.write_stdin(&context, request("")).await.unwrap();
+    assert_eq!(poll.raw_output, CapturedStream::from("final output"));
+
+    drop(terminal);
+    manager.release_process_id(process_id).await;
+    assert_eq!(observed.recv().await, Some(Cleanup::Terminate));
+    assert_eq!(observed.recv().await, None);
+}
+
 #[tokio::test]
 async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
     let (session, turn, rx_event) = crate::session::tests::make_session_and_context_with_rx().await;
@@ -596,8 +747,8 @@ async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
     );
     let environment = turn
         .initial_environments
-        .primary()
-        .expect("primary environment");
+        .resolve_env(/*target*/ None)
+        .expect("default environment");
     let prepared = ParsedExecCommand::parse(
         r#"{"cmd":"echo before"}"#,
         &session,
@@ -775,7 +926,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
                 environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
                 permissions: super::super::TerminalPermissions::for_launch(
                     turn.initial_environments
-                        .primary()
+                        .resolve_env(/*target*/ None)
                         .expect("turn environment"),
                     &turn,
                     super::super::TerminalSandboxSource::Native,

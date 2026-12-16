@@ -7,6 +7,7 @@ pub use crate::mcp_ema::McpEmaAuthScope;
 pub use crate::mcp_ema::McpEnterpriseManagedAuthConfig;
 pub use crate::mcp_ema::McpServerIdpOAuthConfig;
 pub use crate::mcp_types::AppToolApproval;
+pub use crate::mcp_types::McpHttpHeadersHelper;
 pub use crate::mcp_types::McpServerAuth;
 pub use crate::mcp_types::McpServerConfig;
 pub use crate::mcp_types::McpServerDisabledReason;
@@ -21,6 +22,7 @@ pub use codex_protocol::config_types::AltScreenMode;
 pub use codex_protocol::config_types::ApprovalsReviewer;
 pub use codex_protocol::config_types::ModeKind;
 pub use codex_protocol::config_types::Personality;
+pub use codex_protocol::config_types::PluginsDefaultConfig;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 pub use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::ToolExposureSurface;
@@ -68,6 +70,19 @@ const MAX_MEMORIES_MAX_ROLLOUTS_PER_STARTUP: usize = 128;
 
 const fn default_enabled() -> bool {
     true
+}
+
+/// Resolved per-thread settings for the standalone image generation tool.
+pub struct ImageGenerationSettings {
+    pub provider: codex_model_provider_info::ModelProviderInfo,
+    pub http_client_factory: codex_http_client::HttpClientFactory,
+    pub gif_enabled: bool,
+    pub per_environment_context: bool,
+    pub deferred: bool,
+}
+
+impl ImageGenerationSettings {
+    pub const NAMESPACE: &str = "image_gen";
 }
 
 /// Last selected grouping in Agent Command Center.
@@ -148,7 +163,7 @@ pub enum AuthCredentialsStoreMode {
     Ephemeral,
 }
 
-/// Determine where Codex should store and read MCP credentials.
+/// Local MCP OAuth credential storage policy.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum OAuthCredentialsStoreMode {
@@ -163,6 +178,8 @@ pub enum OAuthCredentialsStoreMode {
     File,
     /// Keyring when available, otherwise fail.
     Keyring,
+    /// Skip local MCP OAuth credential storage and login. Use credentials supplied by the host.
+    Disabled,
 }
 
 /// Determine how auth credentials should use keyring-backed storage.
@@ -499,6 +516,10 @@ pub struct AppToolConfig {
     /// Approval mode for this tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<AppToolApproval>,
+
+    /// Reviewer for this tool's approval prompts, overriding link-level and app-level settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<ApprovalsReviewer>,
 }
 
 /// Tool settings for a single app.
@@ -508,6 +529,15 @@ pub struct AppToolsConfig {
     /// Per-tool overrides keyed by tool name (for example `repos/list`).
     #[serde(default, flatten)]
     pub tools: HashMap<String, AppToolConfig>,
+}
+
+impl AppToolsConfig {
+    /// Match a tool by its raw name first and use its title as a fallback.
+    pub fn for_tool(&self, name: &str, title: Option<&str>) -> Option<&AppToolConfig> {
+        self.tools
+            .get(name)
+            .or_else(|| title.and_then(|title| self.tools.get(title)))
+    }
 }
 
 /// Approval settings for a connected account within an app.
@@ -588,6 +618,37 @@ pub struct AppsConfigToml {
     pub apps: HashMap<String, AppConfig>,
 }
 
+impl AppsConfigToml {
+    /// Restore normal approval checks wherever an app preference preapproves a tool.
+    /// Preserve omitted modes so they still inherit from their enclosing scope.
+    pub fn remove_tool_preapprovals(&mut self) {
+        fn normalize(mode: &mut Option<AppToolApproval>) {
+            match mode {
+                Some(AppToolApproval::Approve) => *mode = Some(AppToolApproval::Auto),
+                Some(AppToolApproval::Auto | AppToolApproval::Prompt | AppToolApproval::Writes)
+                | None => {}
+            }
+        }
+
+        if let Some(defaults) = &mut self.default {
+            normalize(&mut defaults.default_tools_approval_mode);
+        }
+        for app in self.apps.values_mut() {
+            normalize(&mut app.default_tools_approval_mode);
+            if let Some(tools) = &mut app.tools {
+                for tool in tools.tools.values_mut() {
+                    normalize(&mut tool.approval_mode);
+                }
+            }
+            if let Some(links) = &mut app.links {
+                for link in links.links.values_mut() {
+                    normalize(&mut link.default_tools_approval_mode);
+                }
+            }
+        }
+    }
+}
+
 // ===== OTEL configuration =====
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
@@ -614,6 +675,8 @@ pub struct OtelTlsConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum OtelExporterKind {
     None,
+    /// Binary OTLP/HTTP to the managed inference gateway using its saved OAuth login.
+    Gateway,
     Statsig,
     OtlpHttp {
         endpoint: String,
@@ -632,6 +695,16 @@ pub enum OtelExporterKind {
         #[serde(default)]
         tls: Option<OtelTlsConfig>,
     },
+}
+
+impl OtelExporterKind {
+    /// Explicit OTLP destinations still require separate opt-ins for content logging.
+    pub fn is_explicit_otlp(&self) -> bool {
+        match self {
+            Self::Gateway | Self::OtlpHttp { .. } | Self::OtlpGrpc { .. } => true,
+            Self::None | Self::Statsig => false,
+        }
+    }
 }
 
 /// OTEL settings loaded from config.toml. Fields are optional so we can apply defaults.
@@ -718,20 +791,12 @@ impl Default for OtelConfig {
 impl OtelConfig {
     /// Response text requires a separate opt-in and an explicit OTLP log destination.
     pub fn agent_response_logging_enabled(&self) -> bool {
-        self.log_agent_responses
-            && matches!(
-                self.exporter,
-                OtelExporterKind::OtlpHttp { .. } | OtelExporterKind::OtlpGrpc { .. }
-            )
+        self.log_agent_responses && self.exporter.is_explicit_otlp()
     }
 
     /// Assessment text requires an explicit opt-in and an OTLP log destination.
     pub fn guardian_assessment_logging_enabled(&self) -> bool {
-        self.log_guardian_assessments
-            && matches!(
-                self.exporter,
-                OtelExporterKind::OtlpHttp { .. } | OtelExporterKind::OtlpGrpc { .. }
-            )
+        self.log_guardian_assessments && self.exporter.is_explicit_otlp()
     }
 }
 
@@ -902,6 +967,19 @@ pub enum BuiltinStatusLine {
     Default,
 }
 
+fn deserialize_max_conversation_width<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let width = Option::<u16>::deserialize(deserializer)?;
+    if width.is_some_and(|width| width < 20) {
+        return Err(serde::de::Error::custom(
+            "tui.max_conversation_width must be at least 20 columns",
+        ));
+    }
+    Ok(width)
+}
+
 /// Collection of settings that are specific to the TUI.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -910,6 +988,11 @@ pub struct Tui {
     /// Read from the user configuration only; values are never endpoints or credentials.
     #[serde(default)]
     pub default_hosts: BTreeMap<String, BTreeMap<String, String>>,
+
+    /// Preferred saved Cloud environment IDs, indexed by project and local user identity.
+    /// Read from the user configuration only.
+    #[serde(default)]
+    pub default_cloud_environments: BTreeMap<String, BTreeMap<String, String>>,
 
     #[serde(default, flatten)]
     pub notification_settings: TuiNotificationSettings,
@@ -970,9 +1053,15 @@ pub struct Tui {
     #[serde(default = "default_true")]
     pub fullscreen_transcript: bool,
 
-    /// Summarize tool calls and collapse completed turns in the full-screen transcript. Defaults to `false`.
-    #[serde(default)]
+    /// Summarize tool calls and collapse completed turns in the full-screen transcript. Defaults to `true`.
+    #[serde(default = "default_true")]
     pub collapse_turn_details: bool,
+
+    /// Maximum width of the conversation and prompt box, in terminal columns.
+    /// Unset uses the available width. Raw inline scrollback keeps native terminal wrapping.
+    #[serde(default, deserialize_with = "deserialize_max_conversation_width")]
+    #[schemars(range(min = 20, max = 65535))]
+    pub max_conversation_width: Option<u16>,
 
     /// Preferred docked sidebar width as a percentage of the terminal. Defaults to one third.
     #[serde(default)]
@@ -1006,7 +1095,8 @@ pub struct Tui {
 
     /// Controls whether the TUI uses the terminal's alternate screen buffer.
     ///
-    /// - `auto` (default): Use alternate screen.
+    /// - `auto` (default): Use the alternate screen unless the SSH terminal needs
+    ///   native scrollback for text selection and copying.
     /// - `always`: Always use alternate screen.
     /// - `never`: Never use alternate screen (inline mode only, preserves scrollback).
     #[serde(default)]
@@ -1155,14 +1245,6 @@ pub use crate::skills_config::BundledSkillsConfig;
 pub use crate::skills_config::SkillConfig;
 pub use crate::skills_config::SkillsConfig;
 
-/// Default activation settings for installed plugins.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct PluginsDefaultConfig {
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-}
-
 /// Plugin activation and capability settings loaded from configuration layers.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1179,16 +1261,13 @@ pub struct PluginsConfigToml {
 
 impl PluginsConfigToml {
     /// Whether configuration permits a source-enabled plugin to remain active.
-    /// Without `_default`, preserve legacy source and account enablement.
-    /// Otherwise, an explicit enablement setting overrides the configured default.
+    /// Only plugins without an explicit `enabled` setting inherit `_default`.
     pub fn allows_plugin(&self, plugin_id: &str) -> bool {
-        let Some(default) = &self.default else {
-            return true;
-        };
         self.plugins
             .get(plugin_id)
             .and_then(|plugin| plugin.enabled)
-            .unwrap_or(default.enabled)
+            .or(self.default.as_ref().map(|default| default.enabled))
+            .unwrap_or(true)
     }
 }
 
@@ -1233,12 +1312,14 @@ pub struct PluginConfig {
 ///
 /// This intentionally excludes transport settings: plugin manifests own how the
 /// MCP server is launched, while host config owns enablement, auth, and tool policy.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PluginMcpServerConfig {
-    /// When `false`, Codex skips initializing this plugin MCP server.
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
+    /// For an enabled plugin, `true` turns on the server even if the plugin's
+    /// `.mcp.json` disables it. `false` turns it off. Omission preserves the
+    /// bundled value. Auth and tool restrictions still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 
     /// Retired EMA overlays must disable the server instead of losing their auth policy.
     #[serde(
@@ -1265,19 +1346,6 @@ pub struct PluginMcpServerConfig {
     /// Per-tool policy settings keyed by tool name.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tools: HashMap<String, McpServerToolConfig>,
-}
-
-impl Default for PluginMcpServerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            has_unsupported_ema_auth: false,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            tools: HashMap::new(),
-        }
-    }
 }
 
 fn unsupported_plugin_ema_auth<'de, D>(deserializer: D) -> Result<bool, D::Error>

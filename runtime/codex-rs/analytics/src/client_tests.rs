@@ -115,6 +115,8 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 #[path = "client_product_tests.rs"]
 mod product_tests;
+#[path = "client_transport_tests.rs"]
+mod transport_tests;
 
 #[cfg(debug_assertions)]
 impl AnalyticsEventsClient {
@@ -124,6 +126,7 @@ impl AnalyticsEventsClient {
                 auth_manager,
                 AnalyticsEventsDestination::CaptureFile { path },
                 /*runtime_auth*/ None,
+                /*event_transport*/ None,
             )),
         }
     }
@@ -265,6 +268,7 @@ fn sample_plugin_used_track_event(thread_id: &str, plugin_id: Option<&str>) -> T
         event_params: CodexPluginUsedMetadata {
             turn_trigger: None,
             plugin: CodexPluginMetadata {
+                install_telemetry: Default::default(),
                 plugin_id: plugin_id.map(str::to_string),
                 remote_plugin_id: None,
                 plugin_name: Some("sample".to_string()),
@@ -536,6 +540,7 @@ async fn api_key_auth_sends_only_plugin_events_to_codex_backend() {
         ],
         &ThreadProducts::default(),
         /*runtime_auth*/ None,
+        /*event_transport*/ None,
     )
     .await;
 
@@ -678,6 +683,7 @@ fn sample_thread(thread_id: &str) -> Thread {
         section_entered_at: None,
         project_id: None,
         daybreak_enabled: None,
+        daybreak_program_propagation_enrolled: None,
         history_mode: Default::default(),
         model_provider: "openai".to_string(),
         model: None,
@@ -687,7 +693,7 @@ fn sample_thread(thread_id: &str) -> Thread {
         recency_at: Some(2),
         status: AppServerThreadStatus::Idle,
         path: None,
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
         cli_version: "0.0.0".to_string(),
         source: AppServerSessionSource::Exec,
         can_accept_direct_input: None,
@@ -707,7 +713,7 @@ fn sample_thread_start_response() -> ClientResponsePayload {
         model: "gpt-5".to_string(),
         model_provider: "openai".to_string(),
         service_tier: None,
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_sources: Vec::new(),
         approval_policy: AppServerAskForApproval::OnRequest,
@@ -726,7 +732,7 @@ fn sample_thread_resume_response() -> ClientResponsePayload {
         model: "gpt-5".to_string(),
         model_provider: "openai".to_string(),
         service_tier: None,
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_sources: Vec::new(),
         approval_policy: AppServerAskForApproval::OnRequest,
@@ -739,6 +745,7 @@ fn sample_thread_resume_response() -> ClientResponsePayload {
         initial_turns_page: None,
         turns_backwards_cursor: None,
         items_backwards_cursor: None,
+        items_revision: None,
     })
 }
 
@@ -749,7 +756,7 @@ fn sample_thread_fork_response() -> ClientResponsePayload {
         model: "gpt-5".to_string(),
         model_provider: "openai".to_string(),
         service_tier: None,
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_sources: Vec::new(),
         approval_policy: AppServerAskForApproval::OnRequest,
@@ -765,6 +772,7 @@ fn sample_turn_start_response() -> ClientResponsePayload {
     ClientResponsePayload::TurnStart(TurnStartResponse {
         turn: Turn {
             id: "turn-1".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items_view: codex_app_server_protocol::TurnItemsView::Full,
             items: Vec::new(),
@@ -935,10 +943,7 @@ fn track_response_ignores_unserializable_thread_responses() {
     let ClientResponsePayload::ThreadStart(thread_start) = &mut response else {
         panic!("expected thread/start response");
     };
-    thread_start.cwd = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(
-        std::path::PathBuf::from(OsString::from_vec(vec![b'/', b'b', b'a', b'd', 0xff])),
-    )
-    .expect("non-UTF-8 Unix paths are valid absolute paths");
+    thread_start.thread.path = Some(OsString::from_vec(b"/bad\xff".to_vec()).into());
 
     client.track_response(/*connection_id*/ 7, RequestId::Integer(1), &response);
 
@@ -1270,6 +1275,7 @@ async fn account_switch_between_batches_does_not_send_old_credentials() {
         events,
         &ThreadProducts::default(),
         /*runtime_auth*/ None,
+        /*event_transport*/ None,
     )
     .await;
     server.abort();

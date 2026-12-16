@@ -34,6 +34,7 @@ use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::http::header::COOKIE;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tracing::instrument::WithSubscriber;
 
 /// Recovers a deterministic policy denial from Tungstenite's I/O error boundary.
 /// Callers must preserve this distinction when deciding whether to retry.
@@ -162,6 +163,27 @@ impl WebSocketConnector {
         .await
     }
 
+    // Build the boxed dial future here so proxy routes and callers share its poll code.
+    fn dial(
+        &self,
+        request: Request,
+        config: WebSocketConfig,
+        proxy_route: OutboundProxyRoute,
+        loopback_direct: bool,
+    ) -> BoxFuture<'static, Result<(ConnectionInner, Response), WebSocketError>> {
+        dialer::connect(
+            request,
+            config,
+            self.tls_config.clone(),
+            proxy_route,
+            self.tcp_nodelay,
+            loopback_direct,
+        )
+        // Tungstenite traces the serialized upgrade. Scope suppression to each dial poll.
+        .with_subscriber(tracing::Dispatch::none())
+        .boxed()
+    }
+
     async fn connect_with_route(
         &self,
         mut request: Request,
@@ -188,16 +210,9 @@ impl WebSocketConnector {
                 request.headers_mut().insert(COOKIE, cookies);
             }
             let proxy_route = route.await.map_err(WebSocketError::Io)?;
-            let result = dialer::connect(
-                request,
-                config,
-                self.tls_config.clone(),
-                proxy_route,
-                self.tcp_nodelay,
-                loopback_direct,
-            )
-            .boxed()
-            .await;
+            let result = self
+                .dial(request, config, proxy_route, loopback_direct)
+                .await;
             // Like HTTP responses, rejected upgrades can also refresh infrastructure cookies.
             match &result {
                 Ok((_, response)) => self

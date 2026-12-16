@@ -139,8 +139,13 @@ impl BottomPane {
     }
 
     pub(crate) fn set_sparkle_terminal_focus(&mut self, focused: bool) {
-        if self.composer.sparkle.terminal_focused != focused {
-            self.composer.sparkle.terminal_focused = focused;
+        let sparkle = &mut self.composer.sparkle;
+        if sparkle.terminal_focused == focused {
+            return;
+        }
+        sparkle.terminal_focused = focused;
+        // Focus gain already draws. Focus loss needs a frame when stars may need clearing.
+        if !focused && matches!(sparkle.phase.get(), Phase::Visible(_)) {
             self.request_redraw();
         }
     }
@@ -175,7 +180,7 @@ impl ChatComposer {
 
     pub(super) fn before_sparkle_key(&self, key: KeyEvent) -> Option<SparkleEditorState> {
         if self.history_search.is_some()
-            || (Self::is_history_search_key(&key, &self.history_search_previous_keys)
+            || (Self::is_history_search_key(&key, &self.keymap.composer.history_search_previous)
                 && (self.popups.active() || !self.draft.textarea.wants_vim_search_key(key))
                 && !self.wants_edit_history_key(key))
             || self.empty_prompt_shortcut_toggle(&key).is_some()

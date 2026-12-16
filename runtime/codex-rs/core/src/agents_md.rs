@@ -30,12 +30,18 @@ use codex_exec_server::ReadFileOptions;
 use codex_extension_api::Instructions;
 use codex_file_system::FileSystemSandboxContext;
 use codex_file_system::FindUpErrorPolicy;
+use codex_file_system::MAX_METADATA_BATCH_BYTES;
+use codex_file_system::MAX_METADATA_BATCH_PROBES;
 use codex_file_system::find_nearest_ancestor_with_markers;
+use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
 use std::io;
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
 use toml::Value as TomlValue;
 use tracing::error;
 
@@ -55,6 +61,9 @@ const PROJECT_DOC_BUDGET_GUIDANCE: &str = "Trim your project instructions to fit
 // transport when independent startup discovery runs concurrently.
 const MAX_CONCURRENT_ANCESTOR_PROBES: usize = 256;
 
+/// Discovery and reads share one deadline across all selected environments.
+const PROJECT_INSTRUCTIONS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// Loads repository instructions across the selected environments.
 pub(crate) async fn load_project_instructions(
     config: &Config,
@@ -67,6 +76,7 @@ pub(crate) async fn load_project_instructions(
     }
 
     let mut remaining = config.project_doc_max_bytes;
+    let deadline = Instant::now() + PROJECT_INSTRUCTIONS_TIMEOUT;
     for turn_environment in environments.turn_environments() {
         if remaining == 0 {
             warnings.push(format!(
@@ -83,24 +93,39 @@ pub(crate) async fn load_project_instructions(
             .file_system_sandbox_policy()
             .has_full_disk_read_access())
         .then(|| turn_environment.sandbox_context(/*additional_permissions*/ None));
-        match read_agents_md(
+        let mut current_file = None;
+        let load = read_agents_md(
             config,
             filesystem.as_ref(),
-            &turn_environment.selection.environment_id,
-            turn_environment.cwd(),
+            &turn_environment.selection,
             remaining,
             sandbox.as_ref(),
             warnings,
-        )
-        .await
-        {
-            Ok(Some(docs)) => {
+            &mut current_file,
+        );
+        // Handle the deadline before the best-effort policy for unsandboxed I/O errors.
+        let result = timeout_at(deadline, load).await.map_err(|_| {
+            let (action, path) = match current_file.as_ref() {
+                Some(path) => ("reading", path),
+                None => ("looking for project instructions from", turn_environment.cwd()),
+            };
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Timed out after {}s {action} `{}` in environment `{}`. Check file access, make any cloud files available offline, and try again.",
+                    PROJECT_INSTRUCTIONS_TIMEOUT.as_secs(),
+                    path.inferred_native_path_string(),
+                    turn_environment.selection.environment_id
+                ),
+            )
+        })?;
+        match result {
+            Ok(docs) => {
                 for entry in docs.entries {
                     remaining = remaining.saturating_sub(entry.contents.len());
                     loaded.entries.push(entry);
                 }
             }
-            Ok(None) => {}
             Err(error) if sandbox.is_none() => {
                 error!(
                     environment_id = turn_environment.selection.environment_id,
@@ -122,22 +147,19 @@ pub(crate) async fn load_project_instructions(
     Ok(loaded)
 }
 
-/// Attempt to locate and load AGENTS.md documentation.
-///
-/// On success returns `Ok(Some(loaded))` where `loaded` contains every
-/// discovered doc. If no documentation file is found the function returns
-/// `Ok(None)`. Unexpected I/O failures bubble up as `Err` so callers can
-/// decide how to handle them.
+/// Loads project instructions for one environment, returning an empty collection if none are found.
 #[tracing::instrument(name = "agents_md.load", skip_all, fields(max_total = max_total))]
 async fn read_agents_md(
     config: &Config,
     fs: &dyn ExecutorFileSystem,
-    environment_id: &str,
-    cwd: &PathUri,
+    selection: &TurnEnvironmentSelection,
     max_total: usize,
     sandbox: Option<&FileSystemSandboxContext>,
     warnings: &mut Vec<String>,
-) -> io::Result<Option<LoadedAgentsMd>> {
+    current_file: &mut Option<PathUri>,
+) -> io::Result<LoadedAgentsMd> {
+    let environment_id = &selection.environment_id;
+    let cwd = &selection.cwd;
     let paths = agents_md_paths(config, cwd, fs, sandbox).await?;
     let mut remaining = max_total;
     let mut loaded = LoadedAgentsMd::default();
@@ -152,6 +174,7 @@ async fn read_agents_md(
             break;
         }
 
+        *current_file = Some(p.clone());
         let mut data = match fs.read_file(&p, ReadFileOptions::default(), sandbox).await {
             Ok(data) => data,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -178,7 +201,7 @@ async fn read_agents_md(
                 contents: text,
                 provenance: InstructionProvenance::Project {
                     source_path: p,
-                    environment_id: environment_id.to_string(),
+                    environment_id: environment_id.clone(),
                     cwd: cwd.clone(),
                 },
             });
@@ -186,11 +209,7 @@ async fn read_agents_md(
         }
     }
 
-    if loaded.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(loaded))
-    }
+    Ok(loaded)
 }
 
 /// Discovers AGENTS.md files from the project root to the current working
@@ -219,6 +238,13 @@ async fn agents_md_paths(
             default_project_root_markers()
         }
     };
+    let filenames = candidate_filenames(config, cwd);
+    match batched_instruction_paths(fs, cwd, &project_root_markers, &filenames, sandbox).await {
+        Ok(paths) => return Ok(paths),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+        Err(err) => return Err(err),
+    }
+
     let project_root = find_nearest_ancestor_with_markers(
         fs,
         &dir,
@@ -246,22 +272,18 @@ async fn agents_md_paths(
         vec![dir]
     };
 
-    let candidate_filenames = candidate_filenames(config, cwd);
-    let candidate_filenames = &candidate_filenames;
+    let candidate_filenames = &filenames;
     let mut results = futures::stream::iter(search_dirs)
         .map(|directory| async move {
             for name in candidate_filenames {
                 let candidate = directory
                     .join(name)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-                match fs
+                let metadata = fs
                     .get_metadata(&candidate, GetMetadataOptions::default(), sandbox)
-                    .await
-                {
-                    Ok(metadata) if metadata.is_file => return Ok(Some(candidate)),
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
+                    .await;
+                if let Some(result) = select_instruction(candidate, metadata) {
+                    return result.map(Some);
                 }
             }
             Ok(None)
@@ -274,6 +296,96 @@ async fn agents_md_paths(
         }
     }
     Ok(found)
+}
+
+/// Start with the working directory, which is always in scope. The first batch
+/// also checks root markers to find any other directories to include. Each round
+/// checks just the next filename in each unresolved directory.
+async fn batched_instruction_paths(
+    fs: &dyn ExecutorFileSystem,
+    cwd: &PathUri,
+    markers: &[String],
+    names: &[&str],
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> io::Result<Vec<PathUri>> {
+    let search_directory = |dir| (dir, names.iter(), None);
+    let mut directories = vec![search_directory(cwd.clone())];
+    let mut check_markers = !markers.is_empty();
+
+    loop {
+        let mut paths = Vec::new();
+        let mut bytes = 0usize;
+        let mut add_path = |dir: &PathUri, name: &str| {
+            let path = dir.join(name).map_err(|_| io::ErrorKind::Unsupported)?;
+            bytes = bytes.saturating_add(path.to_string().len());
+            if paths.len() >= MAX_METADATA_BATCH_PROBES || bytes > MAX_METADATA_BATCH_BYTES {
+                return Err(io::ErrorKind::Unsupported);
+            }
+            paths.push(path);
+            Ok(())
+        };
+        let mut instruction_slots = Vec::new();
+        for (dir, remaining, found) in directories.iter_mut().rev() {
+            if matches!(found, Some(Err(_))) {
+                break;
+            }
+            if found.is_none()
+                && let Some(name) = remaining.next()
+            {
+                add_path(dir, name)?;
+                instruction_slots.push(found);
+            }
+        }
+        if instruction_slots.is_empty() {
+            break;
+        }
+
+        if check_markers {
+            for dir in cwd.ancestors() {
+                for marker in markers {
+                    add_path(&dir, marker)?;
+                }
+            }
+            check_markers = false;
+        }
+
+        let results = fs
+            .get_metadata_batch(&paths, GetMetadataOptions::default(), sandbox)
+            .await?;
+        if results.len() != paths.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+
+        // Marker results, when present, follow the instruction results, nearest directory first.
+        let nearest_marker = results[instruction_slots.len()..]
+            .iter()
+            .position(Result::is_ok);
+        for ((slot, path), result) in instruction_slots.into_iter().zip(paths).zip(results) {
+            *slot = select_instruction(path, result);
+        }
+
+        if let Some(index) = nearest_marker {
+            let depth = index / markers.len();
+            directories.extend(cwd.ancestors().skip(1).take(depth).map(search_directory));
+        }
+    }
+    directories
+        .into_iter()
+        .rev()
+        .filter_map(|(_, _, found)| found)
+        .collect()
+}
+
+fn select_instruction(
+    path: PathUri,
+    result: io::Result<codex_file_system::FileMetadata>,
+) -> Option<io::Result<PathUri>> {
+    match result {
+        Ok(metadata) if metadata.is_file => Some(Ok(path)),
+        Ok(_) => None,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => Some(Err(err)),
+    }
 }
 
 fn candidate_filenames<'a>(config: &'a Config, cwd: &PathUri) -> Vec<&'a str> {

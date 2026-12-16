@@ -6,6 +6,7 @@ use crate::app::tests::make_test_app_with_channels;
 use crate::app_command::AppCommand as Op;
 use crate::chatwidget::tests::helpers::normalize_snapshot_paths;
 use crate::chatwidget::tests::helpers::render_bottom_popup;
+use crate::clipboard_copy::worker::PasteSource;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::PlainHistoryCell;
 use codex_app_server_protocol::ItemCompletedNotification;
@@ -58,12 +59,7 @@ async fn select_transcript(
         )
         .await?;
     }
-    assert_eq!(
-        app.transcript_view
-            .selected_text(&app.transcript_cells)
-            .as_deref(),
-        Some("select")
-    );
+    assert_eq!(app.selected_transcript_text().as_deref(), Some("select"));
     Ok(())
 }
 
@@ -79,6 +75,7 @@ async fn configured_ctrl_space_submit_wins_over_transcript_selection() -> Result
                     thread_id: thread_id.to_string(),
                     turn: Turn {
                         id: "turn".into(),
+                        client_turn_id: None,
                         root_turn_id: None,
                         items_view: TurnItemsView::Full,
                         items: Vec::new(),
@@ -97,7 +94,7 @@ async fn configured_ctrl_space_submit_wins_over_transcript_selection() -> Result
         }))?;
         app.keymap = RuntimeKeymap::from_config(&config).expect("valid composer bindings");
         app.local_settings.tui.keymap = config.clone();
-        app.chat_widget.apply_keymap_update(config, &app.keymap);
+        app.update_chat_keymap(config);
         let mut app_server =
             Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -137,7 +134,7 @@ async fn configured_ctrl_space_submit_wins_over_transcript_selection() -> Result
 }
 
 #[tokio::test]
-async fn markdown_chord_and_remapped_find_work_in_transcript_selection() -> Result<()> {
+async fn markdown_shortcut_respects_remapped_find_and_explicit_chords() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -145,31 +142,33 @@ async fn markdown_chord_and_remapped_find_work_in_transcript_selection() -> Resu
     let size = Size::new(/*width*/ 80, /*height*/ 16);
     tui.terminal.resize(size)?;
 
-    for (config, prefix) in [
+    for (config, find, prefix) in [
         (
-            serde_json::json!({"pager": {"find": "c"}}),
+            serde_json::json!({"pager": {"find": "m"}}),
+            'm',
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
         ),
         (
-            serde_json::json!({"global": {"leader": "f6"}, "pager": {"find": "c"}}),
+            serde_json::json!({"global": {"leader": "f6"}, "pager": {"find": "c", "mark_markdown": "leader v"}}),
+            'c',
             KeyCode::F(6).into(),
         ),
     ] {
         let config = serde_json::from_value(config)?;
         app.keymap = RuntimeKeymap::from_config(&config).expect("valid Markdown shortcuts");
         app.local_settings.tui.keymap = config.clone();
-        app.chat_widget.apply_keymap_update(config, &app.keymap);
+        app.update_chat_keymap(config);
         app.transcript_view = Default::default();
         app.transcript_cells = vec![Arc::new(crate::history_cell::AgentMarkdownCell::new(
             "| Left | Right |\n|---|---|\n| alpha | Beta |".into(),
             std::path::Path::new("/"),
         ))];
         app.render_owned_transcript(&mut tui, size)?;
-        assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
+        assert!(app.begin_transcript_selection());
         app.handle_tui_event(
             &mut tui,
             &mut server,
-            TuiEvent::Key(KeyCode::Char('c').into()),
+            TuiEvent::Key(KeyCode::Char(find).into()),
         )
         .await?;
         assert!(app.transcript_view.is_search_editing());
@@ -182,24 +181,14 @@ async fn markdown_chord_and_remapped_find_work_in_transcript_selection() -> Resu
         ] {
             app.handle_tui_event(&mut tui, &mut server, event).await?;
         }
-        assert_eq!(
-            app.transcript_view
-                .selected_text(&app.transcript_cells)
-                .as_deref(),
-            Some("Beta")
-        );
+        assert_eq!(app.selected_transcript_text().as_deref(), Some("Beta"));
         app.handle_tui_event(
             &mut tui,
             &mut server,
             TuiEvent::Key(KeyCode::Char('v').into()),
         )
         .await?;
-        assert_eq!(
-            app.transcript_view
-                .selected_text(&app.transcript_cells)
-                .as_deref(),
-            Some("B")
-        );
+        assert_eq!(app.selected_transcript_text().as_deref(), Some("B"));
     }
     server.shutdown().await?;
     tui.set_owned_screen(/*owned*/ false)?;
@@ -250,12 +239,12 @@ fn screen(tui: &tui::Tui) -> String {
 fn complete_plan_turn(app: &mut App) {
     app.chat_widget
         .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-    app.chat_widget.set_collaboration_mask(
-        crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-    );
+    let mask = crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap();
+    app.chat_widget.set_collaboration_mask(mask);
     let thread_id = ThreadId::new().to_string();
     let turn = Turn {
         id: "plan-turn".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items_view: TurnItemsView::Full,
         items: Vec::new(),
@@ -460,10 +449,7 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
     ] {
         app.handle_tui_event(&mut tui, &mut server, event).await?;
     }
-    let selected = app
-        .transcript_view
-        .selected_text(&app.transcript_cells)
-        .expect("selected plan text");
+    let selected = app.selected_transcript_text().expect("selected plan text");
     assert!("Plan step".contains(&selected), "selected {selected:?}");
     app.handle_tui_event(
         &mut tui,
@@ -471,7 +457,7 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
         TuiEvent::Key(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL)),
     )
     .await?;
-    assert!(tui.clipboard.is_busy());
+    assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), selected);
     assert!(app.chat_widget.has_active_modal());
     app.render_owned_transcript(&mut tui, size)?;
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
@@ -496,7 +482,7 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
     );
     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
         .await?;
-    app.transcript_view.end_selection(&app.transcript_cells);
+    app.end_transcript_selection();
     app.transcript_view.jump_to_latest();
     app.chat_widget.apply_external_edit("/m".to_string());
     app.render_owned_transcript(&mut tui, size)?;
@@ -533,7 +519,7 @@ async fn empty_enter_returns_to_latest_with_contextual_hints() -> Result<()> {
         let config = serde_json::from_value(serde_json::json!({}))?;
         app.keymap = RuntimeKeymap::from_config(&config).expect("valid default bindings");
         app.local_settings.tui.keymap = config.clone();
-        app.chat_widget.apply_keymap_update(config, &app.keymap);
+        app.update_chat_keymap(config);
         let size = Size::new(width, /*height*/ 12);
         tui.terminal.resize(size)?;
         app.transcript_view = Default::default();
@@ -543,8 +529,7 @@ async fn empty_enter_returns_to_latest_with_contextual_hints() -> Result<()> {
             (0..30).map(|row| format!("row {row}").into()).collect(),
         ))];
         app.render_owned_transcript(&mut tui, size)?;
-        app.transcript_view
-            .scroll(&app.transcript_cells, /*rows*/ -10);
+        app.scroll_transcript(/*rows*/ -10);
         app.render_owned_transcript(&mut tui, size)?;
         let cursor = tui.terminal.last_known_cursor_pos;
         assert!(screen(&tui).contains("enter/esc latest"));
@@ -594,9 +579,8 @@ async fn empty_enter_returns_to_latest_with_contextual_hints() -> Result<()> {
             let config = serde_json::from_value(config)?;
             app.keymap = RuntimeKeymap::from_config(&config).expect("valid submit bindings");
             app.local_settings.tui.keymap = config.clone();
-            app.chat_widget.apply_keymap_update(config, &app.keymap);
-            app.transcript_view
-                .scroll(&app.transcript_cells, /*rows*/ -10);
+            app.update_chat_keymap(config);
+            app.scroll_transcript(/*rows*/ -10);
             app.render_owned_transcript(&mut tui, size)?;
             assert!(screen(&tui).contains("enter/esc latest"));
             while events.try_recv().is_ok() {}
@@ -636,8 +620,7 @@ async fn submitting_a_draft_from_history_queues_once_and_follows_immediately() -
         (0..30).map(|row| format!("row {row}").into()).collect(),
     ))];
     app.render_owned_transcript(&mut tui, size)?;
-    app.transcript_view
-        .scroll(&app.transcript_cells, /*rows*/ -10);
+    app.scroll_transcript(/*rows*/ -10);
     app.chat_widget
         .apply_external_edit("send this once".to_string());
     while events.try_recv().is_ok() {}
@@ -678,8 +661,7 @@ async fn enter_preserves_search_backtrack_and_modal_ownership_while_scrolled() -
         (0..30).map(|row| format!("row {row}").into()).collect(),
     ))];
     app.render_owned_transcript(&mut tui, size)?;
-    app.transcript_view
-        .scroll(&app.transcript_cells, /*rows*/ -10);
+    app.scroll_transcript(/*rows*/ -10);
     app.render_owned_transcript(&mut tui, size)?;
     let enter = TuiEvent::Key(KeyEvent::from(KeyCode::Enter));
     app.transcript_view.begin_search();
@@ -773,8 +755,7 @@ async fn escape_returns_to_latest_without_changing_the_composer_draft() -> Resul
         (0..30).map(|row| format!("row {row}").into()).collect(),
     ))];
     app.render_owned_transcript(&mut tui, size)?;
-    app.transcript_view
-        .scroll(&app.transcript_cells, /*rows*/ -10);
+    app.scroll_transcript(/*rows*/ -10);
     app.transcript_cells
         .push(Arc::new(PlainHistoryCell::new(vec!["new output".into()])));
     app.render_owned_transcript(&mut tui, size)?;
@@ -797,8 +778,7 @@ async fn escape_returns_to_latest_without_changing_the_composer_draft() -> Resul
         format!("before\n{before}\n\nafter\n{}", screen(&tui))
     );
 
-    app.transcript_view
-        .scroll(&app.transcript_cells, /*rows*/ -10);
+    app.scroll_transcript(/*rows*/ -10);
     app.render_owned_transcript(&mut tui, size)?;
     app.chat_widget.toggle_vim_mode_and_notify();
     app.chat_widget
@@ -818,8 +798,7 @@ async fn escape_returns_to_latest_without_changing_the_composer_draft() -> Resul
     );
 
     app.render_owned_transcript(&mut tui, size)?;
-    app.transcript_view
-        .scroll(&app.transcript_cells, /*rows*/ -10);
+    app.scroll_transcript(/*rows*/ -10);
     app.transcript_cells
         .push(Arc::new(PlainHistoryCell::new(vec![
             "visible after resize".into(),
@@ -844,13 +823,25 @@ async fn raw_multiline_paste_defers_rendering_and_submits_once() -> Result<()> {
     app.local_settings.tui.animations = false;
     app.transcript_cells = vec![Arc::new(PlainHistoryCell::new(vec!["Before paste".into()]))];
     tokio::time::pause();
-    // The first character starts a possible burst; defer further renders until the draw.
+    // Draw before any time has passed. The next key can still turn this into a paste.
     app.handle_tui_event(
         &mut tui,
         &mut server,
         TuiEvent::Key(KeyCode::Char('D').into()),
     )
     .await?;
+    let before_draw = screen(&tui);
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+        .await?;
+    let early = screen(&tui);
+    if cfg!(windows) {
+        assert_eq!(early, before_draw);
+    } else {
+        let cursor = tui.terminal.last_known_cursor_pos;
+        let line = early.lines().nth(usize::from(cursor.y)).unwrap();
+        insta::assert_snapshot!(line, @"› D");
+        assert_eq!(cursor.x, 3);
+    }
     let before = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal).clone();
     app.transcript_cells = vec![Arc::new(PlainHistoryCell::new(vec!["After paste".into()]))];
     let rest = "ebug\t한국어\tASCII\t0123456789\n".repeat(80) + "end";
@@ -881,18 +872,16 @@ async fn raw_multiline_paste_defers_rendering_and_submits_once() -> Result<()> {
         &before
     );
     assert!(app.chat_widget.queued_user_message_texts().is_empty());
-    let during_paste = screen(&tui);
     // Wait out Windows' active-paste timeout and accidental-Enter suppression window.
     tokio::time::advance(Duration::from_secs(/*secs*/ 1)).await;
-    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    // The draw that flushes the paste should also display it.
     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
         .await?;
     assert!(screen(&tui).contains("After paste"));
     insta::assert_snapshot!(
         "raw_paste_burst_render",
         format!(
-            "During paste:\n{during_paste}\n\nAfter flush:\n{}",
+            "Before first draw:\n{before_draw}\n\nAfter flush:\n{}",
             screen(&tui)
         )
     );
@@ -905,6 +894,76 @@ async fn raw_multiline_paste_defers_rendering_and_submits_once() -> Result<()> {
     tokio::time::resume();
     server.shutdown().await?;
     tui.set_owned_screen(/*owned*/ false)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_popup_paints_pending_text_and_selection_together() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    tokio::time::pause();
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("/s".into()))
+        .await?;
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+        .await?;
+    let before = screen(&tui);
+    assert!(before.contains("› /skills "), "{before}");
+
+    app.handle_tui_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyCode::Char('t').into()),
+    )
+    .await?;
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+        .await?;
+    // A preview of /st would still offer /skills on Enter until the edit settles.
+    assert_eq!(screen(&tui), before);
+    tokio::time::advance(Duration::from_millis(10)).await;
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+        .await?;
+    let after = screen(&tui);
+    assert!(
+        after.contains("› /st\n") && after.contains("› /status "),
+        "{after}"
+    );
+    tokio::time::resume();
+    server.shutdown().await?;
+    tui.set_owned_screen(/*owned*/ false)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_editor_waits_for_pending_character_before_handoff() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tokio::time::pause();
+    app.handle_tui_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyCode::Char('x').into()),
+    )
+    .await?;
+    app.request_external_editor_launch(&mut tui);
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+        .await?;
+    assert_eq!(
+        app.chat_widget.external_editor_state(),
+        ExternalEditorState::Requested
+    );
+    tokio::time::advance(Duration::from_millis(10)).await;
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+        .await?;
+    assert_eq!(
+        app.chat_widget.external_editor_state(),
+        ExternalEditorState::Active
+    );
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "x");
+    tokio::time::resume();
+    server.shutdown().await?;
     Ok(())
 }
 
@@ -994,7 +1053,7 @@ async fn composer_paste_releases_selection_and_retains_normal_cursor_movement() 
             "draft café\nbeta\ngamma"
         );
         assert!(!app.transcript_view.has_active_interaction());
-        assert!(!app.transcript_view.tick_selection(&app.transcript_cells));
+        assert!(!app.tick_transcript_selection());
         assert!(!app.handle_owned_transcript_event(
             &mut tui,
             &mut app_server,
@@ -1027,7 +1086,7 @@ async fn modified_arrows_and_editor_chords_resume_composer_movement() -> Result<
         "editor": {"move_line_start": ["home", "ctrl-a", "ctrl-shift-left", "ctrl-x h"]}
     }))?;
     app.keymap = RuntimeKeymap::from_config(&config).expect("valid editor bindings");
-    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    app.update_chat_keymap(config);
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;

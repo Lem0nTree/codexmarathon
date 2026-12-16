@@ -7,7 +7,7 @@ use crate::app_server_session::AppServerSession;
 use crate::app_server_session::AppServerSessionEvent;
 use crate::backend_id::BackendId;
 use crate::legacy_core::config::Config;
-use crate::local_settings::LocalSettings;
+use codex_app_server_client::AppServerClient;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ServerNotification;
 use std::collections::HashMap;
@@ -15,13 +15,15 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::task::Poll;
 
-type BackendSettingsById = HashMap<BackendId, BackendSettings>;
+/// A successful lookup carries the same configuration used to check Cloud policy.
+type CloudDiscovery =
+    futures::future::LocalBoxFuture<'static, Option<Box<(AppServerClient, Config)>>>;
 
-/// The initial conventional session and any additional sessions registered at launch.
+/// Initial sessions can be used immediately. Optional Cloud discovery is polled alongside input.
 pub(crate) struct InitialBackendSessions {
-    initial: AppServerSession,
-    others: Vec<AppServerSession>,
-    settings: BackendSettingsById,
+    pub(super) initial: AppServerSession,
+    pub(super) others: Vec<AppServerSession>,
+    pub(crate) cloud_discovery: Option<CloudDiscovery>,
 }
 
 impl InitialBackendSessions {
@@ -29,32 +31,8 @@ impl InitialBackendSessions {
         Self {
             initial,
             others: Vec::new(),
-            settings: HashMap::new(),
+            cloud_discovery: None,
         }
-    }
-
-    pub(crate) fn register(
-        &mut self,
-        connection: AppServerSession,
-        target: AppServerTarget,
-        config: Config,
-        local_settings: LocalSettings,
-    ) {
-        self.settings.insert(
-            connection.backend_id(),
-            BackendSettings {
-                target,
-                config,
-                local_settings,
-            },
-        );
-        self.others.push(connection);
-    }
-
-    pub(super) fn into_parts(
-        self,
-    ) -> (AppServerSession, Vec<AppServerSession>, BackendSettingsById) {
-        (self.initial, self.others, self.settings)
     }
 }
 
@@ -65,8 +43,6 @@ struct SessionEntry {
     listening: bool,
     pending_events: VecDeque<AppServerSessionEvent>,
     side_startup: Vec<AppServerSessionEvent>,
-    // The displayed session keeps its input states in the App.
-    parked_inputs: HashMap<codex_protocol::ThreadId, crate::chatwidget::ThreadInputState>,
 }
 
 /// A session's stable position in an append-only backend collection.
@@ -75,7 +51,6 @@ pub(super) struct SessionSlot(usize);
 
 pub(super) struct BackendSessions {
     entries: Vec<SessionEntry>,
-    pub(super) displayed: SessionSlot,
     pub(super) settings: HashMap<BackendId, BackendSettings>,
     next_source: usize,
 }
@@ -92,7 +67,6 @@ impl BackendSessions {
     pub(super) fn new(session: AppServerSession) -> Self {
         let mut sessions = Self {
             entries: Vec::new(),
-            displayed: SessionSlot(0),
             settings: HashMap::new(),
             next_source: 0,
         };
@@ -108,7 +82,6 @@ impl BackendSessions {
             listening: true,
             pending_events: VecDeque::new(),
             side_startup: Vec::new(),
-            parked_inputs: HashMap::new(),
         });
     }
 
@@ -127,43 +100,14 @@ impl BackendSessions {
         &self.entries[slot.0].session
     }
 
-    pub(super) fn session_and_parked_inputs(
-        &mut self,
-        slot: SessionSlot,
-    ) -> (
-        &AppServerSession,
-        &mut HashMap<codex_protocol::ThreadId, crate::chatwidget::ThreadInputState>,
-    ) {
-        let entry = &mut self.entries[slot.0];
-        (&entry.session, &mut entry.parked_inputs)
+    pub(super) fn registered_slot(&self, owner: BackendId) -> SessionSlot {
+        let Some(slot) = self.slot(owner) else {
+            unreachable!("the selected backend is registered");
+        };
+        slot
     }
 
-    pub(super) fn switch_displayed(
-        &mut self,
-        destination: SessionSlot,
-        displayed_inputs: &mut HashMap<
-            codex_protocol::ThreadId,
-            crate::chatwidget::ThreadInputState,
-        >,
-    ) {
-        *self.parked_inputs_mut(self.displayed) = std::mem::take(displayed_inputs);
-        *displayed_inputs = std::mem::take(self.parked_inputs_mut(destination));
-        self.displayed = destination;
-    }
-
-    pub(super) fn parked_inputs_mut(
-        &mut self,
-        slot: SessionSlot,
-    ) -> &mut HashMap<codex_protocol::ThreadId, crate::chatwidget::ThreadInputState> {
-        &mut self.entries[slot.0].parked_inputs
-    }
-
-    pub(super) fn displayed_owner(&self) -> BackendId {
-        self.session_at(self.displayed).backend_id()
-    }
-
-    pub(super) fn picker_views(&self) -> Vec<AppServerSession> {
-        let displayed_owner = self.displayed_owner();
+    pub(super) fn picker_views(&self, displayed_owner: BackendId) -> Vec<AppServerSession> {
         self.entries
             .iter()
             .filter(|entry| entry.listening || entry.session.backend_id() == displayed_owner)
@@ -171,8 +115,12 @@ impl BackendSessions {
             .collect()
     }
 
-    pub(super) fn displayed_name(&self, target: &AppServerTarget) -> Option<String> {
-        let slot = self.displayed.0;
+    pub(super) fn displayed_name(
+        &self,
+        slot: SessionSlot,
+        target: &AppServerTarget,
+    ) -> Option<String> {
+        let slot = slot.0;
         self.entries[slot].listening.then(|| match (target, slot) {
             (AppServerTarget::Cloud, _) => "Cloud".to_string(),
             (_, 0) => "Local".to_string(),
@@ -181,11 +129,7 @@ impl BackendSessions {
     }
 
     pub(super) fn set_preference_key(&mut self, owner: BackendId, key: &str) {
-        #[expect(
-            clippy::expect_used,
-            reason = "preference keys are assigned only after the backend is registered"
-        )]
-        let slot = self.slot(owner).expect("registered app-server");
+        let slot = self.registered_slot(owner);
         assert!(
             !key.is_empty()
                 && key
@@ -244,13 +188,14 @@ impl BackendSessions {
     }
 
     pub(super) fn replay_ready_side_startup(&mut self, app: &super::App) {
-        let owner = self.displayed_owner();
-        let entry = &mut self.entries[self.displayed.0];
-        entry
-            .pending_events
-            .extend(entry.side_startup.extract_if(.., |event| {
-                !app.defer_side_startup_notification(event, owner)
-            }));
+        let owner = app.selected_backend_id();
+        let slot = self.registered_slot(owner);
+        let entry = &mut self.entries[slot.0];
+        entry.pending_events.extend(
+            entry
+                .side_startup
+                .extract_if(.., |event| !app.defer_side_startup_notification(event)),
+        );
     }
 
     pub(super) fn defer_side_startup(&mut self, event: AppServerSessionEvent) {
@@ -273,9 +218,9 @@ impl BackendSessions {
 
     pub(super) async fn next_event(
         &mut self,
+        request_owner: BackendId,
         paused_backend: Option<BackendId>,
     ) -> (BackendId, Option<AppServerSessionEvent>) {
-        let request_owner = self.displayed_owner();
         std::future::poll_fn(|cx| {
             for offset in 0..self.entries.len() {
                 let index = (self.next_source + offset) % self.entries.len();
@@ -299,7 +244,7 @@ impl BackendSessions {
                 let event = match event {
                     Some(event)
                         if owner != request_owner
-                            && matches!(&event.event, AppServerEvent::ServerRequest(_)) =>
+                            && matches!(&event.event, AppServerEvent::ServerRequest(request) if !matches!(request.as_ref(), codex_app_server_protocol::ServerRequest::DynamicToolCall { .. })) =>
                     {
                         entry.pending_events.push_back(event);
                         cx.waker().wake_by_ref();

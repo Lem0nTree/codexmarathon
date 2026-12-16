@@ -277,7 +277,7 @@ fn shortcut_help_preserves_an_unused_sparkle_but_literal_question_marks_do_not()
         ] {
             let mut pane = pane();
             if scenario == "remapped" {
-                pane.composer.toggle_shortcuts_keys =
+                pane.composer.keymap.composer.toggle_shortcuts =
                     vec![crate::key_hint::plain(KeyCode::Char('q'))];
             }
             pane.mark_fresh_task_for_sparkle("gpt-5.5", &enabled());
@@ -328,7 +328,7 @@ fn shortcut_help_preserves_an_unused_sparkle_but_literal_question_marks_do_not()
                 pane.handle_paste("?".into());
             } else {
                 if scenario == "remapped literal" {
-                    pane.composer.toggle_shortcuts_keys =
+                    pane.composer.keymap.composer.toggle_shortcuts =
                         vec![crate::key_hint::plain(KeyCode::Char('q'))];
                 } else {
                     pane.composer.show_quit_shortcut_hint(
@@ -392,7 +392,7 @@ fn shortcut_help_hides_visible_sparkles_without_restarting_their_deadline() {
             for close_at in [during, expired] {
                 let mut pane = pane();
                 if scenario == "remapped" {
-                    pane.composer.toggle_shortcuts_keys =
+                    pane.composer.keymap.composer.toggle_shortcuts =
                         vec![crate::key_hint::plain(KeyCode::Char('q'))];
                 }
                 pane.mark_fresh_task_for_sparkle("gpt-6-astra", &enabled());
@@ -577,7 +577,7 @@ fn an_attachment_ends_the_sparkle_even_after_the_composer_is_cleared() {
         let mut pane = pane();
         pane.mark_fresh_task_for_sparkle("astra", &enabled());
         assert!(!dots(&draw(&pane.composer, /*width*/ 80, now).0).is_empty());
-        pane.attach_image(crate::test_support::test_path_buf("/tmp/image.png"));
+        pane.attach_images([crate::test_support::test_path_buf("/tmp/image.png")]);
         assert!(!pane.composer.is_empty());
         assert!(dots(&draw(&pane.composer, /*width*/ 80, now).0).is_empty());
         pane.on_ctrl_c();

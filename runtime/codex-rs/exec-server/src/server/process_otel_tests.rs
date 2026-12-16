@@ -618,6 +618,7 @@ fn exported_logs(
             .mount(&collector),
     );
     let exporter = OtelExporter::OtlpHttp {
+        auth: None,
         endpoint: format!("{}/v1/logs", collector.uri()),
         headers: HashMap::new(),
         protocol: OtelHttpProtocol::Json,
@@ -631,10 +632,10 @@ fn exported_logs(
         environment: "test".to_string(),
         service_name: "codex-exec-server".to_string(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),
-        codex_home: std::env::current_dir().expect("cwd"),
         exporter,
         trace_exporter: if export_traces {
             OtelExporter::OtlpHttp {
+                auth: None,
                 endpoint: format!("{}/v1/traces", collector.uri()),
                 headers: HashMap::new(),
                 protocol: OtelHttpProtocol::Json,

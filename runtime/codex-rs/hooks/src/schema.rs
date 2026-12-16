@@ -285,6 +285,9 @@ pub(crate) struct PreToolUseCommandInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_type: Option<String>,
     pub transcript_path: NullableString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub workspace_roots: Option<Vec<String>>,
     pub cwd: String,
     #[schemars(schema_with = "pre_tool_use_hook_event_name_schema")]
     pub hook_event_name: String,
@@ -294,6 +297,21 @@ pub(crate) struct PreToolUseCommandInput {
     pub tool_name: String,
     pub tool_input: Value,
     pub tool_use_id: String,
+    /// The outer shell hook's tool_use_id when Codex intercepts an apply_patch command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_tool_use_id: Option<String>,
+    /// The hook owner's workspace directory before workdir or cd for an intercepted patch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_cwd: Option<String>,
+    /// True means the hook must skip local reads of the target. For apply_patch, MCP hooks receive
+    /// true because their server may use a separate filesystem. False confirms a command hook shares
+    /// the target filesystem. Omission leaves ownership unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_target_is_remote: Option<bool>,
+    /// True for a recorded review: no action executes and no PostToolUse hook follows.
+    /// Observation hooks must not start write receipts; decision and rewrite hooks may still evaluate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -330,6 +348,9 @@ pub(crate) struct PostToolUseCommandInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_type: Option<String>,
     pub transcript_path: NullableString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub workspace_roots: Option<Vec<String>>,
     pub cwd: String,
     #[schemars(schema_with = "post_tool_use_hook_event_name_schema")]
     pub hook_event_name: String,
@@ -340,6 +361,17 @@ pub(crate) struct PostToolUseCommandInput {
     pub tool_input: Value,
     pub tool_response: Value,
     pub tool_use_id: String,
+    /// The outer shell hook's tool_use_id when Codex intercepts an apply_patch command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_tool_use_id: Option<String>,
+    /// The hook owner's workspace directory before workdir or cd for an intercepted patch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_cwd: Option<String>,
+    /// True means the hook must skip local reads of the target. For apply_patch, MCP hooks receive
+    /// true because their server may use a separate filesystem. False confirms a command hook shares
+    /// the target filesystem. Omission leaves ownership unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_target_is_remote: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -591,6 +623,9 @@ pub(crate) struct StopCommandInput {
     /// Codex extension: expose the active turn id to internal turn-scoped hooks.
     pub turn_id: String,
     pub transcript_path: NullableString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub workspace_roots: Option<Vec<String>>,
     pub cwd: String,
     #[schemars(schema_with = "stop_hook_event_name_schema")]
     pub hook_event_name: String,
@@ -610,6 +645,9 @@ pub(crate) struct SubagentStopCommandInput {
     pub turn_id: String,
     pub transcript_path: NullableString,
     pub agent_transcript_path: NullableString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub workspace_roots: Option<Vec<String>>,
     pub cwd: String,
     #[schemars(schema_with = "subagent_stop_hook_event_name_schema")]
     pub hook_event_name: String,
@@ -1219,6 +1257,7 @@ mod tests {
             agent_id: subagent.agent_id,
             agent_type: subagent.agent_type,
             transcript_path: NullableString::from_path(/*path*/ None),
+            workspace_roots: Some(Vec::new()),
             cwd: "/tmp".to_string(),
             hook_event_name: "PreToolUse".to_string(),
             model: "gpt-test".to_string(),
@@ -1226,6 +1265,10 @@ mod tests {
             tool_name: "Bash".to_string(),
             tool_input: json!({ "command": "echo hello" }),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            workspace_cwd: None,
+            tool_target_is_remote: None,
+            review_only: false,
         };
 
         assert_eq!(
@@ -1235,6 +1278,7 @@ mod tests {
                 "turn_id": "turn-1",
                 "agent_id": "agent-1",
                 "agent_type": "worker",
+                "workspace_roots": [],
                 "transcript_path": null,
                 "cwd": "/tmp",
                 "hook_event_name": "PreToolUse",
@@ -1252,6 +1296,7 @@ mod tests {
             agent_id: None,
             agent_type: None,
             transcript_path: NullableString::from_path(/*path*/ None),
+            workspace_roots: Some(Vec::new()),
             cwd: "/tmp".to_string(),
             hook_event_name: "PreToolUse".to_string(),
             model: "gpt-test".to_string(),
@@ -1259,6 +1304,10 @@ mod tests {
             tool_name: "Bash".to_string(),
             tool_input: json!({ "command": "echo hello" }),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            workspace_cwd: None,
+            tool_target_is_remote: None,
+            review_only: false,
         };
         let root_input = serde_json::to_value(root_input).expect("serialize root hook input");
         assert_eq!(root_input.get("agent_id"), None);

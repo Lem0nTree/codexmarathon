@@ -10,6 +10,34 @@ use crate::ema_auth_policy::EmaAuthFailure;
 use crate::ema_auth_policy::EmaInvalidGrantSource;
 use crate::http_client_adapter::StreamableHttpClientAdapterError;
 use crate::rmcp_client::ClientOperationError;
+use crate::rmcp_client::HandshakeError;
+
+/// HTTP status of the failed handshake or initial tool listing, without inspecting error text.
+pub fn startup_http_status(error: &Error) -> Option<u16> {
+    error.chain().find_map(|source| {
+        if let Some(handshake) = source.downcast_ref::<HandshakeError>() {
+            return handshake.status;
+        }
+        let ClientOperationError::Service(ServiceError::TransportSend(error)) =
+            source.downcast_ref::<ClientOperationError>()?
+        else {
+            return None;
+        };
+        match error
+            .error
+            .downcast_ref::<StreamableHttpError<StreamableHttpClientAdapterError>>()?
+        {
+            StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
+                status,
+                ..
+            }) => Some(*status),
+            StreamableHttpError::Client(StreamableHttpClientAdapterError::SessionExpired404) => {
+                Some(404)
+            }
+            _ => None,
+        }
+    })
+}
 
 /// Returns whether an RMCP client error indicates that authentication is required.
 ///
@@ -77,9 +105,10 @@ fn transport_error_requires_authentication(error: &DynamicTransportError) -> boo
         .is_some_and(|error| match error {
             StreamableHttpError::AuthRequired(_) => true,
             StreamableHttpError::Auth(auth_error) => auth_error_requires_authentication(auth_error),
-            StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpRequest(error)) => {
-                exec_server_error_requires_authentication(error)
-            }
+            StreamableHttpError::Client(
+                StreamableHttpClientAdapterError::HttpRequest(error)
+                | StreamableHttpClientAdapterError::HandshakeHttpRequest(error),
+            ) => exec_server_error_requires_authentication(error),
             _ => false,
         })
 }

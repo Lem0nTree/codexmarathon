@@ -1,6 +1,6 @@
 ---
 source: core/tests/suite/scenarios_audio_file_tests.rs
-expression: "context_snapshot::format_request_history_snapshot(\"The tool returns file-backed audio. Follow-up and cold resume omit the expired clip, then use the original file again when it is available.\",\n&requests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
+expression: "context_snapshot::format_request_history_snapshot(\"The tool returns file-backed audio. Follow-up and cold resume omit the expired clip, then use the original file again when it is available.\",\nrequests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
 ---
 Scenario: The tool returns file-backed audio. Follow-up and cold resume omit the expired clip, then use the original file again when it is available.
 
@@ -16,15 +16,15 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=7be1e89059825020):
-        - namespace/functions; hash=908145bff34ae3d6
+00:additional_tools/developer (2; hash=9e501c057086e3b2):
+        - namespace/functions; hash=43b8d101564d4a6c
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - custom/apply_patch
           - function/view_image
+          - function/list_agent_models
           - function/recording
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
@@ -33,6 +33,7 @@ Settings:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -49,15 +50,15 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 06)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (2; hash=7be1e89059825020):
-        - namespace/functions; hash=908145bff34ae3d6
+00:additional_tools/developer (2; hash=9e501c057086e3b2):
+        - namespace/functions; hash=43b8d101564d4a6c
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - custom/apply_patch
           - function/view_image
+          - function/list_agent_models
           - function/recording
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
@@ -66,6 +67,7 @@ Settings: same as window 1
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -84,23 +86,25 @@ Settings: same as window 1
 -- request 4 (turn) --
 09:message/assistant:
     The recording is unavailable.
-10:message/user:
-    <ENVIRONMENT_CONTEXT>
+10:message/developer:
+    <PERMISSIONS_INSTRUCTIONS>
 11:message/user:
+    <ENVIRONMENT_CONTEXT>
+12:message/user:
     Listen after restart.
 
 ## Window 3 (after request 4: input diverged at item 06)
 Settings: same as window 1
 -- request 5 (turn) --
-00:additional_tools/developer (2; hash=7be1e89059825020):
-        - namespace/functions; hash=908145bff34ae3d6
+00:additional_tools/developer (2; hash=9e501c057086e3b2):
+        - namespace/functions; hash=43b8d101564d4a6c
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
-          - function/request_user_input
           - custom/apply_patch
           - function/view_image
+          - function/list_agent_models
           - function/recording
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
@@ -109,6 +113,7 @@ Settings: same as window 1
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -126,11 +131,13 @@ Settings: same as window 1
     Check the recording again.
 09:message/assistant:
     The recording is unavailable.
-10:message/user:
-    <ENVIRONMENT_CONTEXT>
+10:message/developer:
+    <PERMISSIONS_INSTRUCTIONS>
 11:message/user:
+    <ENVIRONMENT_CONTEXT>
+12:message/user:
     Listen after restart.
-12:message/assistant:
+13:message/assistant:
     The recording is still unavailable.
-13:message/user:
+14:message/user:
     Listen after the file is restored.

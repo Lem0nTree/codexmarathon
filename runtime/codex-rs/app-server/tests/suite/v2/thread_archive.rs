@@ -153,6 +153,13 @@ async fn thread_archive_shuts_down_resumed_archived_descendant() -> Result<()> {
     )?;
     let parent_thread_id = ThreadId::from_string(&parent_id)?;
     let child_thread_id = ThreadId::from_string(&child_id)?;
+    let child_rollout =
+        app_test_support::rollout_path(codex_home.path(), "2025-01-01T00-01-00", &child_id);
+    let contents = std::fs::read_to_string(&child_rollout)?;
+    let (header, history) = contents.split_once('\n').expect("session header");
+    let mut meta: Value = serde_json::from_str(header)?;
+    meta["payload"]["session_id"] = json!(parent_id);
+    std::fs::write(child_rollout, format!("{meta}\n{history}"))?;
     let state_db = StateRuntime::init(
         codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
         "mock_provider".into(),
@@ -650,14 +657,8 @@ async fn thread_archive_succeeds_when_descendant_archive_fails() -> Result<()> {
     }
     assert_eq!(archived_ids, vec![parent_id.clone(), grandchild_id.clone()]);
 
-    assert!(
-        timeout(
-            std::time::Duration::from_millis(250),
-            mcp.read_stream_until_notification_message("thread/archived"),
-        )
-        .await
-        .is_err()
-    );
+    mcp.assert_no_notification("thread/archived", std::time::Duration::from_millis(250))
+        .await?;
 
     assert!(
         child_rollout_path.exists(),
@@ -955,14 +956,9 @@ async fn thread_archive_clears_stale_subscriptions_before_resume() -> Result<()>
         })
         .await?;
 
-    assert!(
-        timeout(
-            std::time::Duration::from_millis(250),
-            primary.read_stream_until_notification_message("turn/started"),
-        )
-        .await
-        .is_err()
-    );
+    primary
+        .assert_no_notification("turn/started", std::time::Duration::from_millis(250))
+        .await?;
 
     timeout(
         DEFAULT_READ_TIMEOUT,

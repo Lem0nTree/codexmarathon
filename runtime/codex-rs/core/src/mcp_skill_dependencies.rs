@@ -6,6 +6,7 @@ use codex_config::McpServerConfig;
 use codex_config::McpServerOAuthConfig;
 use codex_config::McpServerTransportConfig;
 use codex_config::load_global_mcp_servers;
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_login::default_client::is_first_party_originator;
 use codex_login::default_client::originator;
 use codex_protocol::protocol::AskForApproval;
@@ -51,10 +52,14 @@ pub(crate) async fn maybe_prompt_and_install_mcp_dependencies(
     }
 
     let config = turn_context.config.clone();
-    if mentioned_skills.is_empty()
-        || !config
-            .features
-            .enabled(codex_features::Feature::SkillMcpDependencyInstall)
+    if !config
+        .features
+        .enabled(codex_features::Feature::SkillMcpDependencyInstall)
+        || mentioned_skills
+            .iter()
+            .flat_map(mcp_dependencies)
+            .next()
+            .is_none()
     {
         return;
     }
@@ -154,8 +159,20 @@ async fn maybe_install_mcp_dependencies(
         return;
     }
 
-    let (_, runtime_context) = sess.runtime_mcp_config_and_context(config).await;
-    for (name, server_config) in &added {
+    if config.mcp_oauth_credentials_store_mode != OAuthCredentialsStoreMode::Disabled {
+        login_to_mcp_dependencies(sess, config, &added).await;
+    }
+    sess.refresh_mcp_servers_now(added.into_iter().collect(), elicitation_reviewer)
+        .await;
+}
+
+async fn login_to_mcp_dependencies(
+    sess: &Session,
+    config: &crate::config::Config,
+    added: &[(String, McpServerConfig)],
+) {
+    let runtime_context = sess.current_mcp_runtime_context().await;
+    for (name, server_config) in added {
         let http_client = match runtime_context.resolve_http_client(name, server_config) {
             Ok(http_client) => http_client,
             Err(err) => {
@@ -237,9 +254,6 @@ async fn maybe_install_mcp_dependencies(
             }
         }
     }
-
-    sess.refresh_mcp_servers_now(added.into_iter().collect(), elicitation_reviewer)
-        .await;
 }
 
 async fn should_install_mcp_dependencies(
@@ -294,13 +308,9 @@ async fn should_install_mcp_dependencies(
     let response = tokio::select! {
         biased;
         _ = cancellation_token.cancelled() => {
-            let empty = RequestUserInputResponse {
-                answers: HashMap::new(),
-            };
-            sess.notify_user_input_response(sub_id, empty.clone()).await;
-            empty
+            RequestUserInputResponse { answers: HashMap::new() }
         }
-        response = response_fut => response.map(|accepted| accepted.response).unwrap_or_else(|| RequestUserInputResponse {
+        response = response_fut => response.unwrap_or_else(|| RequestUserInputResponse {
             answers: HashMap::new(),
         }),
     };
@@ -401,6 +411,7 @@ fn mcp_dependency_to_server_config(
                 http_headers: None,
                 env_http_headers: None,
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
@@ -466,6 +477,14 @@ fn mcp_dependency_to_server_config(
     Err(format!("unsupported transport {transport}"))
 }
 
+fn mcp_dependencies(skill: &SkillMetadata) -> impl Iterator<Item = &SkillToolDependency> {
+    skill
+        .dependencies
+        .iter()
+        .flat_map(|dependencies| &dependencies.tools)
+        .filter(|tool| tool.r#type.eq_ignore_ascii_case("mcp"))
+}
+
 fn collect_missing_mcp_dependencies(
     mentioned_skills: &[SkillMetadata],
     installed: &HashMap<String, McpServerConfig>,
@@ -478,14 +497,7 @@ fn collect_missing_mcp_dependencies(
     let mut seen_canonical_keys = HashSet::new();
 
     for skill in mentioned_skills {
-        let Some(dependencies) = skill.dependencies.as_ref() else {
-            continue;
-        };
-
-        for tool in &dependencies.tools {
-            if !tool.r#type.eq_ignore_ascii_case("mcp") {
-                continue;
-            }
+        for tool in mcp_dependencies(skill) {
             let dependency_key = match canonical_mcp_dependency_key(tool) {
                 Ok(key) => key,
                 Err(err) => {

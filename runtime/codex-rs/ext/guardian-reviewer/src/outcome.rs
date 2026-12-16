@@ -93,17 +93,33 @@ pub enum GuardianReviewSessionOutcome {
     StaleAuthorization,
 }
 
+/// Provider identifiers for the inference that produced a reviewer decision.
+pub(crate) struct ReviewInference {
+    pub request_id: Option<String>,
+    pub response_id: String,
+}
+
 /// A completed response parsed once, with its original text retained for feedback.
 /// Invalid JSON remains a completed response so history and session reuse are unchanged.
 pub struct GuardianReviewResponse {
     raw: String,
     assessment: anyhow::Result<GuardianAssessment>,
+    pub(crate) inference: Option<ReviewInference>,
+    /// Evidence removed when preparing the initial input for this review turn.
+    pub(crate) truncated: Option<codex_guardian_context::TruncatedBytes>,
+    pub(crate) recovered_denial: bool,
 }
 
 impl GuardianReviewResponse {
-    pub fn new(raw: String) -> Self {
-        let assessment = crate::parse_guardian_assessment(&raw);
-        Self { raw, assessment }
+    pub fn new(raw: String, deny_threshold_basis_points: Option<u16>) -> Self {
+        let assessment = crate::parse_guardian_assessment(&raw, deny_threshold_basis_points);
+        Self {
+            raw,
+            assessment,
+            inference: None,
+            truncated: None,
+            recovered_denial: false,
+        }
     }
 
     pub fn raw(&self) -> &str {
@@ -125,6 +141,11 @@ impl std::fmt::Debug for GuardianReviewResponse {
 }
 
 impl GuardianReviewSessionOutcome {
+    /// The first denial survived an interrupted second sample.
+    pub fn is_recovered_denial(&self) -> bool {
+        matches!(self, Self::Completed(Ok(Some(response))) if response.recovered_denial)
+    }
+
     /// Extract the assessment produced by one reviewer session, preserving failures.
     pub fn into_assessment(self) -> Result<GuardianAssessment, GuardianReviewError> {
         match self {

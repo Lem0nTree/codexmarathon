@@ -197,16 +197,16 @@ fn parse_completed(
                                 kind: HookOutputEntryKind::Error,
                                 text: invalid_block_reason,
                             });
-                        } else if parsed.should_block {
-                            status = HookRunStatus::Blocked;
-                            should_stop = true;
-                            stop_reason = parsed.reason.clone();
-                            if let Some(reason) = parsed.reason {
-                                entries.push(HookOutputEntry {
-                                    kind: HookOutputEntryKind::Feedback,
-                                    text: reason,
-                                });
+                        } else if let Some(reason) = parsed.reason {
+                            if parsed.should_block {
+                                status = HookRunStatus::Blocked;
+                                should_stop = true;
+                                stop_reason = Some(reason.clone());
                             }
+                            entries.push(HookOutputEntry {
+                                kind: HookOutputEntryKind::Feedback,
+                                text: reason,
+                            });
                         }
                     }
                 } else if output_parser::looks_like_json(&run_result.stdout) {
@@ -260,6 +260,11 @@ fn parse_completed(
         },
     }
 
+    if let Some(reason) = common::apply_failure_policy(handler, &mut status, &mut entries) {
+        should_stop = true;
+        stop_reason = Some(reason);
+    }
+
     let completed = HookCompletedEvent {
         turn_id,
         run: dispatcher::completed_summary(handler, &run_result, status, entries),
@@ -277,10 +282,11 @@ fn parse_completed(
 }
 
 fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> UserPromptSubmitOutcome {
+    let stop_reason = common::failure_block_reason(&hook_events);
     UserPromptSubmitOutcome {
         hook_events,
-        should_stop: false,
-        stop_reason: None,
+        should_stop: stop_reason.is_some(),
+        stop_reason,
         additional_contexts: Vec::new(),
     }
 }
@@ -302,12 +308,48 @@ mod tests {
     use crate::output_spill::AdditionalContext;
 
     #[test]
+    fn allowed_feedback_requires_explicit_continue_and_nonblank_reason() {
+        for (stdout, feedback) in [
+            (
+                r#"{"continue":true,"reason":"display only"}"#,
+                Some("display only"),
+            ),
+            (r#"{"reason":"ignored"}"#, None),
+            (r#"{"continue":true,"reason":"  "}"#, None),
+            (r#"{"continue":true}"#, None),
+        ] {
+            let parsed = parse_completed(
+                &handler(),
+                run_result(Some(0), stdout, ""),
+                /*turn_id*/ None,
+            );
+            assert_eq!(
+                parsed.data,
+                UserPromptSubmitHandlerData {
+                    should_stop: false,
+                    stop_reason: None,
+                    additional_contexts_for_model: Vec::new(),
+                }
+            );
+            assert_eq!(parsed.completed.run.status, HookRunStatus::Completed);
+            let expected: Vec<_> = feedback
+                .into_iter()
+                .map(|text| HookOutputEntry {
+                    kind: HookOutputEntryKind::Feedback,
+                    text: text.to_string(),
+                })
+                .collect();
+            assert_eq!(parsed.completed.run.entries, expected, "{stdout}");
+        }
+    }
+
+    #[test]
     fn continue_false_preserves_context_for_later_turns() {
         let parsed = parse_completed(
             &handler(),
             run_result(
                 Some(0),
-                r#"{"continue":false,"stopReason":"pause","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"do not inject"}}"#,
+                r#"{"continue":false,"stopReason":"pause","decision":"block","reason":"ignored","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"do not inject"}}"#,
                 "",
             ),
             Some("turn-1".to_string()),
@@ -346,7 +388,7 @@ mod tests {
             &handler(),
             run_result(
                 Some(0),
-                r#"{"decision":"block","reason":"slow down","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"do not inject"}}"#,
+                r#"{"continue":true,"decision":"block","reason":"slow down","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"do not inject"}}"#,
                 "",
             ),
             Some("turn-1".to_string()),
@@ -469,6 +511,8 @@ mod tests {
             matcher: None,
             timeout_sec: 5,
             status_message: None,
+            on_failure: Default::default(),
+            include_workspace_roots: false,
             additional_context_limit: Default::default(),
             source_path: test_path_buf("/tmp/hooks.json").abs().into(),
             source: codex_protocol::protocol::HookSource::User,
@@ -483,6 +527,7 @@ mod tests {
 
     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
         HandlerRunResult {
+            encrypted_context: Vec::new(),
             structured_content: None,
             context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
             started_at: 1,

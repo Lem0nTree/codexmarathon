@@ -66,6 +66,7 @@ async fn saved_grant_cannot_open_loopback_under_fixed_allowlist() -> anyhow::Res
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let proxy = spec
         .start_proxy(
+            crate::NetworkProxyHosting::Local,
             &profile,
             ManagedProxyRouting::DedicatedListeners,
             DefaultFalse,
@@ -77,7 +78,10 @@ async fn saved_grant_cannot_open_loopback_under_fixed_allowlist() -> anyhow::Res
         .await?;
     let request = codex_http_client::HttpClientBuilder::new()
         .build_direct()?
-        .get(format!("http://{}/", proxy.proxy().http_addr()))
+        .get(format!(
+            "http://{}/",
+            proxy.proxy().local_runtime().unwrap().http_addr()
+        ))
         .header(http::header::HOST, listener.local_addr()?.to_string())
         .timeout(std::time::Duration::from_secs(5))
         .send();
@@ -97,7 +101,7 @@ async fn saved_grant_cannot_open_loopback_under_fixed_allowlist() -> anyhow::Res
 async fn attachment_socket_grants_respect_configured_restrictions_at_remote_launch()
 -> anyhow::Result<()> {
     let profile = PermissionProfile::workspace_write();
-    let owner = EnvironmentNetworkPolicy::from_config(
+    let owner = environment_policy_from_config(
         &NetworkProxyConfig {
             dangerously_allow_all_unix_sockets: Some(true),
             ..Default::default()
@@ -161,8 +165,7 @@ async fn attachment_socket_grants_respect_configured_restrictions_at_remote_laun
         )?);
         let proxy = NetworkProxy::builder()
             .state(Arc::clone(&state))
-            .managed_by_codex(false)
-            .build()
+            .build_standalone()
             .await?;
         let scoped = proxy.for_execution(
             "socket-test",
@@ -330,7 +333,7 @@ fn environment_policy_replaces_soft_controller_allowlist_and_preserves_denials()
     owner.dangerously_allow_all_unix_sockets = Some(true);
     owner.allow_local_binding = Some(true);
     let owner_policy =
-        EnvironmentNetworkPolicy::from_config(&owner, /*managed_allowed_domains_only*/ false);
+        environment_policy_from_config(&owner, /*managed_allowed_domains_only*/ false);
     assert_eq!(
         validate_environment_network_policy(&owner_policy, &profile, Platform::Linux),
         Ok(())
@@ -387,7 +390,7 @@ fn environment_policy_replaces_soft_controller_allowlist_and_preserves_denials()
         .insert(0, "controller-review.example".to_string());
     assert_eq!(
         restricted.environment_policy(),
-        EnvironmentNetworkPolicy::from_config(&owner, /*managed_allowed_domains_only*/ false)
+        environment_policy_from_config(&owner, /*managed_allowed_domains_only*/ false)
     );
     let external = PermissionProfile::External {
         network: NetworkSandboxPolicy::Enabled,
@@ -416,7 +419,7 @@ fn environment_policy_replaces_soft_controller_allowlist_and_preserves_denials()
     assert!(compose(Some(&spec), &owner_policy, &external, &empty).is_err());
     owner.set_allowed_domains(vec!["*".to_string()]);
     let wildcard_policy =
-        EnvironmentNetworkPolicy::from_config(&owner, /*managed_allowed_domains_only*/ false);
+        environment_policy_from_config(&owner, /*managed_allowed_domains_only*/ false);
     assert!(compose(Some(&spec), &wildcard_policy, &profile, &empty).is_err());
     assert_eq!(
         validate_environment_network_policy(&wildcard_policy, &profile, Platform::Linux),
@@ -424,7 +427,7 @@ fn environment_policy_replaces_soft_controller_allowlist_and_preserves_denials()
     );
     owner.set_allowed_domains(vec!["[".to_string()]);
     let malformed_policy =
-        EnvironmentNetworkPolicy::from_config(&owner, /*managed_allowed_domains_only*/ false);
+        environment_policy_from_config(&owner, /*managed_allowed_domains_only*/ false);
     assert_eq!(
         validate_environment_network_policy(&malformed_policy, &profile, Platform::Linux),
         Err(EnvironmentNetworkConfigError)
@@ -767,10 +770,10 @@ fn requirements_denied_domains_are_a_baseline_for_default_mode() {
     let mut config = NetworkProxyConfig::default();
     config.set_denied_domains(vec!["blocked.example.com".to_string()]);
     let requirements = NetworkConstraints {
-        domains: Some(domain_permissions([(
-            "managed-blocked.example.com",
-            NetworkDomainPermissionToml::Deny,
-        )])),
+        domains: Some(domain_permissions([
+            ("2001:DB8::1", NetworkDomainPermissionToml::Allow),
+            ("2001:0db8::1", NetworkDomainPermissionToml::Deny),
+        ])),
         ..Default::default()
     };
 
@@ -784,13 +787,14 @@ fn requirements_denied_domains_are_a_baseline_for_default_mode() {
     assert_eq!(
         spec.config.denied_domains(),
         Some(vec![
-            "managed-blocked.example.com".to_string(),
+            "2001:DB8::1".to_string(),
+            "2001:0db8::1".to_string(),
             "blocked.example.com".to_string()
         ])
     );
     assert_eq!(
         spec.constraints.denied_domains,
-        Some(vec!["managed-blocked.example.com".to_string()])
+        Some(vec!["2001:0db8::1".to_string(), "2001:DB8::1".to_string()])
     );
     assert_eq!(spec.constraints.denylist_expansion_enabled, Some(true));
 }
@@ -931,8 +935,7 @@ async fn environment_local_binding_preserves_explicit_denials_and_inherits_omitt
                 ..Default::default()
             };
             owner_config.set_allowed_domains(vec!["example.com".to_string()]);
-            let owner =
-                EnvironmentNetworkPolicy::from_config(&owner_config, name == "managed_omitted");
+            let owner = environment_policy_from_config(&owner_config, name == "managed_omitted");
             let composed = NetworkProxySpec::for_environment(
                 controller.as_ref(),
                 &owner,
@@ -965,9 +968,7 @@ async fn environment_local_binding_preserves_explicit_denials_and_inherits_omitt
                     primary_os,
                     primary_binding,
                 )?))
-                .managed_by_codex(/*managed_by_codex*/ false)
-                .build()
-                .await?;
+                .build_for_executor()?;
             for policy in [Some(owner), Some(composed.environment_policy()), None] {
                 if policy.is_none() && (controller.is_none() || owner_binding.is_some()) {
                     continue;
@@ -977,7 +978,7 @@ async fn environment_local_binding_preserves_explicit_denials_and_inherits_omitt
                         Some(controller),
                         &profile,
                         McpNetworkRoute {
-                            primary_allows_proxy: true,
+                            target_allows_proxy: true,
                             local_binding: local_binding_policy,
                             owner: policy.as_ref(),
                         },

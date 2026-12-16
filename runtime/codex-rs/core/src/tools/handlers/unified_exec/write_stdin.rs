@@ -1,4 +1,5 @@
 use crate::function_tool::FunctionCallError;
+use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -18,6 +19,7 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use serde::Deserialize;
 
+use super::super::shell_spec::ShellToolContext;
 use super::super::shell_spec::create_write_stdin_tool;
 use super::post_unified_exec_tool_use_payload;
 
@@ -50,17 +52,14 @@ impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_write_stdin_tool()
+        create_write_stdin_tool(ShellToolContext::Direct)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
         true
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -87,9 +86,14 @@ impl WriteStdinHandler {
             ));
         };
         let args = WriteStdinArgs::parse(&payload)?;
-        let context =
-            UnifiedExecContext::new(session.clone(), step_context, cancellation_token, call_id);
-        let response = session
+        let started = std::time::Instant::now();
+        let context = UnifiedExecContext::new(
+            session.clone(),
+            step_context,
+            cancellation_token,
+            call_id.into(),
+        );
+        let result = session
             .services
             .unified_exec_manager
             .write_stdin(
@@ -111,25 +115,30 @@ impl WriteStdinHandler {
                     }),
                 },
             )
-            .await
-            .map_err(|err| {
-                let message = match err {
-                    UnifiedExecError::StdinApproval(ToolError::Rejected(reason)) => {
-                        format!("write_stdin rejected: {reason}")
-                    }
-                    UnifiedExecError::StdinApproval(ToolError::Codex(err)) => {
-                        format!("write_stdin approval failed: {err}")
-                    }
-                    err => format!("write_stdin failed: {err}"),
-                };
-                FunctionCallError::RespondToModel(message)
-            })?;
-
-        Ok(boxed_tool_output(response))
+            .await;
+        let message = match result {
+            Ok(response) => return Ok(boxed_tool_output(response)),
+            Err(UnifiedExecError::Cancelled) => {
+                let secs = started.elapsed().as_secs_f32().max(0.1);
+                return Ok(boxed_tool_output(AbortedToolOutput::user(secs)));
+            }
+            Err(UnifiedExecError::StdinApproval(ToolError::Rejected(reason))) => {
+                format!("write_stdin rejected: {reason}")
+            }
+            Err(UnifiedExecError::StdinApproval(ToolError::Codex(err))) => {
+                format!("write_stdin approval failed: {err}")
+            }
+            Err(err) => format!("write_stdin failed: {err}"),
+        };
+        Err(FunctionCallError::RespondToModel(message))
     }
 }
 
 impl CoreToolRuntime for WriteStdinHandler {
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
+        Some(create_write_stdin_tool(ShellToolContext::CodeMode))
+    }
+
     fn live_environment_resolver(&self) -> Option<LiveEnvironmentResolver> {
         Some(super::terminal_session_for_input)
     }

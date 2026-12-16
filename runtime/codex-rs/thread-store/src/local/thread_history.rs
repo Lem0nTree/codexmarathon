@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
 use codex_app_server_protocol::ThreadHistoryChangeSet;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::TurnStatus;
@@ -17,15 +20,26 @@ mod realtime_stream;
 mod search;
 mod segment_paging;
 mod turn_lookup;
+pub(super) mod turn_sources;
 
 pub(super) use read::list_items;
 pub(super) use read::list_turns;
+pub(super) use read::read_history_head;
 pub(super) use realtime::list_timeline;
+pub(super) use realtime_stream::has_canonical_realtime_session;
 pub(super) use realtime_stream::list_realtime;
+pub(super) use realtime_stream::load_realtime_session;
+pub(super) use realtime_stream::load_realtime_session_head;
 pub(super) use search::search_thread_occurrences;
 pub(super) use turn_lookup::find_source_turn;
 pub(super) use turn_lookup::find_visible_turn;
 pub(super) use turn_lookup::first_user_preview;
+
+#[derive(Default)]
+pub(super) struct TurnReadOptions<'a> {
+    pub include_sources: bool,
+    pub turn_id: Option<&'a str>,
+}
 
 /// A valid complete rollout line with its absolute byte span in durable JSONL.
 ///
@@ -34,6 +48,7 @@ pub(super) struct ProjectedRolloutLine {
     pub ordinal: u64,
     pub start_byte_offset: u64,
     pub end_byte_offset: u64,
+    pub verifiable: bool,
     pub fallback_created_at_ms: Option<i64>,
     pub changes: ThreadHistoryChangeSet,
     pub realtime_item: Option<RealtimeItem>,
@@ -108,6 +123,7 @@ WHERE thread_id = ?
 pub(super) async fn apply_projection(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    rollout_path: Option<&Path>,
     start_offset: u64,
     next_offset: u64,
     initial_ordinal: u64,
@@ -122,8 +138,18 @@ pub(super) async fn apply_projection(
         .acquire()
         .await
         .map_err(thread_history_error)?;
+    let subscriber =
+        if let Some(sender) = store.turn_changes.get().filter(|_| rollout_path.is_some()) {
+            let coordination = store.live_writer_locks.coordination(thread_id).await;
+            (!coordination
+                .turn_change_notifications_stopped
+                .load(Ordering::Relaxed))
+            .then_some((sender, coordination))
+        } else {
+            None
+        };
     let mut transaction = pool.begin_immediate().await.map_err(thread_history_error)?;
-    let thread_id = thread_id.to_string();
+    let thread_id_string = thread_id.to_string();
     let projection_state = sqlx::query_as::<_, (i64, i64)>(
         r#"
 SELECT next_rollout_byte_offset, next_rollout_ordinal
@@ -131,22 +157,49 @@ FROM thread_history_projection_state
 WHERE thread_id = ?
         "#,
     )
-    .bind(thread_id.as_str())
+    .bind(thread_id_string.as_str())
     .fetch_optional(&mut *transaction)
     .await
     .map_err(thread_history_error)?;
-    let (expected_offset, mut next_ordinal) =
+    // Deletion removes the rollout before clearing this checkpoint. Once the checkpoint
+    // is gone, a batch already read from the deleted file must not recreate history.
+    if projection_state.is_none()
+        && let Some(rollout_path) = rollout_path
+        && codex_rollout::existing_rollout_path(rollout_path)
+            .await
+            .is_none()
+    {
+        return Err(ThreadStoreError::ThreadNotFound { thread_id });
+    }
+    let rollout = thread_id;
+    let mut changed = Vec::new();
+    let thread_id = thread_id_string;
+    let (expected_offset, committed_ordinal) =
         projection_state.unwrap_or((0, sqlite_integer(initial_ordinal, "rollout ordinal")?));
+    let mut verified = subscriber.is_some();
+    let mut verified_end = expected_offset;
     let start_offset = sqlite_integer(start_offset, "rollout byte offset")?;
-    if expected_offset != start_offset {
+    let next_offset = sqlite_integer(next_offset, "rollout byte offset")?;
+    if expected_offset < start_offset {
         return Err(ThreadStoreError::Internal {
             message: format!("thread history projection for {thread_id} is behind durable rollout"),
         });
     }
 
+    let replaying = expected_offset > start_offset;
+    if replaying && expected_offset >= next_offset {
+        return transaction.rollback().await.map_err(thread_history_error);
+    }
+
+    let mut items_changed = false;
+    let mut next_ordinal = committed_ordinal;
     for projection in projections {
         match projection {
             RolloutProjectionStep::Line(projection) => {
+                let line_end = sqlite_integer(projection.end_byte_offset, "rollout byte offset")?;
+                if replaying && line_end <= expected_offset {
+                    continue;
+                }
                 let ordinal = sqlite_integer(projection.ordinal, "rollout ordinal")?;
                 if ordinal != next_ordinal {
                     return Err(ThreadStoreError::Internal {
@@ -155,16 +208,24 @@ WHERE thread_id = ?
                         ),
                     });
                 }
+                let line_start =
+                    sqlite_integer(projection.start_byte_offset, "rollout byte offset")?;
+                verified &= projection.verifiable && verified_end == line_start;
+                verified_end = line_end;
+                items_changed |= !projection.changes.changed_items.is_empty();
                 apply_change_set(
                     &mut transaction,
                     thread_id.as_str(),
                     ordinal,
-                    sqlite_integer(projection.start_byte_offset, "rollout byte offset")?,
-                    sqlite_integer(projection.end_byte_offset, "rollout byte offset")?,
+                    line_start,
+                    line_end,
                     projection.fallback_created_at_ms,
-                    projection.changes,
+                    &projection.changes,
                 )
                 .await?;
+                if verified && !projection.changes.is_empty() {
+                    changed.push((ordinal, projection.changes));
+                }
                 if let Some(item) = projection.realtime_item {
                     let item_json = serde_json::to_string(&item).map_err(thread_history_error)?;
                     sqlx::query(
@@ -206,6 +267,12 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
                 end_ordinal_exclusive,
             } => {
                 let start_ordinal = sqlite_integer(start_ordinal, "rollout ordinal")?;
+                let end_ordinal_exclusive =
+                    sqlite_integer(end_ordinal_exclusive, "rollout ordinal")?;
+                // skip ranges that the checkpoint already covers
+                if replaying && end_ordinal_exclusive <= committed_ordinal {
+                    continue;
+                }
                 if start_ordinal != next_ordinal {
                     return Err(ThreadStoreError::Internal {
                         message: format!(
@@ -213,8 +280,6 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
                         ),
                     });
                 }
-                let end_ordinal_exclusive =
-                    sqlite_integer(end_ordinal_exclusive, "rollout ordinal")?;
                 if end_ordinal_exclusive <= start_ordinal {
                     return Err(ThreadStoreError::Internal {
                         message: format!(
@@ -222,6 +287,7 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
                         ),
                     });
                 }
+                verified = false;
                 next_ordinal = end_ordinal_exclusive;
             }
         }
@@ -232,35 +298,65 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
 INSERT INTO thread_history_projection_state (
     thread_id,
     next_rollout_byte_offset,
-    next_rollout_ordinal
-) VALUES (?, ?, ?)
+    next_rollout_ordinal,
+    items_revision,
+    items_revision_byte_offset
+) VALUES (?1, ?2, ?3, hex(randomblob(16)), ?2)
 ON CONFLICT(thread_id) DO UPDATE SET
+    items_revision = CASE
+        WHEN ?4 OR items_revision_byte_offset IS NOT next_rollout_byte_offset
+        THEN excluded.items_revision
+        ELSE items_revision
+    END,
+    items_revision_byte_offset = excluded.next_rollout_byte_offset,
     next_rollout_byte_offset = excluded.next_rollout_byte_offset,
     next_rollout_ordinal = excluded.next_rollout_ordinal
         "#,
     )
     .bind(thread_id.as_str())
-    .bind(sqlite_integer(next_offset, "rollout byte offset")?)
+    .bind(next_offset)
     .bind(next_ordinal)
+    .bind(items_changed)
     .execute(&mut *transaction)
     .await
     .map_err(thread_history_error)?;
-    transaction.commit().await.map_err(thread_history_error)
+    transaction.commit().await.map_err(thread_history_error)?;
+    if let Some((sender, coordination)) = subscriber {
+        if !verified || verified_end != next_offset {
+            coordination
+                .turn_change_notifications_stopped
+                .store(true, Ordering::Relaxed);
+        } else {
+            sender(crate::TurnChange::Updated {
+                rollout,
+                range: expected_offset..next_offset,
+                changes: changed,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn history_db_for_delete(
+    store: &LocalThreadStore,
+) -> ThreadStoreResult<Option<&sqlx::SqlitePool>> {
+    let db_path = store.config.sqlite.thread_history_db_path();
+    if !tokio::fs::try_exists(db_path.as_path())
+        .await
+        .map_err(thread_history_delete_error)?
+    {
+        return Ok(None);
+    }
+    store.thread_history_db().await.map(Some)
 }
 
 pub(super) async fn delete_thread(
     store: &LocalThreadStore,
     thread_id: ThreadId,
 ) -> ThreadStoreResult<()> {
-    let db_path = store.config.sqlite.thread_history_db_path();
-    if !tokio::fs::try_exists(db_path.as_path())
-        .await
-        .map_err(thread_history_delete_error)?
-    {
+    let Some(pool) = history_db_for_delete(store).await? else {
         return Ok(());
-    }
-
-    let pool = store.thread_history_db().await?;
+    };
     let _writer = store
         .thread_history_writer
         .acquire()
@@ -270,6 +366,7 @@ pub(super) async fn delete_thread(
         .begin_immediate()
         .await
         .map_err(thread_history_delete_error)?;
+    let rollout = thread_id;
     let thread_id = thread_id.to_string();
     sqlx::query("DELETE FROM thread_items WHERE thread_id = ?")
         .bind(thread_id.as_str())
@@ -294,7 +391,11 @@ pub(super) async fn delete_thread(
     transaction
         .commit()
         .await
-        .map_err(thread_history_delete_error)
+        .map_err(thread_history_delete_error)?;
+    if let Some(sender) = store.turn_changes.get() {
+        sender(crate::TurnChange::Deleted(rollout));
+    }
+    Ok(())
 }
 
 async fn apply_change_set(
@@ -304,10 +405,10 @@ async fn apply_change_set(
     rollout_byte_offset: i64,
     rollout_end_byte_offset: i64,
     fallback_created_at_ms: Option<i64>,
-    changes: ThreadHistoryChangeSet,
+    changes: &ThreadHistoryChangeSet,
 ) -> ThreadStoreResult<()> {
-    for turn in changes.changed_turns {
-        let turn_id = turn.turn_id;
+    for turn in &changes.changed_turns {
+        let turn_id = &turn.turn_id;
         let error_json = turn
             .error
             .as_ref()
@@ -328,6 +429,7 @@ async fn apply_change_set(
 INSERT INTO thread_turns (
     thread_id,
     turn_id,
+    client_turn_id,
     root_turn_id,
     rollout_ordinal,
     rollout_byte_offset,
@@ -338,7 +440,7 @@ INSERT INTO thread_turns (
     started_at,
     completed_at,
     duration_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(thread_id, turn_id) DO UPDATE SET
     root_turn_id = COALESCE(thread_turns.root_turn_id, excluded.root_turn_id),
     rollout_end_ordinal = excluded.rollout_end_ordinal,
@@ -354,7 +456,8 @@ WHERE thread_turns.rollout_end_ordinal IS NULL
         )
         .bind(thread_id)
         .bind(turn_id.as_str())
-        .bind(turn.root_turn_id)
+        .bind(turn.client_turn_id.as_deref())
+        .bind(turn.root_turn_id.as_deref())
         .bind(rollout_ordinal)
         .bind(rollout_byte_offset)
         .bind(terminal_ordinal)
@@ -442,8 +545,8 @@ WHERE thread_id = ?
         .map_err(thread_history_error)?;
     }
 
-    for change in changes.changed_items {
-        let item = change.item;
+    for change in &changes.changed_items {
+        let item = &change.item;
         let created_at_ms =
             item.started_at_ms
                 .or(fallback_created_at_ms)
@@ -495,7 +598,7 @@ ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
 
         // Keep summary item IDs on the turn row so reads do not need to scan every item in the
         // turn.
-        match item.payload {
+        match &item.payload {
             ThreadItemPayload::UserMessage { .. } => {
                 sqlx::query(
                     r#"

@@ -104,7 +104,11 @@ async fn foreign_backend_selection_cannot_resume_same_id_or_unarchive() -> Resul
         "a foreign selection must cause zero requests"
     );
 
+    app.bind_test_backend(server.backend_id());
     let collision = ThreadId::new();
+    let foreign_key = origin.backend_id().thread(collision);
+    let saved = app.chat_widget.capture_thread_input_state().unwrap();
+    app.threads.input_states.insert(foreign_key, saved.clone());
     assert!(app.backend_registry.observe(origin.backend_id(), collision));
     let target = SessionTarget {
         backend_id: server.backend_id(),
@@ -114,6 +118,33 @@ async fn foreign_backend_selection_cannot_resume_same_id_or_unarchive() -> Resul
     };
     app.resume_target_session(&mut tui, &mut server, target)
         .await?;
+    while events.try_recv().is_ok() {}
+    app.upsert_agent_picker_thread(
+        collision, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
+    );
+    Box::pin(app.select_agent_thread(&mut tui, &mut server, collision)).await?;
+    assert_eq!(next_history_message(&mut events), errors[0]);
+    Box::pin(thread_links::open_thread_link(
+        &mut app,
+        &mut tui,
+        &mut server,
+        collision,
+    ))
+    .await?;
+    assert_eq!(next_history_message(&mut events), errors[0]);
+    let child = thread_attachment::Target {
+        backend_id: server.backend_id(),
+        parent: thread_id,
+        child: collision,
+    };
+    Box::pin(app.open_saved_chat(&mut tui, &mut server, child)).await?;
+    assert_eq!(next_history_message(&mut events), errors[0]);
+    assert!(!app.threads.thread_event_channels.contains_key(&collision));
+    assert_eq!(app.threads.input_states.get(&foreign_key), Some(&saved));
+    assert_eq!(
+        app.thread_views.current_key(),
+        Some(server.backend_id().thread(thread_id))
+    );
     assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
@@ -123,6 +154,25 @@ async fn foreign_backend_selection_cannot_resume_same_id_or_unarchive() -> Resul
     origin.shutdown().await?;
     server.shutdown().await?;
     proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_view_reserves_its_thread_before_backend_registration() -> Result<()> {
+    let mut app = make_test_app().await;
+    let owner = app.selected_backend_id();
+    let other = BackendId::new();
+    let selected = ThreadId::new();
+
+    // A link can bind its editor before registry or event-channel ownership is set.
+    app.bind_thread_view(Some(selected));
+    assert_eq!(app.thread_views.current_key(), Some(owner.thread(selected)));
+    assert_eq!(app.thread_backend_id(selected), None);
+
+    assert!(app.claim_thread_owner(other.thread(selected)).is_err());
+    assert_eq!(app.backend_registry.owner(selected), None);
+    assert!(app.check_thread_owner(owner.thread(selected)).is_ok());
+    app.claim_thread_owner(other.thread(ThreadId::new()))?;
     Ok(())
 }
 
@@ -285,6 +335,7 @@ async fn startup_rejects_foreign_resume_and_fork_before_requests() -> Result<()>
             &mut tui,
             crate::app::backend_sessions::InitialBackendSessions::singleton(server),
             app.config.clone(),
+            /*initial_prompt*/ None,
             Some(bootstrap),
             selection,
             app.app_server_target.clone(),
@@ -330,9 +381,7 @@ async fn prepared_resume_cannot_activate_through_another_backend() -> Result<()>
             task_tools_available: true,
         },
         restored_blank_session: false,
-        read_only: false,
-        history_notice: None,
-        provider_error: None,
+        view: ThreadOpenState::default(),
     };
     requests.lock().unwrap().clear();
     while events.try_recv().is_ok() {}
@@ -399,9 +448,9 @@ async fn read_only_resume_reconciles_receipts_before_writable_retry() -> Result<
     let accepted_client_id = input.pending_steers[0].client_id.clone();
     let delayed_client_id = input.pending_steers[1].client_id.clone();
     let resumed_thread = ThreadId::new();
-    app.agents_overview
+    app.threads
         .input_states
-        .insert(resumed_thread, input);
+        .insert(server.backend_id().thread(resumed_thread), input);
 
     let receipt = |id: &str, client_id: String, text: &str| ThreadItemPayload::UserMessage {
         id: id.into(),
@@ -422,7 +471,7 @@ async fn read_only_resume_reconciles_receipts_before_writable_retry() -> Result<
             developer_instructions: None,
         },
     };
-    let prepared = |app: &App, read_only, status, items| {
+    let prepared = |app: &App, view, status, items| {
         let mut session = test_thread_session(resumed_thread, app.config.cwd.to_path_buf());
         session.model = resumed_mode.model().to_string();
         session.reasoning_effort = resumed_mode.reasoning_effort();
@@ -439,9 +488,7 @@ async fn read_only_resume_reconciles_receipts_before_writable_retry() -> Result<
                 task_tools_available: true,
             },
             restored_blank_session: false,
-            read_only,
-            history_notice: None,
-            provider_error: None,
+            view,
         }
     };
 
@@ -449,7 +496,7 @@ async fn read_only_resume_reconciles_receipts_before_writable_retry() -> Result<
     // rather than the uncertainty already marked by direct resume.
     let idle_resume = prepared(
         &app,
-        /*read_only*/ false,
+        ThreadOpenState::default(),
         TurnStatus::Completed,
         vec![accepted_steer.clone()],
     );
@@ -499,13 +546,14 @@ async fn read_only_resume_reconciles_receipts_before_writable_retry() -> Result<
         );
     }
     assert!(app.chat_widget.queued_user_message_texts().is_empty());
-    app.agents_overview
-        .input_states
-        .insert(resumed_thread, command_center_input);
+    app.threads.input_states.insert(
+        server.backend_id().thread(resumed_thread),
+        command_center_input,
+    );
 
     let read_only_resume = prepared(
         &app,
-        /*read_only*/ true,
+        ThreadOpenState::read_only(crate::chatwidget::ReadOnlyThread::ExternalWriter),
         TurnStatus::Completed,
         vec![accepted_steer.clone()],
     );
@@ -529,7 +577,7 @@ async fn read_only_resume_reconciles_receipts_before_writable_retry() -> Result<
 
     let writable_resume = prepared(
         &app,
-        /*read_only*/ false,
+        ThreadOpenState::default(),
         TurnStatus::InProgress,
         vec![accepted_steer, delayed_steer],
     );

@@ -38,10 +38,12 @@ mod rollout;
 mod thread;
 mod thread_attachment;
 mod thread_data;
+mod thread_list;
 mod thread_prediction;
 mod thread_sample;
 mod thread_usage;
 mod turn;
+mod turn_metadata;
 mod user_verification;
 mod windows_sandbox;
 
@@ -84,10 +86,12 @@ pub use shared::*;
 pub use thread::*;
 pub use thread_attachment::*;
 pub use thread_data::*;
+pub use thread_list::*;
 pub use thread_prediction::*;
 pub use thread_sample::*;
 pub use thread_usage::*;
 pub use turn::*;
+pub use turn_metadata::*;
 pub use user_verification::*;
 pub use windows_sandbox::*;
 

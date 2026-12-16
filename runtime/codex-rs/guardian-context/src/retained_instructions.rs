@@ -222,17 +222,21 @@ impl SectionContributor for RetainedUserInstructionsSection {
 }
 
 impl ComposedContext {
-    /// Keeps the bounded originals available to restore after reviewer compaction.
+    /// Encrypted MCP calls also need their account details and handling instructions.
     pub fn retained_instructions(&self) -> Self {
         Self {
             sections: self
                 .sections
                 .iter()
-                .filter(|section| section.id == "retained_user_instructions")
+                .filter(|section| {
+                    section.id == "retained_user_instructions"
+                        || (section.id == "planned_action"
+                            && (self.encrypted_mcp_action
+                                || matches!(section.delivery, SectionDelivery::Message(_))))
+                })
                 .cloned()
                 .collect(),
-            truncations: Vec::new(),
-            enclosing_call: None,
+            ..Default::default()
         }
     }
 
@@ -346,7 +350,6 @@ impl ComposedContext {
             let SectionDelivery::UserContent(items) = &mut section.delivery else {
                 continue;
             };
-            // At most sixteen retained originals are checked; no history-sized index is needed.
             items.retain(|item| {
                 let keep = item.source.as_ref().is_none_or(|source| {
                     !delivered_sources.clone().any(|delivered| {
@@ -365,8 +368,24 @@ impl ComposedContext {
                 removed |= !keep;
                 if !keep && budgeting == crate::ContextBudgeting::Elastic {
                     truncations.retain(|observation| {
-                        observation.component != "retained_user_instructions"
+                        if observation.component != "retained_user_instructions"
                             || observation.source.as_ref() != item.source.as_ref()
+                        {
+                            return true;
+                        }
+                        // A complete duplicate supersedes this capped copy.
+                        let section = crate::ElasticSection::RetainedUserInstructions;
+                        if let Some(bytes) = self.truncated.per_item.get_mut(&section) {
+                            *bytes = bytes.saturating_sub(
+                                observation
+                                    .original_bytes
+                                    .saturating_sub(observation.retained_bytes),
+                            );
+                            if *bytes == 0 {
+                                self.truncated.per_item.remove(&section);
+                            }
+                        }
+                        false
                     });
                 }
                 keep

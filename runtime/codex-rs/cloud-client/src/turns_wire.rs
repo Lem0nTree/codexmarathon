@@ -1,8 +1,10 @@
-//! Native text/image submission and interruption envelopes; omitted settings inherit thread config.
+//! Native message submission and interruption envelopes; omitted settings inherit thread config.
 use prost::Message;
 
 #[derive(Clone, Message)]
 pub(super) struct AddRequest {
+    #[prost(message, optional, tag = "1")]
+    pub additional_context: Option<AdditionalContext>,
     #[prost(string, tag = "4")]
     pub client_user_message_id: String,
     #[prost(string, optional, tag = "9")]
@@ -21,6 +23,24 @@ pub(super) struct AddRequest {
     pub access: Option<i32>,
     #[prost(int32, optional, tag = "30")]
     pub mode: Option<i32>,
+}
+#[derive(Clone, Message)]
+pub(super) struct AdditionalContext {
+    #[prost(btree_map = "string, message", tag = "1")]
+    pub values: std::collections::BTreeMap<String, AdditionalContextEntry>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct AdditionalContextEntry {
+    #[prost(enumeration = "AdditionalContextKind", optional, tag = "1")]
+    pub kind: Option<i32>,
+    #[prost(string, optional, tag = "2")]
+    pub value: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub(super) enum AdditionalContextKind {
+    Unspecified = 0,
+    Untrusted = 1,
 }
 #[derive(Clone, Message)]
 pub(super) struct Input {
@@ -48,6 +68,13 @@ pub(super) enum Value {
     Skill(Vec<u8>),
     #[prost(bytes, tag = "7")]
     Mention(Vec<u8>),
+}
+#[derive(Clone, Message)]
+pub(super) struct Mention {
+    #[prost(string, optional, tag = "1")]
+    pub name: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub path: Option<String>,
 }
 #[derive(Clone, Message)]
 pub(super) struct Text {

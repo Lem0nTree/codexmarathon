@@ -14,10 +14,12 @@ use codex_features::Feature;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelOrigin;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::openai_models::ReasoningEffortPreset;
+use codex_protocol::openai_models::ensure_reasoning_effort_supported;
+use codex_protocol::openai_models::find_model;
 use codex_protocol::protocol::MultiAgentVersion;
 
 pub(crate) const MAX_SPAWN_AGENT_MODEL_OVERRIDES: usize = 16;
@@ -26,7 +28,7 @@ pub(crate) fn model_supports_multi_agent_backend(
     model: &ModelPreset,
     multi_agent_version: MultiAgentVersion,
 ) -> bool {
-    multi_agent_version != MultiAgentVersion::V2
+    !multi_agent_version.uses_v2_runtime()
         || model.multi_agent_version != Some(MultiAgentVersion::Disabled)
 }
 
@@ -43,9 +45,12 @@ pub(crate) struct SpawnConfigOptions<'a> {
     pub(crate) role_name: Option<&'a str>,
     pub(crate) model: Option<&'a str>,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) service_tier: Option<String>,
 }
 
 pub(crate) struct PreparedSpawnConfig {
+    /// The explicit choice for this child. Config retains the tier it would otherwise inherit.
+    pub(crate) service_tier: Option<String>,
     pub(crate) config: Config,
     pub(crate) role_name: Option<String>,
 }
@@ -74,7 +79,12 @@ pub(crate) async fn prepare_agent_spawn_config(
         AgentRuntimeServices::Controller => true,
         AgentRuntimeServices::Host(services) => services.service_tier.is_some(),
     };
-    if !shares_service_tier {
+    if !shares_service_tier
+        && turn
+            .initial_settings
+            .spawn_service_tier_override()
+            .is_none()
+    {
         // Inherit the parent's thread preference before applying child role overrides.
         config.service_tier = session.thread_settings_snapshot().await.service_tier;
     }
@@ -91,8 +101,11 @@ pub(crate) async fn prepare_agent_spawn_config(
                 .clone_from(&turn.developer_instructions);
         }
     }
-    if shares_service_tier {
-        apply_spawn_agent_service_tier(session, &mut config).await?;
+    let requested_tier = options
+        .service_tier
+        .filter(|_| turn.config.multi_agent_v2.expose_spawn_agent_service_tier);
+    if shares_service_tier || requested_tier.is_some() {
+        apply_spawn_agent_service_tier(session, &mut config, requested_tier.as_deref()).await?;
     }
     apply_spawn_agent_runtime_overrides(&mut config, turn)?;
 
@@ -109,7 +122,11 @@ pub(crate) async fn prepare_agent_spawn_config(
             .then_some(DEFAULT_ROLE_NAME)
         })
         .map(str::to_owned);
-    Ok(PreparedSpawnConfig { config, role_name })
+    Ok(PreparedSpawnConfig {
+        config,
+        role_name,
+        service_tier: requested_tier,
+    })
 }
 
 /// Builds the base config snapshot for a newly spawned sub-agent.
@@ -144,6 +161,10 @@ pub(crate) fn build_agent_resume_config(turn: &TurnContext) -> Result<Config, St
 fn build_agent_shared_config(turn: &TurnContext) -> Result<Config, String> {
     let base_config = turn.config.clone();
     let mut config = (*base_config).clone();
+    // Both spawn and resume need the ordinary tier, even when the caller uses its own.
+    if let Some(tier) = turn.initial_settings.spawn_service_tier_override() {
+        config.service_tier.clone_from(&tier.inherited_service_tier);
+    }
     if config
         .features
         .enabled(Feature::SubagentDefaultContextLimits)
@@ -174,7 +195,7 @@ fn build_agent_shared_config(turn: &TurnContext) -> Result<Config, String> {
 }
 
 pub(crate) fn inherited_developer_instructions(turn: &TurnContext) -> Option<String> {
-    if turn.multi_agent_version == MultiAgentVersion::V2
+    if turn.multi_agent_version.uses_v2_runtime()
         && let Some(instructions) = &turn.config.multi_agent_v2.subagent_developer_instructions
     {
         return Some(instructions.clone());
@@ -204,6 +225,9 @@ fn apply_spawn_agent_runtime_overrides(
         .set(turn.approval_policy())
         .map_err(|err| format!("approval_policy is invalid: {err}"))?;
     config.approvals_reviewer = turn.config.approvals_reviewer;
+    config
+        .spawn_environment_ids
+        .clone_from(&turn.config.spawn_environment_ids);
     #[allow(deprecated)]
     let turn_cwd = turn.cwd.clone();
     config.cwd = turn_cwd;
@@ -253,9 +277,9 @@ async fn apply_requested_spawn_agent_model_overrides(
 
         config.model = Some(selected_model_name.clone());
         if let Some(reasoning_effort) = requested_reasoning_effort {
-            validate_spawn_agent_reasoning_effort(
+            ensure_spawn_agent_effort_supported(
                 &selected_model_name,
-                &selected_model_info.supported_reasoning_levels,
+                &selected_model_info,
                 &reasoning_effort,
             )?;
             config.model_reasoning_effort = Some(reasoning_effort);
@@ -267,9 +291,9 @@ async fn apply_requested_spawn_agent_model_overrides(
     }
 
     if let Some(reasoning_effort) = requested_reasoning_effort {
-        validate_spawn_agent_reasoning_effort(
+        ensure_spawn_agent_effort_supported(
             &step_context.settings.model_info.slug,
-            &step_context.settings.model_info.supported_reasoning_levels,
+            &step_context.settings.model_info,
             &reasoning_effort,
         )?;
         config.model_reasoning_effort = Some(reasoning_effort);
@@ -281,15 +305,16 @@ async fn apply_requested_spawn_agent_model_overrides(
 pub(crate) async fn apply_spawn_agent_service_tier(
     session: &Session,
     config: &mut Config,
+    requested: Option<&str>,
 ) -> Result<(), String> {
-    let Some(service_tier) =
-        crate::agent::host::service_tier(session, config.service_tier.clone()).await
-    else {
-        config.service_tier = None;
+    if requested.is_none() {
+        config.service_tier =
+            crate::agent::host::service_tier(session, config.service_tier.take()).await;
+    }
+    let Some(service_tier) = requested.or(config.service_tier.as_deref()) else {
         return Ok(());
     };
     if service_tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE {
-        config.service_tier = Some(service_tier);
         return Ok(());
     }
 
@@ -302,9 +327,23 @@ pub(crate) async fn apply_spawn_agent_service_tier(
         .get_model_info(model.as_str(), &config.to_models_manager_config())
         .await;
 
-    config.service_tier = model_info
-        .supports_service_tier(service_tier.as_str())
-        .then_some(service_tier);
+    let supported = model_info.supports_service_tier(service_tier);
+    if requested.is_some()
+        && (!supported
+            || !config.features.service_tier_enabled(service_tier)
+            || !crate::client_common::provider_allows_service_tier(
+                &config.model_provider,
+                &model_info,
+                service_tier,
+            ))
+    {
+        return Err(format!(
+            "Service tier `{service_tier}` is unavailable for model `{model}`. Omit service_tier to inherit the usual tier."
+        ));
+    }
+    if !supported {
+        config.service_tier = None;
+    }
     Ok(())
 }
 
@@ -336,10 +375,21 @@ async fn apply_spawn_agent_role(
         return Ok(());
     }
 
-    validate_spawn_agent_reasoning_effort(
-        &model,
-        &model_info.supported_reasoning_levels,
-        &reasoning_effort,
+    ensure_spawn_agent_effort_supported(&model, &model_info, &reasoning_effort)
+}
+
+fn ensure_spawn_agent_effort_supported(
+    model: &str,
+    model_info: &ModelInfo,
+    requested: &ReasoningEffort,
+) -> Result<(), String> {
+    ensure_reasoning_effort_supported(
+        model,
+        model_info
+            .supported_reasoning_levels
+            .iter()
+            .map(|preset| &preset.effort),
+        requested,
     )
 }
 
@@ -348,46 +398,15 @@ fn find_spawn_agent_model_name(
     requested_model: &str,
     multi_agent_version: MultiAgentVersion,
 ) -> Result<String, String> {
-    available_models
+    let eligible = available_models
         .iter()
-        .find(|model| {
-            model.model == requested_model
-                && model_supports_multi_agent_backend(model, multi_agent_version)
-        })
+        .filter(|model| model_supports_multi_agent_backend(model, multi_agent_version));
+    find_model(eligible, requested_model, MAX_SPAWN_AGENT_MODEL_OVERRIDES)
         .map(|model| model.model.clone())
-        .ok_or_else(|| {
-            let available = available_models
-                .iter()
-                .filter(|model| model.show_in_picker)
-                .filter(|model| model_supports_multi_agent_backend(model, multi_agent_version))
-                .take(MAX_SPAWN_AGENT_MODEL_OVERRIDES)
-                .map(|model| model.model.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+        .map_err(|available| {
+            let available = available.join(", ");
             format!(
                 "Unknown model `{requested_model}` for spawn_agent. Available models: {available}"
             )
         })
-}
-
-fn validate_spawn_agent_reasoning_effort(
-    model: &str,
-    supported_reasoning_levels: &[ReasoningEffortPreset],
-    requested_reasoning_effort: &ReasoningEffort,
-) -> Result<(), String> {
-    if supported_reasoning_levels
-        .iter()
-        .any(|preset| &preset.effort == requested_reasoning_effort)
-    {
-        return Ok(());
-    }
-
-    let supported = supported_reasoning_levels
-        .iter()
-        .map(|preset| preset.effort.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!(
-        "Reasoning effort `{requested_reasoning_effort}` is not supported for model `{model}`. Supported reasoning efforts: {supported}"
-    ))
 }

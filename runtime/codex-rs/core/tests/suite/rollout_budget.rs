@@ -579,9 +579,11 @@ async fn exhausted_budget_respects_enforcement_on_current_and_later_turns(
         .await?;
     let late = Arc::new(HostAccounting::default());
     // This real Guardian policy replays accepted text only after Completed.
-    test.codex
-        .thread_extension_data()
-        .insert(codex_guardian_reviewer::DenialResample::default());
+    test.codex.thread_extension_data().insert(
+        codex_guardian_reviewer::ReviewResponseSelection::new(
+            /*reconsider_denials*/ true, /*deny_threshold_basis_points*/ None,
+        ),
+    );
     if owner == AgentRuntimeOwnership::Host {
         // Neither the owner nor the accounting provider can change after startup.
         let data = test.codex.thread_extension_data();
@@ -969,7 +971,6 @@ async fn host_accounting_reports_raw_usage_and_preserves_error_semantics(
                 ..Default::default()
             }),
             additional_budget_units: 0.0,
-            additional_budget_units_overflowed: false,
         }]
     );
     Ok(())

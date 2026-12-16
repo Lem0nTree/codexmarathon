@@ -20,6 +20,7 @@ use codex_utils_cargo_bin::cargo_bin;
 use core_test_support::fs_wait;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
+use serde_json::json;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -215,6 +216,9 @@ async fn initialize_rejects_invalid_client_name() -> Result<()> {
         "Invalid clientInfo.name: 'bad\rname'. Must be a valid HTTP header value."
     );
     assert_eq!(error.error.data, None);
+
+    // A rejected handshake leaves this connection available for a retry.
+    mcp.initialize().await?;
     Ok(())
 }
 
@@ -255,6 +259,20 @@ async fn initialize_opt_out_notification_methods_filters_notifications() -> Resu
         anyhow::bail!("expected initialize response, got {message:?}");
     };
 
+    // A second handshake without opt-outs must leave the first filter in effect.
+    let duplicate = mcp
+        .send_request(
+            "initialize",
+            Some(json!({
+                "clientInfo": {"name": "other", "version": "1"}
+            })),
+        )
+        .await?;
+    let error = mcp
+        .read_stream_until_error_message(RequestId::Integer(duplicate))
+        .await?;
+    assert_eq!(error.error.message, "Already initialized");
+
     let request_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams::default())
         .await?;
@@ -279,15 +297,8 @@ async fn initialize_opt_out_notification_methods_filters_notifications() -> Resu
     .await??;
     let _: ThreadStartResponse = to_response(response)?;
 
-    let thread_started = timeout(
-        std::time::Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("thread/started"),
-    )
-    .await;
-    assert!(
-        thread_started.is_err(),
-        "thread/started should be filtered by optOutNotificationMethods"
-    );
+    mcp.assert_no_notification("thread/started", std::time::Duration::from_millis(500))
+        .await?;
     Ok(())
 }
 

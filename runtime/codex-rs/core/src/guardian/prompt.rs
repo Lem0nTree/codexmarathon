@@ -1,9 +1,11 @@
 use codex_extension_api::ConversationHistorySnapshot;
+use codex_guardian_context::AudioTranscript;
 use codex_guardian_context::CollectedContext;
 use codex_guardian_context::ContextProfile;
 use codex_guardian_context::GuardianRootMessage;
 use codex_guardian_context::SectionError;
 use codex_guardian_context::SectionHistory;
+use codex_guardian_context::SectionHistoryItem;
 use codex_guardian_context::SectionInput;
 use codex_guardian_context::SelectedExecOutputPredicate;
 #[cfg(test)]
@@ -27,6 +29,14 @@ use super::GuardianApprovalRequest;
 use super::GuardianReviewContext;
 
 pub(super) use codex_guardian_reviewer::GUARDIAN_TRANSCRIPT_START;
+
+impl GuardianReviewContext {
+    pub(super) fn native_agent_history_enabled(&self) -> bool {
+        let turn = self.turn();
+        turn.config.guardian_native_multi_agent_history_enabled()
+            && turn.multi_agent_version.uses_v2_runtime()
+    }
+}
 
 /// Selects transcript evidence using the checkpoint already loaded by the reviewer.
 pub(crate) enum GuardianTranscriptHistory<'a> {
@@ -81,6 +91,42 @@ pub(super) struct CollectedGuardianPrompt {
     pub(super) node_repl_evidence_sequence: u64,
 }
 
+pub(super) fn planned_action(
+    request: &GuardianApprovalRequest,
+    reason: Option<String>,
+    context: Option<&GuardianReviewContext>,
+    elastic: Option<&codex_guardian_context::ElasticBudgetConfig>,
+) -> anyhow::Result<codex_guardian_context::PlannedAction> {
+    use codex_guardian_context::PlannedActionKind;
+    use codex_guardian_reviewer::build_guardian_planned_action;
+
+    let Some(call) = context.and_then(|c| c.encrypted_mcp_call.as_ref()) else {
+        return build_guardian_planned_action(
+            request,
+            reason,
+            context.and_then(|c| c.enclosing_invocation_id.as_deref()),
+            elastic,
+        );
+    };
+    // Keep MCP account and permission context. Deliver arguments only on the native item.
+    let mut metadata = request.clone();
+    let GuardianApprovalRequest::McpToolCall { arguments, .. } = &mut metadata else {
+        anyhow::bail!("Encrypted review requires an MCP action");
+    };
+    *arguments = None;
+    let mut action = build_guardian_planned_action(
+        &metadata, reason, /*enclosing_invocation_id*/ None, elastic,
+    )?;
+    let PlannedActionKind::Command { json } = action.kind else {
+        anyhow::bail!("Missing MCP action metadata");
+    };
+    action.kind = PlannedActionKind::EncryptedMcp {
+        call: Box::new(call.call.as_ref().clone()),
+        metadata: json,
+    };
+    Ok(action)
+}
+
 pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     session: &Session,
     transcript_history: GuardianTranscriptHistory<'_>,
@@ -106,19 +152,23 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     };
     let config = session.get_config().await;
     let root_authorization = session
-        .services
-        .agent_control
-        .get_guardian_package(session.thread_id)
-        .await
+        .guardian_root_snapshot()
+        .await?
         .and_then(|snapshot| snapshot.request_candidates);
-    let trusted_user_inputs = history
+    let budget_config = parent_context.map_or(&config, |context| &context.turn().config);
+    let budgeting = budget_config.guardian_context_budgeting();
+    let retained_context = history
         .retained_context()
+        .map(|context| budgeting.retained_message_view(context));
+    let trusted_user_inputs = retained_context
+        .as_deref()
         .map(codex_guardian_context::collect_verified_answer_candidates)
         .unwrap_or_default();
-    let planned_action = codex_guardian_reviewer::build_guardian_planned_action(
+    let planned_action = planned_action(
         &request,
         reasons.retry.or(reasons.approval),
-        parent_context.and_then(|context| context.enclosing_invocation_id.as_deref()),
+        parent_context,
+        budget_config.guardian_sync_elastic_budget.as_ref(),
     )?;
     let permissions = super::permissions::for_request(&request, parent_context)?;
     let node_repl_snapshot = if node_repl_transcripts_enabled {
@@ -140,13 +190,10 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         });
     let mut profile = ContextProfile::synchronous();
     profile.transcript.entry_limits.node_repl_output_tokens = node_repl_result_token_limit;
-    profile.transcript.options.native_multi_agent_namespace = parent_context
-        .is_some_and(|context| {
-            let turn = context.turn();
-            turn.config.guardian_native_multi_agent_history_enabled()
-                && turn.multi_agent_version == codex_protocol::protocol::MultiAgentVersion::V2
-        })
-        .then(|| {
+    let native_agent_history_enabled =
+        parent_context.is_some_and(GuardianReviewContext::native_agent_history_enabled);
+    profile.transcript.options.native_multi_agent_namespace =
+        native_agent_history_enabled.then(|| {
             config
                 .multi_agent_v2
                 .tool_namespace
@@ -154,19 +201,25 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
                 .filter(|namespace| !namespace.is_empty())
                 .unwrap_or_else(|| "functions".to_owned())
         });
+    profile.transcript.options.frame_native_agent_actions = native_agent_history_enabled;
     profile.transcript_format = match parent_context {
         Some(context) => context.turn().config.guardian_transcript_mode,
         None => config.guardian_transcript_mode,
     };
+    let recorded_root = parent_context
+        .and_then(|context| context.root_evidence.as_deref())
+        .map(super::recorded_tool_call::root_messages)
+        .unwrap_or_default();
     let sections = collect_guardian_context(SectionInput {
         target: profile.target,
         history: &GuardianReviewHistory {
             history,
+            retained_context: retained_context.as_deref(),
             use_parent_checkpoint,
         },
         transcript: &profile.transcript,
         is_selected_exec_output,
-        root_conversation: &[],
+        root_conversation: &recorded_root,
         root_conversation_candidates: root_authorization.as_ref(),
         trusted_user_answers: &trusted_user_inputs,
         planned_action: Some(&planned_action),
@@ -211,26 +264,36 @@ pub(super) fn collect_guardian_context(
 
 struct GuardianReviewHistory<'a> {
     history: &'a dyn ConversationHistorySnapshot,
+    retained_context: Option<&'a codex_history::RetainedContext>,
     use_parent_checkpoint: bool,
 }
 
 impl SectionHistory for GuardianReviewHistory<'_> {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        self.history.audio_transcripts_for(item, metadata)
+    }
+
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
-        self.history.retained_context()
+        self.retained_context
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         if self.use_parent_checkpoint && !self.history.uses_parent_context_for_review() {
             // The checkpoint replaces the legacy backup. Preserve the current
             // parent window without claiming complete legacy source metadata.
-            Box::new(self.history.items().map(|item| (item, None)))
+            Box::new(
+                self.history
+                    .items_with_metadata()
+                    .map(|(item, metadata)| (item, None, metadata)),
+            )
         } else {
             self.history.review_items_with_sources()
         }
@@ -256,14 +319,19 @@ impl SectionHistory for GuardianReviewHistory<'_> {
 struct FilteredGuardianHistory<'a>(&'a dyn SectionHistory);
 
 impl SectionHistory for FilteredGuardianHistory<'_> {
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        self.0.audio_transcripts_for(item, metadata)
+    }
+
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         Box::new(
             self.0
                 .items_with_sources()
-                .filter(|(item, _)| !is_guardian_context_message(item)),
+                .filter(|(item, _, _)| !is_guardian_context_message(item)),
         )
     }
 
@@ -272,7 +340,7 @@ impl SectionHistory for FilteredGuardianHistory<'_> {
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
     fn render_original_assistant(

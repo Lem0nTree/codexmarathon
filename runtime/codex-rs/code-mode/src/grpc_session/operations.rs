@@ -14,7 +14,9 @@ use codex_code_mode_protocol::TerminateRequest;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
 use codex_code_mode_protocol::grpc;
+use codex_code_mode_protocol::host::MAX_FRAME_BYTES;
 use codex_protocol::protocol::W3cTraceContext;
+use prost::Message;
 use tokio::sync::OwnedMutexGuard;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -76,6 +78,14 @@ impl SessionInner {
         preempt: Option<CancellationToken>,
     ) -> Result<StartedCell, String> {
         self.require_open()?;
+        if !self.supports_tool_catalog_signature
+            && request
+                .enabled_tools
+                .iter()
+                .any(|tool| tool.signature.is_some())
+        {
+            return Err("code-mode host does not support structured ALL_TOOLS metadata; upgrade the host or disable code_mode_all_tools_schema".to_string());
+        }
         let execution_id = Uuid::new_v4().to_string();
         let execute_span = tracing::info_span!(
             "code_mode.grpc.execute",
@@ -103,6 +113,14 @@ impl SessionInner {
             execution_id: execution_id.clone(),
             armed: true,
         };
+        // Check the actual request after catalog reuse. An encoder error in an
+        // HTTP/2 request body can otherwise surface as a transport reset.
+        let encoded_bytes = request.encoded_len();
+        if encoded_bytes > MAX_FRAME_BYTES {
+            return Err(format!(
+                "code-mode execute request of {encoded_bytes} encoded bytes exceeds the gRPC message limit of {MAX_FRAME_BYTES} bytes"
+            ));
+        }
         let (started_tx, started_rx) = oneshot::channel();
         let inner = Arc::clone(self);
         self.stream_tasks.spawn(async move {

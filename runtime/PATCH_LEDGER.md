@@ -1,7 +1,7 @@
 # Runtime patch ledger
 
-The embedded upstream workspace was refreshed from `rust-v0.160.0` to
-`rust-v0.171.0` on 2026-11-23. The native Marathon CLI, TUI, app-server,
+The embedded upstream workspace was refreshed from `rust-v0.171.0` to
+`rust-v0.178.0` on 2026-12-16. The native Marathon CLI, TUI, app-server,
 account and transfer hooks were merged with the corresponding upstream changes.
 
 This ledger records the local runtime integration over the pinned Codext
@@ -21,6 +21,7 @@ the product builds from the tracked copy under `runtime/codex-rs`.
 | M09 | `codexmarathon-transfer`: password-encrypted selected-account export, bounded authenticated archive validation, fresh identity-bound vault references, cross-process locking, and atomic batch import | Native app-server checkpointing supplies the current saved identity without exposing credentials on an RPC or daemon API |
 | M11 | Shared turn admission, owner-fenced auth transitions, routing/config and cache reconciliation, and recovery-ID-bound notifications across native and Marathon account switches | Native AuthManager, account routing and session admission remain authoritative |
 | M10 | Opt-in banked-reset expiry scheduling, durable credit claims and retries, typed daemon/app-server controls, and a separate native reset executor service | Native backend reset-credit inventory/redemption APIs and AuthManager remain the provider and credential authorities |
+| M12 | Reap completed accountd connection tasks during the accept loop, with deterministic coverage for successful, failed, concurrent and timed-out connections | Tokio connection handling and bounded daemon shutdown |
 
 ## Integration limitations
 

@@ -12,7 +12,9 @@ mod rollout;
 mod rpc_delay;
 mod test_app_server;
 
+pub use analytics_server::mount_backend_analytics_events;
 pub use analytics_server::start_analytics_events_server;
+pub use analytics_server::wait_for_plugin_analytics_payload;
 pub use auth_fixtures::ChatGptAuthFixture;
 pub use auth_fixtures::ChatGptIdTokenClaims;
 pub use auth_fixtures::encode_id_token;
@@ -58,6 +60,36 @@ pub use test_app_server::DEFAULT_APP_SERVER_TEST_ARGS;
 pub use test_app_server::DEFAULT_CLIENT_NAME;
 pub use test_app_server::TestAppServer;
 pub use test_app_server::TestAppServerBuilder;
+
+pub const CLEARED_OPENAI_AUTH_ENV: &[(&str, Option<&str>)] = &[
+    (codex_login::OPENAI_API_KEY_ENV_VAR, None),
+    (codex_login::CODEX_API_KEY_ENV_VAR, None),
+    (codex_login::CODEX_ACCESS_TOKEN_ENV_VAR, None),
+    (
+        codex_protocol::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR,
+        None,
+    ),
+    (
+        codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+        None,
+    ),
+    (
+        codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_SOURCE_ENV_VAR,
+        None,
+    ),
+    (
+        codex_protocol::shell_environment::OPENAI_SPIFFE_AUDIENCE_ENV_VAR,
+        None,
+    ),
+    (
+        codex_protocol::shell_environment::OPENAI_SPIFFE_ID_ENV_VAR,
+        None,
+    ),
+    (
+        codex_protocol::shell_environment::OPENAI_WORKLOAD_IDENTITY_CONTEXT_ENV_VAR,
+        None,
+    ),
+];
 
 pub fn to_response<T: DeserializeOwned>(response: JSONRPCResponse) -> anyhow::Result<T> {
     let value = serde_json::to_value(response.result)?;

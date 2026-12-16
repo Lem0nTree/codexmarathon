@@ -11,17 +11,13 @@ use serde_json::json;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
 use tempfile::TempDir;
 
 fn test_home(cwd: &Path) -> Result<TempDir> {
     let home = tempfile::tempdir_in("/tmp")?;
     write_test_config(home.path(), cwd)?;
-    let config = home.path().join("config.toml");
-    let existing = fs::read_to_string(&config)?;
-    fs::write(
-        config,
-        format!("features.tui_extensions_statusline = true\n{existing}"),
-    )?;
     Ok(home)
 }
 
@@ -90,7 +86,7 @@ async fn statusline_reads_the_selected_stdio_resource_on_the_displayed_thread() 
         };
         let mut terminal = PtyCodex::start_cli(&cwd, client, &args)?;
         terminal
-            .wait_for_screen("Initializing…")
+            .wait_for_screen("Initializing status line…")
             .with_context(|| format!("{mode:?} initialization"))?;
         assert!(!receipt.exists());
         if mode == Setup::Embedded {
@@ -117,6 +113,8 @@ async fn statusline_reads_the_selected_stdio_resource_on_the_displayed_thread() 
                 .context("missing displayed thread ID")?;
             terminal.wait_for_screen(&format!("Provider thread {thread}"))?;
             terminal.write_input(b"/status\r")?;
+            terminal.wait_for_screen("Session status")?;
+            terminal.write_input(b"\x1b[D")?;
             terminal.wait_for_screen("Session:")?;
             let status = terminal.screen_contents();
             let session = status
@@ -129,9 +127,16 @@ async fn statusline_reads_the_selected_stdio_resource_on_the_displayed_thread() 
             );
             if mode == Setup::Embedded {
                 assert_eq!(state["app"]["display_mode"], "raw");
+                terminal.write_input(b"\x1b")?;
+                terminal.wait_for_screen(&format!("Provider thread {thread}"))?;
+                let changed_at = Instant::now();
                 terminal.write_input(b"/raw off\r")?;
                 terminal.wait_for_screen("Raw output mode off")?;
                 terminal.wait_for_screen(&format!("Provider thread {thread} (standard)"))?;
+                assert!(
+                    changed_at.elapsed() < Duration::from_secs(/*secs*/ 15),
+                    "the footer should refresh on the mode change before the periodic read"
+                );
                 terminal.write_input(b"/statusline\r")?;
                 terminal.wait_for_screen("Choose a status line provider")?;
                 for row in ["Default status line", "fixture / sandbox_meta"] {

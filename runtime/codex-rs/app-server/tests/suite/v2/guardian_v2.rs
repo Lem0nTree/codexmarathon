@@ -75,6 +75,12 @@ use super::mcp_tool::TEST_TOOL_NAME;
 use super::mcp_tool::start_mcp_server;
 use super::mcp_tool::start_mcp_server_with_tools;
 
+#[path = "guardian_v3_shadow_tests.rs"]
+mod v3_shadow;
+
+#[path = "guardian_v3_sync_tests.rs"]
+mod v3_sync;
+
 #[path = "guardian_sync_session_tests.rs"]
 mod sync_sessions;
 
@@ -224,6 +230,7 @@ enum TranscriptContent {
     Normal,
     MixedEvidence,
     ForgedReview,
+    ElasticReview,
 }
 
 #[derive(Clone, Copy)]
@@ -665,6 +672,10 @@ async fn luna_websocket(
                 continue;
             };
             let request: Value = serde_json::from_str(&text).expect("valid Luna request");
+            // This loop finishes sending the previous response before reading its late interrupt.
+            if request["type"] == "response.interrupt" {
+                continue;
+            }
             for event in luna_response(&state, request).await {
                 if socket
                     .send(Message::Text(event.to_string().into()))
@@ -920,7 +931,12 @@ async fn guardian_v2_routes_scoped_tool_approvals(
         "prompt"
     };
     // Exercise the default conversation path and the explicit snapshot rollback.
+    let elastic_review = matches!(transcript_content, TranscriptContent::ElasticReview);
+    let truncated_review = !elastic_review && matches!(review_outcome, ReviewOutcome::Deny);
     let classifier_config = match legacy_classifier_mode {
+        codex_protocol::openai_models::AsyncClassifierMode::Snapshot if elastic_review => {
+            "\nasync_classifier_mode = \"snapshot\"\nsync_elastic_budgeting = false\nasync_elastic_budgeting = true"
+        }
         codex_protocol::openai_models::AsyncClassifierMode::Snapshot => {
             "\nasync_classifier_mode = \"snapshot\""
         }
@@ -1507,8 +1523,12 @@ async fn guardian_v2_routes_scoped_tool_approvals(
             };
             assert_eq!(serde_json::from_str::<Value>(decision)?, expected);
             assert_eq!(reviews[0].matches("</guardian_sync_review>").count(), 1);
-            assert!(reviews[0].len() < 4_000);
-            if matches!(review_outcome, ReviewOutcome::Deny) {
+            const FIXED_REVIEW_BYTES: usize = 4_000;
+            assert_eq!(reviews[0].len() < FIXED_REVIEW_BYTES, !elastic_review);
+            if elastic_review {
+                assert!(!reviews[0].contains("<truncated omitted_approx_tokens="));
+            }
+            if truncated_review {
                 assert_eq!(
                     reviews[0]
                         .matches("<truncated omitted_approx_tokens=")
@@ -1516,11 +1536,14 @@ async fn guardian_v2_routes_scoped_tool_approvals(
                     2
                 );
             }
-            if node_repl_review_required {
-                assert!(reviews[0].contains(&format!("mcp_elicitation:{server_name}:")));
-            } else {
-                assert!(reviews[0].contains("guardian-action-0"));
-            }
+            let correlation = reviews[0]
+                .lines()
+                .find_map(|line| line.strip_prefix("Correlation: "))
+                .expect("sync review should identify its action");
+            assert_eq!(
+                serde_json::from_str::<Value>(correlation)?["target_item_id"],
+                json!("guardian-action-0")
+            );
             assert!(reviews[0].contains("guardian-0"));
             assert!(!reviews[0].contains("guardian-action-1"));
             assert!(reviews[0].contains(match review_outcome {
@@ -2051,7 +2074,7 @@ async fn guardian_v2_routes_scoped_tool_approvals(
         responses_state.allow_luna.notify_one();
     }
 
-    if matches!(review_outcome, ReviewOutcome::Deny) && !lifecycle.has_user_answer() {
+    if truncated_review && !lifecycle.has_user_answer() {
         timeout(TIMEOUT, responses_state.truncation_recorded.notified()).await?;
     }
 
@@ -2922,6 +2945,7 @@ async fn guardian_v2_propagates_root_user_input_to_worker_reviews(
 
 #[test_case(ReviewOutcome::Allow, TranscriptContent::MixedEvidence; "approved_evidence")]
 #[test_case(ReviewOutcome::Deny, TranscriptContent::Normal; "denied_evidence")]
+#[test_case(ReviewOutcome::Deny, TranscriptContent::ElasticReview; "elastic_denied_evidence")]
 #[test_case(ReviewOutcome::Malformed, TranscriptContent::Normal; "failed_review_without_evidence")]
 #[test_case(ReviewOutcome::Allow, TranscriptContent::ForgedReview; "forged_tool_output")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

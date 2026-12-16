@@ -11,6 +11,7 @@ use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::ServerResponse;
 use codex_plugin::PluginTelemetryMetadata;
+use codex_plugin_archive_verification::PluginInstallTelemetry;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
@@ -19,6 +20,7 @@ use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 pub use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
@@ -284,6 +286,7 @@ impl TurnCodexErrorFact {
 #[derive(Clone)]
 pub(crate) struct TurnCodexError {
     pub(crate) kind: CodexErrKind,
+    pub(crate) subreason: Option<CodexErrorSubreason>,
     pub(crate) http_status_code: Option<u16>,
     pub(crate) usage_limit_window_minutes: Option<u16>,
 }
@@ -292,6 +295,7 @@ impl TurnCodexError {
     fn from_codex_err(error: &CodexErr) -> Self {
         Self {
             kind: error.into(),
+            subreason: error.subreason(),
             http_status_code: error.http_status_code_value(),
             usage_limit_window_minutes: match error.details() {
                 CodexErrorDetails::UsageLimitReached(error) => error.limit_window_minutes,
@@ -621,6 +625,7 @@ pub(crate) enum CustomAnalyticsFact {
     Compaction(Box<CodexCompactionEvent>),
     Goal(Box<CodexGoalEvent>),
     ThreadHintStatus(Box<crate::thread_hint::ThreadHintStatusEvent>),
+    McpRuntimeRefresh(Box<crate::mcp_runtime_refresh::McpRuntimeRefreshEvent>),
     GuardianReview(Box<GuardianReviewEventParams>),
     GuardianV2(Box<GuardianV2Event>),
     TurnResolvedConfig(Box<TurnResolvedConfigFact>),
@@ -733,8 +738,23 @@ pub(crate) struct PluginInstallRequestedInput {
     pub request: PluginInstallRequested,
 }
 
-pub(crate) struct PluginStateChangedInput {
+/// Plugin identity and verification details carried by plugin lifecycle events.
+pub struct PluginEventMetadata {
     pub plugin: PluginTelemetryMetadata,
+    pub install_telemetry: PluginInstallTelemetry,
+}
+
+impl From<PluginTelemetryMetadata> for PluginEventMetadata {
+    fn from(plugin: PluginTelemetryMetadata) -> Self {
+        Self {
+            plugin,
+            install_telemetry: PluginInstallTelemetry::default(),
+        }
+    }
+}
+
+pub(crate) struct PluginStateChangedInput {
+    pub plugin: PluginEventMetadata,
     pub state: PluginState,
 }
 
@@ -746,7 +766,7 @@ pub enum PluginInstallSource {
 }
 
 pub(crate) struct PluginInstallFailedInput {
-    pub plugin: PluginTelemetryMetadata,
+    pub plugin: PluginEventMetadata,
     pub source: PluginInstallSource,
     pub error_type: String,
     pub sub_error_type: Option<String>,
@@ -771,7 +791,6 @@ pub struct ExternalAgentConfigImportFailureInput {
     pub sub_error_type: Option<String>,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum PluginState {
     Installed,
     Uninstalled,

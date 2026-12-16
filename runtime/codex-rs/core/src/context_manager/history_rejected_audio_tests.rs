@@ -3,6 +3,7 @@
 use super::*;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::InternalChatMessageMetadataPassthrough;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use pretty_assertions::assert_eq;
 
 fn file_audio(file_id: &str) -> ContentItem {
@@ -35,7 +36,7 @@ fn message(content: Vec<ContentItem>) -> ResponseItem {
 
 fn audio_error() -> CodexErrorDetails {
     CodexErrorDetails::InvalidAudioInput {
-        per_recording: true,
+        kind: AudioInputErrorKind::Recording,
         message: "invalid recording".to_string(),
     }
 }
@@ -61,7 +62,7 @@ fn previously_accepted_file_only_disambiguates_clip_specific_errors() {
         &codex_history::RetainedContextEvent::AcceptedFileAudio {
             evidence: evidence.into(),
         },
-        &codex_protocol_test_support::uuid_v7_item_id_generator_for_test(),
+        &thread_context_ids(),
     );
     assert!(
         context
@@ -81,13 +82,30 @@ fn previously_accepted_file_only_disambiguates_clip_specific_errors() {
     assert!(
         !candidate.matches_rejection(&CodexErrorDetails::InvalidAudioInput {
             message: "The combined audio input is too large.".into(),
-            per_recording: false,
+            kind: AudioInputErrorKind::CombinedTooLarge,
         })
     );
     assert_eq!(
         candidate.rejected_file_id(&audio_error()).as_deref(),
         Some("file_b")
     );
+}
+
+#[test]
+fn unscoped_and_combined_limits_never_reject_an_individual_upload() {
+    for kind in [
+        AudioInputErrorKind::CombinedTooLarge,
+        AudioInputErrorKind::UnknownSizeLimit,
+    ] {
+        let error = CodexErrorDetails::InvalidAudioInput {
+            kind,
+            message: "too large".into(),
+        };
+        assert_eq!(
+            rejected_file_audio_id(&error, &[message(vec![file_audio("only")])]),
+            None
+        );
+    }
 }
 
 #[test]
@@ -222,6 +240,7 @@ fn projection_removes_only_rejected_audio_and_keeps_metadata_aligned() {
             text: "first".to_string(),
         },
         file_audio("file_a"),
+        file_audio("file_b"),
     ]);
     let ResponseItem::Message {
         internal_chat_message_metadata_passthrough,
@@ -234,22 +253,42 @@ fn projection_removes_only_rejected_audio_and_keeps_metadata_aligned() {
         content_item_kinds: Some(vec![
             ContentItemKind("user.text".to_string()),
             ContentItemKind("user.audio".to_string()),
+            ContentItemKind("user.audio".to_string()),
         ]),
         ..Default::default()
     });
     let second = message(vec![file_audio("file_b")]);
     let rejected_only = message(vec![file_audio("file_a")]);
     let raw = vec![first, second.clone(), rejected_only];
-    let mut projected = raw
-        .clone()
-        .into_iter()
-        .map(ResponseItemEnvelope::new)
-        .collect();
-    project_file_audio(&mut projected, &BTreeSet::from(["file_a".to_string()]));
-    let projected = projected
-        .into_iter()
-        .map(ResponseItemEnvelope::into_item)
-        .collect::<Vec<_>>();
+    let mut projected = raw.clone();
+    let mut metadata = vec![
+        Some(CodexHarnessMetadata {
+            file_audio_transcripts: [
+                ("file_a".to_string(), "Rejected audio".into()),
+                ("file_b".to_string(), "Retained audio".into()),
+            ]
+            .into(),
+            ..Default::default()
+        }),
+        None,
+        None,
+    ];
+    project_compaction_audio(
+        &mut projected,
+        &mut metadata,
+        &BTreeSet::from(["file_a".to_string()]),
+        /*durations*/ None,
+    );
+    assert_eq!(
+        metadata,
+        vec![
+            Some(CodexHarnessMetadata {
+                file_audio_transcripts: [("file_b".to_string(), "Retained audio".into())].into(),
+                ..Default::default()
+            }),
+            None,
+        ]
+    );
 
     let ResponseItem::Message {
         content,
@@ -261,13 +300,19 @@ fn projection_removes_only_rejected_audio_and_keeps_metadata_aligned() {
     };
     assert_eq!(
         content,
-        &[ContentItem::InputText {
-            text: "first".to_string()
-        }]
+        &[
+            ContentItem::InputText {
+                text: "first".to_string()
+            },
+            file_audio("file_b"),
+        ]
     );
     assert_eq!(
         metadata.content_item_kinds,
-        Some(vec![ContentItemKind("user.text".to_string())])
+        Some(vec![
+            ContentItemKind("user.text".to_string()),
+            ContentItemKind("user.audio".to_string()),
+        ])
     );
     assert_eq!(projected[1], second);
     assert_eq!(projected.len(), 2);

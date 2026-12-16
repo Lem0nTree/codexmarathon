@@ -6,8 +6,14 @@ use crate::app_event::AppEvent;
 use crate::app_server_session::ThreadSettingsOwner;
 use crate::bottom_pane::slash_commands::ServiceTierCommand;
 use crate::service_tier_resolution;
+use crate::status::StatusAccountDisplay;
 use codex_features::Feature;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
+use codex_protocol::config_types::ServiceTier;
+use codex_protocol::openai_models::ModelPreset;
+use codex_protocol::openai_models::ModelServiceTier;
+use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::SPEED_TIER_FAST;
 
 impl ChatWidget {
@@ -27,8 +33,9 @@ impl ChatWidget {
 
     pub(crate) fn service_tier_update_for_core(&self) -> Option<Option<String>> {
         service_tier_resolution::service_tier_update_for_core(
-            &self.config,
-            &self.local_settings.notices,
+            self.config.service_tier.as_deref(),
+            self.local_settings.notices.fast_default_opt_out,
+            self.config.features.get(),
             self.current_model(),
             &self.model_catalog.try_list_models().unwrap_or_default(),
         )
@@ -74,41 +81,69 @@ impl ChatWidget {
         self.set_service_tier_selection(next_tier);
     }
 
-    pub(crate) fn sync_service_tier_commands(&mut self) {
+    pub(super) fn model_speed_tiers<'a>(
+        &'a self,
+        model: &'a ModelPreset,
+    ) -> impl Iterator<Item = &'a ModelServiceTier> {
+        model
+            .service_tiers
+            .iter()
+            .filter(|tier| self.config.features.service_tier_enabled(&tier.id))
+    }
+
+    // The OpenAI API can accept explicit Flex requests even when the bundled
+    // catalog omits Flex. Keep suggestions limited to advertised speeds.
+    pub(super) fn allows_unadvertised_speed(&self, speed: &str) -> bool {
+        speed == ServiceTier::Flex.request_value()
+            && self.config.model_provider_id == OPENAI_PROVIDER_ID
+            && self.status_account_display == Some(StatusAccountDisplay::ApiKey)
+    }
+
+    pub(crate) fn sync_model_commands(&mut self) {
+        self.bottom_pane
+            .set_persistent_command_description(self.persistent_command_description());
+        self.refresh_goal_status_indicator_for_time_tick();
         let commands = self.current_model_service_tier_commands();
         self.bottom_pane
             .set_service_tier_commands_enabled(!commands.is_empty());
-        self.bottom_pane.set_service_tier_commands(commands);
+        let mut speeds = crate::slash_command_settings::ModelSpeeds::new();
+        let (selected_model, effort) = self.selected_model_and_effort();
+        // All selection paths, including shortcuts and staged Cloud choices, refresh here.
+        if let Some(effort) = effort
+            && effort != ReasoningEffort::Persistent
+        {
+            self.effort_before_persistent
+                .insert(self.persistent_effort_mode(), effort);
+        }
+        for model in self.model_catalog.models() {
+            let tiers: Vec<_> = self
+                .model_speed_tiers(model)
+                .map(|tier| tier.id.clone())
+                .collect();
+            if model.model == selected_model {
+                speeds.insert(None, tiers.clone());
+            }
+            if model.show_in_picker {
+                speeds.insert(Some(model.model.clone()), tiers);
+            }
+        }
+        self.bottom_pane.set_service_tier_commands(commands, speeds);
     }
 
     pub(crate) fn current_model_service_tier_commands(&self) -> Vec<ServiceTierCommand> {
-        let pending_model = self
-            .thread_id
-            .and_then(|id| self.pending_cloud_turn_settings.as_ref()?.model(id));
-        let model = pending_model
-            .as_deref()
-            .unwrap_or_else(|| self.selected_model());
+        let (model, _) = self.selected_model_and_effort();
         self.model_catalog
-            .try_list_models()
-            .ok()
-            .and_then(|models| {
-                models
-                    .into_iter()
-                    .find(|preset| preset.model == model)
-                    .map(|preset| {
-                        preset
-                            .service_tiers
-                            .into_iter()
-                            .filter(|tier| self.config.features.service_tier_enabled(&tier.id))
-                            .map(|tier| ServiceTierCommand {
-                                id: tier.id,
-                                name: tier.name.to_lowercase(),
-                                description: tier.description,
-                            })
-                            .collect()
-                    })
+            .models()
+            .iter()
+            .find(|preset| preset.model == model)
+            .into_iter()
+            .flat_map(|preset| self.model_speed_tiers(preset))
+            .map(|tier| ServiceTierCommand {
+                id: tier.id.clone(),
+                name: tier.name.to_lowercase(),
+                description: tier.description.clone(),
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     fn set_service_tier_selection(&mut self, service_tier: Option<String>) {
@@ -136,11 +171,34 @@ impl ChatWidget {
             .find(|tier| tier.name.eq_ignore_ascii_case(SPEED_TIER_FAST))
     }
 
-    pub(super) fn selected_model(&self) -> &str {
+    pub(super) fn accepted_model(&self) -> &str {
         self.cloud_picker_selection.as_ref().map_or_else(
             || self.current_model(),
             |selection| selection.model.as_str(),
         )
+    }
+
+    // Cloud stages one selection per thread, shared across collaboration modes.
+    pub(super) fn persistent_effort_mode(&self) -> super::ModeKind {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            super::ModeKind::Default
+        } else {
+            self.active_mode_kind()
+        }
+    }
+
+    pub(super) fn selected_model_and_effort(&self) -> (String, Option<ReasoningEffort>) {
+        self.thread_id
+            .and_then(|id| self.pending_cloud_turn_settings.as_ref()?.model(id))
+            .map_or_else(
+                || {
+                    (
+                        self.accepted_model().to_owned(),
+                        self.accepted_reasoning_effort(),
+                    )
+                },
+                |selection| (selection.model, selection.effort),
+            )
     }
 
     pub(super) fn refresh_effective_service_tier(&mut self) {
@@ -149,11 +207,16 @@ impl ChatWidget {
                 .clone_from(&self.config.service_tier);
             return;
         }
-        self.effective_service_tier = service_tier_resolution::effective_service_tier(
-            &self.config,
-            &self.local_settings.notices,
-            self.selected_model(),
-            &self.model_catalog.try_list_models().unwrap_or_default(),
-        );
+        self.effective_service_tier = self.service_tier_for(self.current_model());
+    }
+
+    pub(crate) fn service_tier_for(&self, model: &str) -> Option<String> {
+        service_tier_resolution::effective_service_tier(
+            self.config.service_tier.as_deref(),
+            self.local_settings.notices.fast_default_opt_out,
+            self.config.features.get(),
+            model,
+            self.model_catalog.models(),
+        )
     }
 }

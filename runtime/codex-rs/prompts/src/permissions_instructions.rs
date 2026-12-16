@@ -12,7 +12,7 @@ use crate::model_messages::permissions::ResolvedPermissionMessages;
 use crate::model_messages::permissions::WORKSPACE_WRITE_TEMPLATE;
 use approval_instructions::ApprovalInstructions;
 use codex_context_fragments::ContextualUserFragment;
-use codex_execpolicy::Policy;
+use codex_execpolicy_rules::Policy;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::models::ContentItem;
@@ -39,6 +39,8 @@ mod writable_roots;
 
 const REQUEST_PERMISSION_RULE: &str =
     include_str!("../templates/permissions/approval_policy/on_request_rule_request_permission.md");
+const FULL_ACCESS_APPROVAL_POLICY_NEVER: &str =
+    include_str!("../templates/permissions/approval_policy/never_full_access.md");
 const REQUEST_PERMISSIONS_TOOL: &str = "# request_permissions Tool\n\nThe built-in `request_permissions` tool is available in this session. Invoke it when you need to request additional `network` or `file_system` permissions before later shell-like commands need them. Request only the specific permissions required for the task.";
 const AUTO_REVIEW_SUFFIX: &str = "`approvals_reviewer` is `auto_review`: Sandbox escalations with require_escalated will be reviewed for compliance with the policy. If a rejection happens, you should proceed only with a materially safer alternative, or inform the user of the risk and send a final message to ask for approval.";
 const GRANULAR_INTRO: &str = "# Approval Requests\n\nApproval policy is `granular`. Categories set to `false` are automatically rejected instead of prompting the user.";
@@ -112,6 +114,11 @@ pub struct PermissionsInstructions {
 }
 
 impl PermissionsInstructions {
+    /// Returns true when the permissions body has no non-whitespace text.
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
     /// Composes a permission fragment from resolved messages and caller-supplied facts.
     /// Paths are used verbatim; this constructor does not inspect the filesystem or environment.
     fn from_resolved(
@@ -121,25 +128,56 @@ impl PermissionsInstructions {
         let mut remaining_path_bytes =
             MAX_PERMISSION_PATH_BYTES - OMITTED_PERMISSION_PATHS.len() - 1;
         let mut paths_omitted = false;
-        let mut bounded_paths = |paths: &[String]| {
-            paths
-                .iter()
-                .filter(|path| {
-                    // Reserve up to ten bytes for each entry's label, quoting, and separator.
-                    if let Some(remaining) = remaining_path_bytes.checked_sub(path.len() + 10) {
-                        remaining_path_bytes = remaining;
-                        true
-                    } else {
-                        paths_omitted = true;
-                        false
-                    }
-                })
-                .cloned()
-                .collect::<Vec<_>>()
+        let bounded_paths =
+            |paths: &[String], remaining_path_bytes: &mut usize, paths_omitted: &mut bool| {
+                paths
+                    .iter()
+                    .filter(|path| {
+                        // Reserve up to ten bytes for each entry's label, quoting, and separator.
+                        if let Some(remaining) = remaining_path_bytes.checked_sub(path.len() + 10) {
+                            *remaining_path_bytes = remaining;
+                            true
+                        } else {
+                            *paths_omitted = true;
+                            false
+                        }
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+        let initial_path_bytes = remaining_path_bytes;
+        let writable_roots = bounded_paths(
+            context.writable_roots,
+            &mut remaining_path_bytes,
+            &mut paths_omitted,
+        );
+        let writable_roots_text =
+            writable_roots_text(&writable_roots, approval_context.permission_messages);
+        let path_messages = approval_context.permission_messages;
+        let roots_suppressed = match writable_roots.len() {
+            0 => match context.writable_roots.len() {
+                1 => path_messages.writable_root.catalog_override() == Some(""),
+                2.. => path_messages.writable_roots.catalog_override() == Some(""),
+                _ => false,
+            },
+            _ => writable_roots_text.is_none(),
         };
-        let writable_roots = bounded_paths(context.writable_roots);
-        let denied_read_paths = bounded_paths(context.denied_read_paths);
-        let denied_read_globs = bounded_paths(context.denied_read_globs);
+        if roots_suppressed {
+            // An empty catalog override suppresses the selected sentence, so its paths
+            // do not consume the budget shared with the visible denied-read entries.
+            remaining_path_bytes = initial_path_bytes;
+            paths_omitted = false;
+        }
+        let denied_read_paths = bounded_paths(
+            context.denied_read_paths,
+            &mut remaining_path_bytes,
+            &mut paths_omitted,
+        );
+        let denied_read_globs = bounded_paths(
+            context.denied_read_globs,
+            &mut remaining_path_bytes,
+            &mut paths_omitted,
+        );
         let mut text = String::new();
         let sandbox = sandbox_text(
             context.sandbox_mode,
@@ -149,22 +187,30 @@ impl PermissionsInstructions {
         if !sandbox.is_empty() {
             append_section(&mut text, &sandbox);
         }
-        append_section(
-            &mut text,
-            &approval_text(
+        let approval = match (
+            context.sandbox_mode,
+            context.network_access,
+            context.approval_policy,
+            approval_context.messages.never,
+        ) {
+            (
+                SandboxMode::DangerFullAccess,
+                NetworkAccess::Enabled,
+                AskForApproval::Never,
+                ResolvedMessage::Bundled(_),
+            ) => FULL_ACCESS_APPROVAL_POLICY_NEVER.to_string(),
+            _ => approval_text(
                 context.approval_policy,
                 approval_context,
                 context.approved_command_prefixes,
                 context.exec_permission_approvals_enabled,
                 context.request_permissions_tool_enabled,
             ),
-        );
-        if let Some(writable_roots) =
-            writable_roots_text(&writable_roots, approval_context.permission_messages)
-        {
+        };
+        append_section(&mut text, &approval);
+        if let Some(writable_roots) = writable_roots_text {
             append_section(&mut text, &writable_roots);
         }
-        let path_messages = approval_context.permission_messages;
         if let Some(denied_reads) =
             denied_reads_text(&denied_read_paths, &denied_read_globs, path_messages)
         {
@@ -179,9 +225,10 @@ impl PermissionsInstructions {
         Self { text }
     }
 
-    /// Uses executor paths when supplied, otherwise retaining local path resolution.
+    /// Render the displayed instructions and the version used to detect changes
+    /// other than new approved prefixes. Both must describe the same permissions.
     #[allow(clippy::too_many_arguments)]
-    pub fn from_permission_profile(
+    pub fn with_and_without_approved_prefixes(
         permission_profile: &PermissionProfile,
         approval_policy: AskForApproval,
         approval_context: ApprovalPromptContext<'_>,
@@ -190,7 +237,7 @@ impl PermissionsInstructions {
         paths: Option<&FileSystemSandboxPolicyContext<'_>>,
         exec_permission_approvals_enabled: bool,
         request_permissions_tool_enabled: bool,
-    ) -> Self {
+    ) -> (Self, Option<Self>) {
         let file_system_policy = permission_profile.file_system_sandbox_policy();
         let full_disk_write = paths.map_or_else(
             || file_system_policy.has_full_disk_write_access(),
@@ -236,12 +283,12 @@ impl PermissionsInstructions {
             denied_read_globs.dedup();
             (writable_roots, denied_read_paths, denied_read_globs)
         } else {
-            let mut writable_roots = file_system_policy.get_writable_roots_with_cwd(cwd);
-            writable_roots.sort_by(|left, right| left.root.as_path().cmp(right.root.as_path()));
+            let mut writable_roots = file_system_policy.configured_writable_roots_with_cwd(cwd);
+            writable_roots.sort();
             (
                 writable_roots
                     .iter()
-                    .map(|root| root.root.to_string_lossy().into_owned())
+                    .map(|root| root.to_string_lossy().into_owned())
                     .collect(),
                 file_system_policy
                     .get_unreadable_roots_with_cwd(cwd)
@@ -258,24 +305,32 @@ impl PermissionsInstructions {
         } else {
             SandboxMode::WorkspaceWrite
         };
-        Self::from_resolved(
-            PermissionsRenderContext {
-                sandbox_mode,
-                network_access: if permission_profile.network_sandbox_policy().is_enabled() {
-                    NetworkAccess::Enabled
-                } else {
-                    NetworkAccess::Restricted
-                },
-                approval_policy,
-                approved_command_prefixes: &exec_policy.get_allowed_prefixes(),
-                writable_roots: &writable_roots,
-                denied_read_paths: &denied_read_paths,
-                denied_read_globs: &denied_read_globs,
-                exec_permission_approvals_enabled,
-                request_permissions_tool_enabled,
+        let context = PermissionsRenderContext {
+            sandbox_mode,
+            network_access: if permission_profile.network_sandbox_policy().is_enabled() {
+                NetworkAccess::Enabled
+            } else {
+                NetworkAccess::Restricted
             },
-            approval_context,
-        )
+            approval_policy,
+            approved_command_prefixes: &exec_policy.get_allowed_prefixes(),
+            writable_roots: &writable_roots,
+            denied_read_paths: &denied_read_paths,
+            denied_read_globs: &denied_read_globs,
+            exec_permission_approvals_enabled,
+            request_permissions_tool_enabled,
+        };
+        let instructions = Self::from_resolved(context, approval_context);
+        let without_prefixes = (!context.approved_command_prefixes.is_empty()).then(|| {
+            Self::from_resolved(
+                PermissionsRenderContext {
+                    approved_command_prefixes: &[],
+                    ..context
+                },
+                approval_context,
+            )
+        });
+        (instructions, without_prefixes)
     }
 }
 
