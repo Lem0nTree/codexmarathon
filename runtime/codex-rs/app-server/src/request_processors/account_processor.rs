@@ -319,7 +319,11 @@ impl AccountRequestProcessor {
             return Err(());
         }
         self.config_manager
-            .update_managed_config_loader(Arc::clone(&self.auth_manager), &self.config);
+            .update_managed_config_loader(Arc::clone(&self.auth_manager), &self.config)
+            .await;
+        if !Self::same_marathon_owner(*changes.borrow(), expected) {
+            return Err(());
+        }
         self.config_manager
             .sync_default_client_residency_requirement()
             .await;
@@ -343,7 +347,11 @@ impl AccountRequestProcessor {
         }
         let owner_generation = auth_changes.borrow().owner_generation;
         self.config_manager
-            .update_managed_config_loader(Arc::clone(&self.auth_manager), &self.config);
+            .update_managed_config_loader(Arc::clone(&self.auth_manager), &self.config)
+            .await;
+        if !Self::same_marathon_owner(*auth_changes.borrow(), expected) {
+            return Err(());
+        }
         self.config_manager
             .sync_default_client_residency_requirement()
             .await;
