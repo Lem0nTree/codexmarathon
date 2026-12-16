@@ -255,9 +255,8 @@ owner-only endpoint.
 ## Historical connection-task memory retention
 
 Status: confirmed on 2026-11-24 in v0.171.0; the same missing task-reaping
-path is present in v0.160.5. The v0.178.0 candidate drains completed tasks
-in the accept loop and includes a deterministic regression; validation of the
-candidate is pending.
+path is present in v0.160.5. The fix implemented for v0.178.0 drains completed
+tasks in the accept loop and includes a deterministic regression.
 
 In `runtime/codex-rs/codexmarathon-accountd/src/lib.rs`,
 the affected `AccountDaemon::serve` implementation spawned each accepted
@@ -290,12 +289,13 @@ thresholds. The reset executor showed no growth during a separate one-minute
 sample. A reported failure on another, offline Orange Pi could not be
 inspected, so its exact process and root cause remain unconfirmed.
 
-The candidate uses a guarded `connections.join_next()` branch in the accept
+The v0.178.0 implementation uses a guarded `connections.join_next()` branch in the accept
 loop, preserving the bounded shutdown drain. Its regression exercises
 successful health requests, malformed requests, disconnected and concurrent
 clients, timeout and shutdown, and checks that completed tasks are removed
-without waiting for a later connection. Running those tests and repeating the
-isolated memory workload are pending candidate validation.
+without waiting for a later connection. Release acceptance requires those tests
+and a repeat of the isolated memory workload against the built binary. Validated
+artifacts and measurements are recorded in the release notes.
 
 Tokio documents task collection and completion handling in
 [`JoinSet`](https://docs.rs/tokio/latest/tokio/task/struct.JoinSet.html).

@@ -87,6 +87,8 @@ jobs:
           run_tests usage-order-tests codex-app-server usage_error_is_enqueued_before_turn_becomes_idle
           run_tests notification-tests codex-app-server guaranteed_delivery_helpers_cover_required_server_notifications
           run_tests tui-recovery-tests codex-tui marathon_auth_signal_only_marks_the_recovery_parked_at_transition_start
+          run_tests tui-recovery-gates-tests codex-tui marathon_recovery_
+          run_tests tui-remote-status-tests codex-tui marathon_status_header_rejects_foreign_git_updates
       - uses: actions/cache/save@v4
         if: always()
         timeout-minutes: 15

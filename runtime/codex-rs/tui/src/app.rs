@@ -758,7 +758,6 @@ pub(crate) struct App {
     passive_link_drag: Option<(ThreadId, Rect)>,
     sidebar_press: Option<side_focus::SidebarPress>,
     /// Background poller that keeps rate-limit snapshots fresh while idle.
-    rate_limit_poll_task: Option<JoinHandle<()>>,
     /// Recovery lifecycle notifications waiting for an app-server reconnect.
     pending_codexmarathon_recovery_events: VecDeque<CodexMarathonRecoveryLifecycle>,
     dynamic_tool_status_updates:
@@ -897,12 +896,6 @@ fn active_turn_interrupt_race(error: &TypedRequestError) -> Option<String> {
 }
 
 impl App {
-    fn stop_rate_limit_polling(&mut self) {
-        if let Some(task) = self.rate_limit_poll_task.take() {
-            task.abort();
-        }
-    }
-
     fn schedule_auth_reload_retry(&self, attempt: u8) {
         let app_event_tx = self.app_event_tx.clone();
         tokio::spawn(async move {
@@ -948,7 +941,6 @@ impl App {
                 }
                 self.chat_widget.on_auth_reload_completed(changed);
                 if has_chatgpt_account {
-                    self.start_rate_limit_polling();
                     let reset_hint_request_id =
                         self.chat_widget.start_rate_limit_reset_startup_check();
                     self.refresh_rate_limits(
@@ -959,7 +951,6 @@ impl App {
                     );
                 } else {
                     // API-key auth has no ChatGPT usage limits to poll.
-                    self.stop_rate_limit_polling();
                     self.chat_widget.on_rate_limit_snapshot(/*snapshot*/ None);
                 }
             }
@@ -1986,7 +1977,6 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.stop_rate_limit_polling();
         if let Err(err) = self.chat_widget.clear_managed_terminal_title() {
             tracing::debug!(error = %err, "failed to clear terminal title on app drop");
         }

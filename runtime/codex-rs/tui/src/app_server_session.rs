@@ -1047,6 +1047,7 @@ impl AppServerSession {
             && crate::daemon_startup::is_builtin_oss_provider(&config.model_provider_id)
         {
             return Ok(GetAccountResponse {
+                auth_changed: false,
                 account: None,
                 user_id: None,
                 requires_openai_auth: false,
@@ -4152,6 +4153,7 @@ mod tests {
                 .bootstrap_with_account(
                     &command_config,
                     GetAccountResponse {
+                        auth_changed: false,
                         user_id: None,
                         account: None,
                         requires_openai_auth: false,

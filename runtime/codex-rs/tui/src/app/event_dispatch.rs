@@ -9,7 +9,6 @@ use super::rate_limit_refresh::RateLimitRefreshOutcome;
 use super::session_lifecycle::FreshSessionStart;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
-use crate::app_event::CapturedSideStream;
 use crate::app_event::CodexMarathonRecoveryLifecycle;
 use crate::app_event::MarathonLoginMode;
 use crate::app_event::RateLimitReadError;
@@ -2776,6 +2775,7 @@ impl App {
                             for snapshot in snapshots {
                                 self.chat_widget.on_rate_limit_snapshot(Some(snapshot));
                             }
+                            tui.frame_requester().schedule_frame();
                         }
                         RateLimitRefreshOrigin::StartupPrefetch {
                             reset_hint_request_id,
@@ -2789,12 +2789,6 @@ impl App {
                                 }),
                             ) {
                                 self.insert_pending_usage_output_if_ready(tui);
-                            }
-                            tui.frame_requester().schedule_frame();
-                        }
-                        RateLimitRefreshOrigin::BackgroundPoll => {
-                            for snapshot in snapshots {
-                                self.chat_widget.on_rate_limit_snapshot(Some(snapshot));
                             }
                             tui.frame_requester().schedule_frame();
                         }
@@ -2860,7 +2854,6 @@ impl App {
                                 Err(err),
                             );
                         }
-                        RateLimitRefreshOrigin::BackgroundPoll => {}
                         RateLimitRefreshOrigin::ResetConsume { request_id } => {
                             self.chat_widget.finish_post_consume_reset_credits_refresh(
                                 request_id,

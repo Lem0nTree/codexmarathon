@@ -1196,6 +1196,7 @@ impl App {
         }
         chat_widget.statusline_feature_enabled = statusline_feature_enabled;
         chat_widget.remote_connection = remote_connection;
+        chat_widget.sync_status_header_git_status_poller();
         chat_widget.snapshot_local_images = app_server_target.uses_remote_workspace();
         chat_widget.thread_params_mode = app_server.thread_params_mode();
         chat_widget.app_server_path_convention = app_server.path_convention();
@@ -1338,7 +1339,6 @@ See the Codex keymap documentation for supported actions and examples."
             pane_resize: None,
             passive_link_drag: None,
             sidebar_press: None,
-            rate_limit_poll_task: None,
             pending_codexmarathon_recovery_events: VecDeque::new(),
             dynamic_tool_status_updates,
             pending_startup_thread_start,
@@ -1539,7 +1539,6 @@ See the Codex keymap documentation for supported actions and examples."
                     reset_hint_request_id,
                 },
             );
-            app.start_rate_limit_polling();
         }
 
         let mut last_screen_size = tui.terminal.last_known_screen_size;

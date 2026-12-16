@@ -125,8 +125,13 @@ impl App {
 
     pub(super) fn rate_limit_poll_deadline(&self) -> Option<std::time::Instant> {
         let source = self.rate_limit_source()?;
-        self.rate_limit_refresh_state
-            .poll_deadline(self.chat_widget.rate_limit_refresh_interval(&source))
+        let interval = self.chat_widget.rate_limit_refresh_interval(&source);
+        let interval = if source == RateLimitSource::Account {
+            interval.min(std::time::Duration::from_secs(15))
+        } else {
+            interval
+        };
+        self.rate_limit_refresh_state.poll_deadline(interval)
     }
 
     /// Spawns a background task to fetch rate limits and deliver the
@@ -205,7 +210,6 @@ impl App {
                         })
                 }
                 RateLimitRefreshOrigin::StartupPrefetch { .. }
-                | RateLimitRefreshOrigin::BackgroundPoll
                 | RateLimitRefreshOrigin::StatusCommand { .. }
                 | RateLimitRefreshOrigin::UsageMenu { .. } => request.await,
             };
@@ -217,25 +221,6 @@ impl App {
                 result,
             });
         });
-    }
-
-    /// Start a background poller that refreshes account rate limits every 15s
-    /// so the status header and `/statusline` limit items keep moving while the
-    /// UI is otherwise idle.
-    pub(super) fn start_rate_limit_polling(&mut self) {
-        if self.rate_limit_poll_task.is_some() {
-            return;
-        }
-
-        let app_event_tx = self.app_event_tx.clone();
-        self.rate_limit_poll_task = Some(tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(/*secs*/ 15)).await;
-                app_event_tx.send(AppEvent::RefreshRateLimits {
-                    origin: RateLimitRefreshOrigin::BackgroundPoll,
-                });
-            }
-        }));
     }
 
     pub(super) fn refresh_thread_usage(

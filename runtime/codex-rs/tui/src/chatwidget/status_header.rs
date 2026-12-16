@@ -24,8 +24,25 @@ pub(super) fn renderable(widget: &ChatWidget) -> Option<RenderableItem<'static>>
 }
 
 impl ChatWidget {
-    pub(super) fn sync_status_header_git_status_poller(&mut self) {
-        let cwd = self.status_line_cwd().to_path_buf();
+    fn status_header_cwd_is_local(&self) -> bool {
+        self.remote_connection
+            .as_ref()
+            .is_none_or(|connection| connection.is_local_daemon)
+            && self
+                .default_environment_cwd
+                .as_ref()
+                .is_none_or(|cwd| cwd.is_server_local)
+    }
+
+    pub(crate) fn sync_status_header_git_status_poller(&mut self) {
+        if !self.status_header_cwd_is_local() {
+            self.stop_status_header_git_status_poller();
+            self.status_header_git_status = None;
+            self.status_header_git_status_cwd = None;
+            self.request_redraw();
+            return;
+        }
+        let cwd = self.status_line_workspace_cwd();
         if self.status_header_git_status_cwd.as_ref() == Some(&cwd)
             && self.status_header_git_status_task.is_some()
         {
@@ -57,7 +74,7 @@ impl ChatWidget {
         cwd: PathBuf,
         summary: Option<crate::git_status::GitStatusSummary>,
     ) {
-        if self.status_line_cwd() != cwd.as_path() {
+        if !self.status_header_cwd_is_local() || self.status_line_workspace_cwd() != cwd {
             return;
         }
         self.status_header_git_status_cwd = Some(cwd);
@@ -110,8 +127,11 @@ impl StatusHeader {
         });
         Self {
             model,
-            directory: crate::status::format_directory_display(widget.status_line_cwd(), None),
-            git: widget.status_header_git_status.clone(),
+            directory: widget.workspace_directory_display(),
+            git: widget
+                .status_header_cwd_is_local()
+                .then(|| widget.status_header_git_status.clone())
+                .flatten(),
             rate_limit,
             account: crate::status::format_account_label(
                 widget.status_account_display(),

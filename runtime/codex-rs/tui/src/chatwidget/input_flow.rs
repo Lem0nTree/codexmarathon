@@ -401,6 +401,18 @@ impl ChatWidget {
         {
             return false;
         }
+        if self.pending_usage_limit_resume_turn.is_some()
+            && (self.pending_image_submission.is_some()
+                || self.safety_recourse.is_some()
+                || self
+                    .pending_usage_limit_resume_turn
+                    .as_ref()
+                    .is_some_and(|message| {
+                        !message.local_images.is_empty() || !message.remote_image_urls.is_empty()
+                    }))
+        {
+            return false;
+        }
         if let Some(user_message) = self.pending_usage_limit_resume_turn.take() {
             let recovery_id = self.pending_usage_limit_resume_recovery_id.take();
             let recovery_thread_id = self.pending_usage_limit_resume_thread_id.take();
@@ -408,11 +420,14 @@ impl ChatWidget {
             self.usage_limit_resume_waiting_for_auth_reload = false;
             self.reasoning_buffer.clear();
             self.set_status_header(String::from("Working"));
-            let accepted = self.submit_user_message_with_history_record(
-                user_message.clone(),
-                UserMessageHistoryRecord::UserMessageText,
-            );
-            if accepted {
+            let (accepted, dispatched) = self
+                .submit_user_message_with_history_and_shell_escape_policy(
+                    user_message.clone(),
+                    UserMessageHistoryRecord::UserMessageText,
+                    ShellEscapePolicy::Disallow,
+                    UserMessageSource::Prompt,
+                );
+            if dispatched.is_some() {
                 // The native synthetic turn has crossed the existing submit
                 // operation boundary. Emit started only now; taking the
                 // pending value alone is not a dispatch.
@@ -430,7 +445,7 @@ impl ChatWidget {
                             },
                         });
                 }
-            } else {
+            } else if !accepted {
                 // A transient submission rejection must not lose Codext's
                 // already-created continuation. Restore the same pending
                 // object and correlation; no replacement queue entry is made.

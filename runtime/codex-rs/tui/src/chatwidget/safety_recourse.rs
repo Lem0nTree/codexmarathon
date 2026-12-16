@@ -16,6 +16,15 @@ pub(super) struct PendingRecourse {
     pub(super) deferred_error: Option<TurnError>,
 }
 
+#[cfg(test)]
+pub(super) fn pending_for_test() -> PendingRecourse {
+    PendingRecourse {
+        domain: Domain::Cyber,
+        result: None,
+        deferred_error: None,
+    }
+}
+
 pub(super) fn on_metadata(chat: &mut ChatWidget, notification: TurnModerationMetadataNotification) {
     if !chat.turn_lifecycle.agent_turn_running
         || !matches_turn(chat, &notification.thread_id, &notification.turn_id)

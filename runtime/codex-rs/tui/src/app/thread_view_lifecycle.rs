@@ -437,6 +437,7 @@ impl App {
                 chat_widget.local_settings.tui.mouse_scroll_speed;
             chat_widget.statusline_blocked_by_policy = previous.statusline_blocked_by_policy;
             chat_widget.remote_connection = previous.remote_connection.clone();
+            chat_widget.sync_status_header_git_status_poller();
             chat_widget.snapshot_local_images = self.app_server_target.uses_remote_workspace();
             chat_widget.thread_params_mode = previous.thread_params_mode;
             chat_widget.app_server_path_convention = previous.app_server_path_convention;

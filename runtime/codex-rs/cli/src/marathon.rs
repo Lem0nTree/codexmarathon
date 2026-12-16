@@ -361,6 +361,7 @@ async fn prepare_config(
         network_policy.bind_bootstrap_auth(bootstrap_config.auth_config()),
         bootstrap_config.config_layer_stack.requirements_toml(),
         /*enable_codex_api_key_env*/ false,
+        /*resolution*/ None,
     )
     .await?;
     let mut config = ConfigBuilder::default()

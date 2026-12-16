@@ -465,11 +465,6 @@ impl ChatWidget {
             ServerNotification::AccountLoginCompleted(notification) => {
                 self.on_marathon_login_completed(notification);
             }
-            ServerNotification::ThreadRealtimeSdp(notification) => {
-                if !from_replay {
-                    self.on_realtime_conversation_sdp(notification.sdp);
-                }
-            }
             ServerNotification::ThreadRealtimeStarted(_) => {
                 if !from_replay {
                     self.on_realtime_conversation_started();

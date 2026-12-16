@@ -540,7 +540,7 @@ impl ChatWidget {
             .unwrap_or_else(|| self.session_cwd().to_path_buf())
     }
 
-    fn workspace_directory_display(&self) -> String {
+    pub(super) fn workspace_directory_display(&self) -> String {
         let cwd = self.status_line_workspace_cwd();
         // Only a server-local path on a local connection shares the TUI's home.
         if self

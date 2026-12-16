@@ -1005,6 +1005,81 @@ async fn quota_selection_follows_its_bucket_and_window_when_the_report_changes()
 }
 
 #[tokio::test]
+async fn marathon_status_header_rejects_foreign_git_updates() {
+    let (mut chat, _events, _ops) = make_chatwidget_manual(None).await;
+    let cwd = chat.status_line_workspace_cwd();
+    let summary = crate::git_status::GitStatusSummary {
+        branch: "local".into(),
+        changed: 1,
+        untracked: 0,
+        ahead: 0,
+        behind: 0,
+    };
+    chat.set_status_header_git_status(cwd.clone(), Some(summary.clone()));
+    assert!(chat.status_header_git_status.is_some());
+    chat.default_environment_cwd = Some(crate::session_state::EnvironmentCwd {
+        path: AbsolutePathBuf::try_from(cwd.clone())
+            .expect("absolute workspace path")
+            .into(),
+        is_server_local: false,
+        cwd_is_only_root: true,
+    });
+    chat.sync_status_header_git_status_poller();
+    assert!(chat.status_header_git_status.is_none());
+    chat.set_status_header_git_status(cwd, Some(summary));
+    assert!(chat.status_header_git_status.is_none());
+    assert!(chat.status_header_git_status_task.is_none());
+}
+
+#[tokio::test]
+async fn marathon_recovery_waits_for_image_and_safety_before_dispatch() {
+    let (mut chat, mut events, mut ops) = make_chatwidget_manual(None).await;
+    chat.queue_user_message(UserMessage::from("queued follow-up"));
+    chat.thread_id = Some(ThreadId::new());
+    chat.pending_usage_limit_resume_turn = Some(UserMessage::from("resume"));
+    chat.pending_usage_limit_resume_recovery_id = Some("recovery-1".into());
+    chat.prepare_image_submission(
+        UserMessage::from("other submission"),
+        UserMessageHistoryRecord::UserMessageText,
+        UserMessageSource::Prompt,
+    );
+    assert!(!chat.maybe_send_next_queued_input());
+    assert!(chat.pending_usage_limit_resume_turn.is_some());
+    assert_eq!(chat.queued_user_message_texts(), vec!["queued follow-up"]);
+    assert_no_submit_op(&mut ops);
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            AppEvent::CodexMarathonRecoveryLifecycle {
+                event: crate::app_event::CodexMarathonRecoveryLifecycle::Started { .. }
+            }
+        ));
+    }
+    chat.pending_image_submission.take();
+    chat.safety_recourse = Some(super::super::safety_recourse::pending_for_test());
+    assert!(!chat.maybe_send_next_queued_input());
+    assert!(chat.pending_usage_limit_resume_turn.is_some());
+    assert_eq!(chat.queued_user_message_texts(), vec!["queued follow-up"]);
+    assert_no_submit_op(&mut ops);
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            AppEvent::CodexMarathonRecoveryLifecycle {
+                event: crate::app_event::CodexMarathonRecoveryLifecycle::Started { .. }
+            }
+        ));
+    }
+    chat.safety_recourse = None;
+    assert!(chat.maybe_send_next_queued_input());
+    assert_matches!(next_submit_op(&mut ops), Op::UserTurn { .. });
+    assert!(chat.pending_usage_limit_resume_turn.is_none());
+    assert_eq!(chat.queued_user_message_texts(), vec!["queued follow-up"]);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+        AppEvent::CodexMarathonRecoveryLifecycle { event: crate::app_event::CodexMarathonRecoveryLifecycle::Started { recovery_id, .. } } if recovery_id == "recovery-1"
+    )));
+}
+
+#[tokio::test]
 async fn marathon_auth_signal_only_marks_the_recovery_parked_at_transition_start() {
     let (mut chat, _events, _ops) = make_chatwidget_manual(None).await;
     chat.marathon_recovery_controller_enabled = true;

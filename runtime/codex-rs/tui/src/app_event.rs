@@ -254,9 +254,6 @@ pub(crate) enum RateLimitReadError {
 pub(crate) enum RateLimitRefreshOrigin {
     /// Fetch ChatGPT quota and reset availability after bootstrap.
     StartupPrefetch { reset_hint_request_id: u64 },
-    /// Periodic background poll that keeps the status header and `/statusline`
-    /// limit items moving while the UI is otherwise idle.
-    BackgroundPoll,
     /// User-initiated via `/status`; the `request_id` correlates with the
     /// status card that should be updated when the fetch completes.
     StatusCommand { request_id: Uuid },

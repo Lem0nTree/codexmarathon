@@ -474,6 +474,7 @@ impl App {
                 &self.app_server_target,
                 app_server.server_version(),
             );
+        self.chat_widget.sync_status_header_git_status_poller();
         self.workspace_command_runner = Some(Arc::new(AppServerWorkspaceCommandRunner::new(
             app_server.request_handle(),
         )));

@@ -578,7 +578,7 @@ impl ChatWidget {
         let mut saw_window = false;
         for window in windows.into_iter().flatten() {
             saw_window = true;
-            if window.used_percent >= 100.0 {
+            if window.used_percent >= 100 {
                 return false;
             }
         }
@@ -602,7 +602,7 @@ impl ChatWidget {
         [snapshot.primary.as_ref(), snapshot.secondary.as_ref()]
             .into_iter()
             .flatten()
-            .any(|window| window.used_percent >= 100.0)
+            .any(|window| window.used_percent >= 100)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
