@@ -33,6 +33,8 @@ pub const QUOTA_DB_FILENAME: &str = "quota.sqlite";
 pub const QUOTA_SCHEMA_VERSION: i64 = 1;
 
 const SQLITE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+const SQLITE_INIT_RETRY_BUDGET: StdDuration = StdDuration::from_secs(10);
+const SQLITE_INIT_RETRY_DELAY: StdDuration = StdDuration::from_millis(50);
 const MAX_METADATA_TEXT_BYTES: usize = 4096;
 const MAX_LIMIT_KEY_BYTES: usize = 512;
 
@@ -336,6 +338,41 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 }
 
 async fn open_pool(path: &Path) -> DomainResult<SqlitePool> {
+    open_pool_with_retry(path, SQLITE_BUSY_TIMEOUT, SQLITE_INIT_RETRY_BUDGET).await
+}
+
+async fn open_pool_with_retry(
+    path: &Path,
+    busy_timeout: StdDuration,
+    retry_budget: StdDuration,
+) -> DomainResult<SqlitePool> {
+    let deadline = tokio::time::Instant::now() + retry_budget;
+    loop {
+        match open_pool_once(path, busy_timeout).await {
+            Ok(pool) => return Ok(pool),
+            Err(error) if sqlite_is_busy_or_locked(&error) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep(SQLITE_INIT_RETRY_DELAY.min(deadline - now)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn sqlite_is_busy_or_locked(error: &DomainError) -> bool {
+    let DomainError::QuotaStore(sqlx::Error::Database(error)) = error else {
+        return false;
+    };
+    error
+        .code()
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+}
+
+async fn open_pool_once(path: &Path, busy_timeout: StdDuration) -> DomainResult<SqlitePool> {
     if path.as_os_str().is_empty() {
         return Err(DomainError::InvalidConfig("quota database path is empty"));
     }
@@ -349,7 +386,7 @@ async fn open_pool(path: &Path) -> DomainResult<SqlitePool> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .busy_timeout(busy_timeout)
         .log_statements(log::LevelFilter::Off);
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
@@ -366,7 +403,10 @@ async fn open_pool(path: &Path) -> DomainResult<SqlitePool> {
     }
     // Schema creation may have created or touched the file after the first
     // permission pass. Apply the owner-only mode once more before returning.
-    set_private_permissions(path, false)?;
+    if let Err(error) = set_private_permissions(path, false) {
+        pool.close().await;
+        return Err(error);
+    }
     Ok(pool)
 }
 
@@ -879,6 +919,92 @@ mod tests {
                 .expect("read")
                 .expect("snapshot");
             assert_eq!(loaded, original);
+        });
+    }
+
+    #[test]
+    fn initialization_retries_a_held_sqlite_lock_and_recovers() {
+        use sqlx::Connection;
+        block_on(async {
+            let directory = tempdir().expect("temporary directory");
+            let path = directory.path().join(QUOTA_DB_FILENAME);
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let mut blocker = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .expect("connect blocker");
+            sqlx::query("BEGIN EXCLUSIVE")
+                .execute(&mut blocker)
+                .await
+                .expect("hold exclusive lock");
+            let target = path.clone();
+            let opening = tokio::spawn(async move {
+                open_pool_with_retry(
+                    &target,
+                    StdDuration::from_millis(50),
+                    StdDuration::from_secs(3),
+                )
+                .await
+            });
+            tokio::time::sleep(StdDuration::from_millis(250)).await;
+            assert!(
+                !opening.is_finished(),
+                "initialization must wait for the lock"
+            );
+            sqlx::query("COMMIT")
+                .execute(&mut blocker)
+                .await
+                .expect("release lock");
+            let pool = tokio::time::timeout(StdDuration::from_secs(3), opening)
+                .await
+                .expect("bounded recovery")
+                .expect("opening task")
+                .expect("open after lock release");
+            pool.close().await;
+        });
+    }
+
+    #[test]
+    fn initialization_stops_retrying_a_persistent_sqlite_lock() {
+        use sqlx::Connection;
+        block_on(async {
+            let directory = tempdir().expect("temporary directory");
+            let path = directory.path().join(QUOTA_DB_FILENAME);
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let mut blocker = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .expect("connect blocker");
+            sqlx::query("BEGIN EXCLUSIVE")
+                .execute(&mut blocker)
+                .await
+                .expect("hold exclusive lock");
+            let error = match tokio::time::timeout(
+                StdDuration::from_secs(3),
+                open_pool_with_retry(
+                    &path,
+                    StdDuration::from_millis(50),
+                    StdDuration::from_millis(250),
+                ),
+            )
+            .await
+            .expect("retry budget must be bounded")
+            {
+                Ok(pool) => {
+                    pool.close().await;
+                    panic!("locked database unexpectedly opened");
+                }
+                Err(error) => error,
+            };
+            assert!(sqlite_is_busy_or_locked(&error));
+            sqlx::query("COMMIT")
+                .execute(&mut blocker)
+                .await
+                .expect("release lock");
+            let pool = open_pool(&path).await.expect("open after lock release");
+            pool.close().await;
         });
     }
 
