@@ -3240,7 +3240,6 @@ mod tests {
                     codex_error_info: Some(
                         codex_protocol::protocol::CodexErrorInfo::UsageLimitExceeded,
                     ),
-                    rejected_audio_file_ids: Vec::new(),
                     misalignment: None,
                 }),
             },
